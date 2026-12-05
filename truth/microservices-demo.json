@@ -1,0 +1,1276 @@
+{
+  "analyzer_version": "manual-truth 1.0",
+  "complete": true,
+  "files": {
+    "src/adservice/src/main/java/hipstershop/AdService.java": "sha256:1123688864c953494dd2625abcd8123c0ce7c7c5a233a1676e2d901f80b6be50",
+    "src/adservice/src/main/java/hipstershop/AdServiceClient.java": "sha256:75b8b2fef3350c7831ac0cfb65d3b48f1c14e3b870c6017f44044e19ff48f2f4",
+    "src/adservice/src/main/resources/log4j2.xml": "sha256:c7db1c4965adf5fe3e95fb0488cd7e6fdca93e88fca9d3acc85cd0def1757403",
+    "src/checkoutservice/main.go": "sha256:332ba3030a15489d6acb6aa4b7b74d37a2f90a6ed313d5b7738b245e56f38645",
+    "src/checkoutservice/money/money.go": "sha256:c7e81c0e8e24cafce6ccf35b9846d76cea114969998355db34d01169687e67f3",
+    "src/emailservice/email_client.py": "sha256:1fc33df6a833be0383f3ccf05107526f8747926badcbe59888268459dcb0d040",
+    "src/emailservice/email_server.py": "sha256:942ad730bdc04007c84b7cda038b58b68498f344d8233a0384a40991ccd574f4",
+    "src/emailservice/logger.py": "sha256:658d49bcd5d3eee318bd7fc5085243d3ee37aa14077d97ad6bdfd4d924992a51",
+    "src/frontend/deployment_details.go": "sha256:7e034f458b92198237f01f29a2129829456b06a009065149a36595dc7f6f0969",
+    "src/frontend/handlers.go": "sha256:eb52a7173055e3a838587f706feab54c75fd519a2922c71d6504d1d03158fd51",
+    "src/frontend/main.go": "sha256:b3a1476945d381773b5d3359ec894592af28e7657db2d172b4f86f03e28b4545",
+    "src/frontend/middleware.go": "sha256:f10cefaad03d8538a6b5ffce6089ca47b89a5ad9e1643bfa688a06763e3535be",
+    "src/frontend/money/money.go": "sha256:0fbc88a9b0ed94a94f22e853850b15f693c3a13b2ac1add443e2ccd70db0e83c",
+    "src/frontend/packaging_info.go": "sha256:2dd93746c191c6d85a702cf6a81aa27adbbcbbc65f5231829f448575b5e01508",
+    "src/frontend/rpc.go": "sha256:656d019a11d885bdeb02574d5cc9f7c941beab23de976474f6e0e3b2e96ba56d",
+    "src/frontend/validator/validator.go": "sha256:4da50e57896cfce18fd9beb718aa0770c685fb8efae7848c23e6de3b21f7c371",
+    "src/loadgenerator/locustfile.py": "sha256:476beb8b4e8ab5fe46d511515cd915b27ef3c7e1d818d482c2301ac2813dd9f3",
+    "src/productcatalogservice/catalog_loader.go": "sha256:c37a169b74faf6be29f1ae9999ea2a22daf8f2d7dd676b4706459b36cf95a4a4",
+    "src/productcatalogservice/product_catalog.go": "sha256:045a50900ba49382d920c644a6bee04c6372073761b2867ecf202428ce0c6545",
+    "src/productcatalogservice/server.go": "sha256:2d52d47db2a00c743470b94b1f7b970b190e9d45f9e4b76d0a345f5d00272b5a",
+    "src/recommendationservice/client.py": "sha256:945db6a7ba6f96025c01079040b7a7d2d56c85dc968041415d1e2ecb5e57cdb6",
+    "src/recommendationservice/logger.py": "sha256:658d49bcd5d3eee318bd7fc5085243d3ee37aa14077d97ad6bdfd4d924992a51",
+    "src/recommendationservice/recommendation_server.py": "sha256:15c411c2430cc975f6baa55da197821c61eaa39769e07fdbc23e56f202a3448a",
+    "src/shippingservice/main.go": "sha256:397fdae43e9734e5392ea491b13357a67144beb4821c9d022c8b02eefc1cbccc",
+    "src/shippingservice/quote.go": "sha256:83cbbd8e32e3f572381e67858553a66ad2adcfdd336f2c74512d4b4b9306f467",
+    "src/shippingservice/tracker.go": "sha256:b77ef10bda79f27c2a4d0011cf51ba7a50a511db9084368009128142131a48af",
+    "src/shoppingassistantservice/shoppingassistantservice.py": "sha256:22d96c7c43c3f3dd51cb97a973eaa3d28bee7ff60345b5882bcf76d55c55fd4a"
+  },
+  "db_accesses": [
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 133,
+      "function": "loadCatalogFromAlloyDB",
+      "op": "read",
+      "table": "catalog_items",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 91,
+      "function": "create_app.talkToGemini",
+      "op": "read",
+      "table": "catalog_items",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    }
+  ],
+  "log_writes": [
+    {
+      "file": "src/frontend/deployment_details.go",
+      "line": 59,
+      "function": "loadDeploymentDetails",
+      "fields": [
+        {
+          "name": "cluster",
+          "from": ""
+        },
+        {
+          "name": "zone",
+          "from": ""
+        },
+        {
+          "name": "hostname",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 61,
+      "function": "frontendServer.homeHandler",
+      "fields": [
+        {
+          "name": "currency",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 151,
+      "function": "frontendServer.productHandler",
+      "fields": [
+        {
+          "name": "id",
+          "from": ""
+        },
+        {
+          "name": "currency",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 180,
+      "function": "frontendServer.productHandler",
+      "fields": [
+        {
+          "name": "error",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 223,
+      "function": "frontendServer.addToCartHandler",
+      "fields": [
+        {
+          "name": "product",
+          "from": ""
+        },
+        {
+          "name": "quantity",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 268,
+      "function": "frontendServer.viewCartHandler",
+      "fields": [
+        {
+          "name": "error",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 375,
+      "function": "frontendServer.placeOrderHandler",
+      "fields": [
+        {
+          "name": "order",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 507,
+      "function": "frontendServer.setCurrencyHandler",
+      "fields": [
+        {
+          "name": "curr.new",
+          "from": ""
+        },
+        {
+          "name": "curr.old",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 530,
+      "function": "frontendServer.chooseAd",
+      "fields": [
+        {
+          "name": "error",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 537,
+      "function": "renderHTTPError",
+      "fields": [
+        {
+          "name": "error",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 198,
+      "function": "initProfiling",
+      "fields": [
+        {
+          "name": "retry",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/middleware.go",
+      "line": 64,
+      "function": "logHandler.ServeHTTP",
+      "fields": [
+        {
+          "name": "http.req.path",
+          "from": ""
+        },
+        {
+          "name": "http.req.method",
+          "from": ""
+        },
+        {
+          "name": "http.req.id",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/middleware.go",
+      "line": 70,
+      "function": "logHandler.ServeHTTP",
+      "fields": [
+        {
+          "name": "session",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/middleware.go",
+      "line": 74,
+      "function": "logHandler.ServeHTTP",
+      "fields": [
+        {
+          "name": "http.resp.took_ms",
+          "from": ""
+        },
+        {
+          "name": "http.resp.status",
+          "from": ""
+        },
+        {
+          "name": "http.resp.bytes",
+          "from": ""
+        }
+      ],
+      "found_by": "rule"
+    }
+  ],
+  "log_formats": [
+    {
+      "file": "src/adservice/src/main/resources/log4j2.xml",
+      "line": 28,
+      "format": "<JsonLayout compact=\"true\" eventEol=\"true\">\n        <KeyValuePair key=\"logging.googleapis.com/trace\" value=\"$${ctx:traceId}\"/>\n        <KeyValuePair key=\"logging.googleapis.com/spanId\" value=\"$${ctx:spanId}\"/>\n        <KeyValuePair key=\"logging.googleapis.com/traceSampled\" value=\"$${ctx:traceSampled}\"/>\n        <KeyValuePair key=\"time\" value=\"$${date:yyyy-MM-dd}T$${date:HH:mm:ss.SSS}Z\"/>\n     </JsonLayout>"
+    },
+    {
+      "file": "src/emailservice/logger.py",
+      "line": 36,
+      "format": "%(timestamp)s %(severity)s %(name)s %(message)s"
+    },
+    {
+      "file": "src/recommendationservice/logger.py",
+      "line": 36,
+      "format": "%(timestamp)s %(severity)s %(name)s %(message)s"
+    }
+  ],
+  "config_reads": [
+    {
+      "file": "src/adservice/src/main/java/hipstershop/AdService.java",
+      "line": 54,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "9555",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/adservice/src/main/java/hipstershop/AdService.java",
+      "line": 196,
+      "name": "DISABLE_STATS",
+      "variable": "DISABLE_STATS",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/adservice/src/main/java/hipstershop/AdService.java",
+      "line": 210,
+      "name": "DISABLE_TRACING",
+      "variable": "DISABLE_TRACING",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 90,
+      "name": "ENABLE_TRACING",
+      "variable": "ENABLE_TRACING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 98,
+      "name": "ENABLE_PROFILER",
+      "variable": "ENABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 107,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "5050",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 111,
+      "name": "shippingSvcAddr",
+      "variable": "SHIPPING_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 112,
+      "name": "productCatalogSvcAddr",
+      "variable": "PRODUCT_CATALOG_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 113,
+      "name": "cartSvcAddr",
+      "variable": "CART_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 114,
+      "name": "currencySvcAddr",
+      "variable": "CURRENCY_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 115,
+      "name": "emailSvcAddr",
+      "variable": "EMAIL_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 116,
+      "name": "paymentSvcAddr",
+      "variable": "PAYMENT_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 164,
+      "name": "collectorAddr",
+      "variable": "COLLECTOR_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/emailservice/email_server.py",
+      "line": 129,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "8080",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/emailservice/email_server.py",
+      "line": 142,
+      "name": "project_id",
+      "variable": "GCP_PROJECT_ID",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/emailservice/email_server.py",
+      "line": 171,
+      "name": "DISABLE_PROFILER",
+      "variable": "DISABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/emailservice/email_server.py",
+      "line": 181,
+      "name": "ENABLE_TRACING",
+      "variable": "ENABLE_TRACING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/emailservice/email_server.py",
+      "line": 182,
+      "name": "otel_endpoint",
+      "variable": "COLLECTOR_SERVICE_ADDR",
+      "required": false,
+      "default": "localhost:4317",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 46,
+      "name": "frontendMessage",
+      "variable": "FRONTEND_MESSAGE",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 47,
+      "name": "isCymbalBrand",
+      "variable": "CYMBAL_BRANDING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 48,
+      "name": "assistantEnabled",
+      "variable": "ENABLE_ASSISTANT",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 93,
+      "name": "env",
+      "variable": "ENV_PLATFORM",
+      "required": false,
+      "default": "local",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 115,
+      "name": "banner_color",
+      "variable": "BANNER_COLOR",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 111,
+      "name": "baseUrl",
+      "variable": "BASE_URL",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 113,
+      "name": "ENABLE_TRACING",
+      "variable": "ENABLE_TRACING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 120,
+      "name": "ENABLE_PROFILER",
+      "variable": "ENABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 129,
+      "name": "srvPort",
+      "variable": "PORT",
+      "required": false,
+      "default": "8080",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 131,
+      "name": "addr",
+      "variable": "LISTEN_ADDR",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 132,
+      "name": "productCatalogSvcAddr",
+      "variable": "PRODUCT_CATALOG_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 133,
+      "name": "currencySvcAddr",
+      "variable": "CURRENCY_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 134,
+      "name": "cartSvcAddr",
+      "variable": "CART_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 135,
+      "name": "recommendationSvcAddr",
+      "variable": "RECOMMENDATION_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 136,
+      "name": "checkoutSvcAddr",
+      "variable": "CHECKOUT_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 137,
+      "name": "shippingSvcAddr",
+      "variable": "SHIPPING_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 138,
+      "name": "adSvcAddr",
+      "variable": "AD_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 139,
+      "name": "shoppingAssistantSvcAddr",
+      "variable": "SHOPPING_ASSISTANT_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/main.go",
+      "line": 178,
+      "name": "collectorAddr",
+      "variable": "COLLECTOR_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/middleware.go",
+      "line": 90,
+      "name": "ENABLE_SINGLE_SHARED_SESSION",
+      "variable": "ENABLE_SINGLE_SHARED_SESSION",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/packaging_info.go",
+      "line": 43,
+      "name": "packagingServiceUrl",
+      "variable": "PACKAGING_SERVICE_URL",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 37,
+      "name": "ALLOYDB_CLUSTER_NAME",
+      "variable": "ALLOYDB_CLUSTER_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 88,
+      "name": "projectID",
+      "variable": "PROJECT_ID",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 89,
+      "name": "region",
+      "variable": "REGION",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 90,
+      "name": "pgClusterName",
+      "variable": "ALLOYDB_CLUSTER_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 91,
+      "name": "pgInstanceName",
+      "variable": "ALLOYDB_INSTANCE_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 92,
+      "name": "pgDatabaseName",
+      "variable": "ALLOYDB_DATABASE_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 93,
+      "name": "pgTableName",
+      "variable": "ALLOYDB_TABLE_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 94,
+      "name": "pgSecretName",
+      "variable": "ALLOYDB_SECRET_NAME",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/server.go",
+      "line": 69,
+      "name": "ENABLE_TRACING",
+      "variable": "ENABLE_TRACING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/server.go",
+      "line": 78,
+      "name": "DISABLE_PROFILER",
+      "variable": "DISABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/server.go",
+      "line": 88,
+      "name": "extraLatency",
+      "variable": "EXTRA_LATENCY",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/server.go",
+      "line": 116,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "3550",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/server.go",
+      "line": 163,
+      "name": "collectorAddr",
+      "variable": "COLLECTOR_SERVICE_ADDR",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 46,
+      "name": "project_id",
+      "variable": "GCP_PROJECT_ID",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 101,
+      "name": "DISABLE_PROFILER",
+      "variable": "DISABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 114,
+      "name": "ENABLE_TRACING",
+      "variable": "ENABLE_TRACING",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 116,
+      "name": "otel_endpoint",
+      "variable": "COLLECTOR_SERVICE_ADDR",
+      "required": false,
+      "default": "localhost:4317",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 130,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "8080",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 131,
+      "name": "catalog_addr",
+      "variable": "PRODUCT_CATALOG_SERVICE_ADDR",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shippingservice/main.go",
+      "line": 57,
+      "name": "DISABLE_TRACING",
+      "variable": "DISABLE_TRACING",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shippingservice/main.go",
+      "line": 65,
+      "name": "DISABLE_PROFILER",
+      "variable": "DISABLE_PROFILER",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shippingservice/main.go",
+      "line": 73,
+      "name": "port",
+      "variable": "PORT",
+      "required": false,
+      "default": "50051",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shippingservice/main.go",
+      "line": 84,
+      "name": "DISABLE_STATS",
+      "variable": "DISABLE_STATS",
+      "required": false,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 27,
+      "name": "PROJECT_ID",
+      "variable": "PROJECT_ID",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 28,
+      "name": "REGION",
+      "variable": "REGION",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 29,
+      "name": "ALLOYDB_DATABASE_NAME",
+      "variable": "ALLOYDB_DATABASE_NAME",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 30,
+      "name": "ALLOYDB_TABLE_NAME",
+      "variable": "ALLOYDB_TABLE_NAME",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 31,
+      "name": "ALLOYDB_CLUSTER_NAME",
+      "variable": "ALLOYDB_CLUSTER_NAME",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 32,
+      "name": "ALLOYDB_INSTANCE_NAME",
+      "variable": "ALLOYDB_INSTANCE_NAME",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 33,
+      "name": "ALLOYDB_SECRET_NAME",
+      "variable": "ALLOYDB_SECRET_NAME",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    }
+  ],
+  "outbound_calls": [
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 314,
+      "function": "checkoutService.quoteShipping",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "shippingSvcAddr",
+      "path": "ShippingService/GetQuote",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 325,
+      "function": "checkoutService.getUserCart",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "cartSvcAddr",
+      "path": "CartService/GetCart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 333,
+      "function": "checkoutService.emptyUserCart",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "cartSvcAddr",
+      "path": "CartService/EmptyCart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 344,
+      "function": "checkoutService.prepOrderItems",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "productCatalogSvcAddr",
+      "path": "ProductCatalogService/GetProduct",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 360,
+      "function": "checkoutService.convertCurrency",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "currencySvcAddr",
+      "path": "CurrencyService/Convert",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 370,
+      "function": "checkoutService.chargeCard",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "paymentSvcAddr",
+      "path": "PaymentService/Charge",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 380,
+      "function": "checkoutService.sendOrderConfirmation",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "emailSvcAddr",
+      "path": "EmailService/SendOrderConfirmation",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/checkoutservice/main.go",
+      "line": 387,
+      "function": "checkoutService.shipOrder",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "shippingSvcAddr",
+      "path": "ShippingService/ShipOrder",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/deployment_details.go",
+      "line": 45,
+      "function": "loadDeploymentDetails",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "metadata/InstanceAttributeValue",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/deployment_details.go",
+      "line": 50,
+      "function": "loadDeploymentDetails",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "metadata/Zone",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 354,
+      "function": "frontendServer.placeOrderHandler",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "checkoutSvcAddr",
+      "path": "CheckoutService/PlaceOrder",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/handlers.go",
+      "line": 472,
+      "function": "frontendServer.chatBotHandler",
+      "protocol": "http",
+      "method": "POST",
+      "base": "shoppingAssistantSvcAddr",
+      "path": "/",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/packaging_info.go",
+      "line": 54,
+      "function": "httpGetPackagingInfo",
+      "protocol": "http",
+      "method": "GET",
+      "base": "packagingServiceUrl",
+      "path": "/{productId}",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 31,
+      "function": "frontendServer.getCurrencies",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "currencySvcAddr",
+      "path": "CurrencyService/GetSupportedCurrencies",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 46,
+      "function": "frontendServer.getProducts",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "productCatalogSvcAddr",
+      "path": "ProductCatalogService/ListProducts",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 52,
+      "function": "frontendServer.getProduct",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "productCatalogSvcAddr",
+      "path": "ProductCatalogService/GetProduct",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 58,
+      "function": "frontendServer.getCart",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "cartSvcAddr",
+      "path": "CartService/GetCart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 63,
+      "function": "frontendServer.emptyCart",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "cartSvcAddr",
+      "path": "CartService/EmptyCart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 68,
+      "function": "frontendServer.insertCart",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "cartSvcAddr",
+      "path": "CartService/AddItem",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 81,
+      "function": "frontendServer.convertCurrency",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "currencySvcAddr",
+      "path": "CurrencyService/Convert",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 88,
+      "function": "frontendServer.getShippingQuote",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "shippingSvcAddr",
+      "path": "ShippingService/GetQuote",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 100,
+      "function": "frontendServer.getRecommendations",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "recommendationSvcAddr",
+      "path": "RecommendationService/ListRecommendations",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/frontend/rpc.go",
+      "line": 123,
+      "function": "frontendServer.getAd",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "adSvcAddr",
+      "path": "AdService/GetAds",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 35,
+      "function": "index",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "/",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 39,
+      "function": "setCurrency",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "/setCurrency",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 43,
+      "function": "browseProduct",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "/product/{product}",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 46,
+      "function": "viewCart",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "/cart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 50,
+      "function": "addToCart",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "/product/{product}",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 51,
+      "function": "addToCart",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "/cart",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 56,
+      "function": "empty_cart",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "/cart/empty",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 61,
+      "function": "checkout",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "/cart/checkout",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/loadgenerator/locustfile.py",
+      "line": 75,
+      "function": "logout",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "/logout",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/productcatalogservice/catalog_loader.go",
+      "line": 76,
+      "function": "getSecretPayload",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "secretmanager/AccessSecretVersion",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/recommendation_server.py",
+      "line": 73,
+      "function": "RecommendationService.ListRecommendations",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "catalog_addr",
+      "path": "ProductCatalogService/ListProducts",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 38,
+      "function": "<module>",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "google.cloud.secretmanager_v1/access_secret_version",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 82,
+      "function": "create_app.talkToGemini",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "langchain_google_genai/invoke",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/shoppingassistantservice/shoppingassistantservice.py",
+      "line": 108,
+      "function": "create_app.talkToGemini",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "langchain_google_genai/invoke",
+      "found_by": "rule"
+    }
+  ],
+  "unresolved": []
+}

@@ -1,0 +1,437 @@
+{
+  "analyzer_version": "manual-truth 1.0",
+  "complete": true,
+  "files": {
+    ".github/workflows/check-pr-template.yml": "sha256:01186c845566a19ff77fc0692daa71709bd6eafe605d08e121d1b9c922596e47",
+    ".github/workflows/docker-publish.yml": "sha256:515853c0c034e1368a25f60452c084b16a18d1072856aeed2cab7238c8941d9b",
+    ".github/workflows/maven-build.yml": "sha256:7945f19affe55dd13e4306bc3a7ee713d3b3b0031efb4bcf3ecc48205a76f830",
+    "docker-compose.yml": "sha256:bce282061a210fdb02d55f5b301a01d674394c670d4bdd614252fbfc8a386cfb",
+    "docker/grafana/provisioning/dashboards/all.yml": "sha256:92c1b8db01bd9d28e4eea88b71c8d64e5f474299a8e04d057e4e2f1768d38ea8",
+    "docker/grafana/provisioning/datasources/all.yml": "sha256:917372bde028ab9223ebe64962e6c71e564288afcd6da0d7585193db881bea31",
+    "docker/prometheus/prometheus.yml": "sha256:0cd6743654fbe0f6838d110e69b12a70872b2eeefa0294602e67c39c9f5ada0b",
+    "pom.xml": "sha256:382f413c82cecd962916b6d2046639781c8e34243dd89da899c4da4a1dad94d2",
+    "spring-petclinic-admin-server/pom.xml": "sha256:442e92c4ff69808b823ca597415423a84a1fb6c63519e6fbaeec01f170091c37",
+    "spring-petclinic-admin-server/src/main/java/org/springframework/samples/petclinic/admin/SpringBootAdminApplication.java": "sha256:34e1545ed6e75158e76d25271b76bd7828d7ad670fea96b64ec38126315233ea",
+    "spring-petclinic-admin-server/src/main/resources/application.yml": "sha256:83ae3db64b494571daf7a14c34f1d2e4b475cfe01012538501d4e0556798d7d7",
+    "spring-petclinic-admin-server/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43",
+    "spring-petclinic-api-gateway/pom.xml": "sha256:9568d1026cc5e42274c3c2b180615ffddebd26e07a5281a25eb72a1b1eca5198",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/ApiGatewayApplication.java": "sha256:257268d1179eaa090b1f0e6d8147417a2e296f8522f49d9436d71c0d0cbddc00",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/application/CustomersServiceClient.java": "sha256:5e66b4e111f285887b5cd3da69bf5848f4eb2ac655adcf65205c1c7d3a131c4b",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/application/VisitsServiceClient.java": "sha256:3aaff229d5971908e679f22dbc6f79fbec10793777f1501715ed9b2ee8b7b058",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/boundary/web/ApiGatewayController.java": "sha256:08abd935c2c090593e920d02dfeeea9ed08e92434b4f7e0b3c0da41f5a2c1ff5",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/boundary/web/FallbackController.java": "sha256:b1fd64a725127dea521091b36258bc7e6eca216802bcc08ebb59e4e0f991d7d8",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/dto/OwnerDetails.java": "sha256:d1ae7c594c6650362c1c5a22fc36f15faa563585ca8d3fe7c52183557778e730",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/dto/PetDetails.java": "sha256:7f6064e41990bdbc2ee6a75e85a9d64cce3554ccf9bae304e1b2f04be534515a",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/dto/PetType.java": "sha256:2518545c63a81be3d77fe22d5c9e4c16995f883d0a1ae66a84d395283547d95c",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/dto/VisitDetails.java": "sha256:e368d4423f886f2e3faab518141510d846bb3a600c272df90fd6bdb6adcbf26e",
+    "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/dto/Visits.java": "sha256:7b537aa82f0500a37984e7e1bbbddda6253bf1806154893d0c0802216852ca0f",
+    "spring-petclinic-api-gateway/src/main/resources/application.yml": "sha256:1e4ee0e9fd9018fb8936a7b4753ffaeec437035053eb5619a781f15909c47bf6",
+    "spring-petclinic-api-gateway/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43",
+    "spring-petclinic-config-server/pom.xml": "sha256:3e9125b01fbdfccb81637c8e693a67131a05fabbf361c2aeb9ec54e0aec1dbf1",
+    "spring-petclinic-config-server/src/main/java/org/springframework/samples/petclinic/config/ConfigServerApplication.java": "sha256:8be2b24bf7cfe2823260acfcb312f745f7bfc15b0cb82bcdf44d50412568c581",
+    "spring-petclinic-config-server/src/main/resources/application.yml": "sha256:da9a791665d0dd718841a247004eabae9c6657b4f519ba1fcdbc12d9a9a2be72",
+    "spring-petclinic-customers-service/pom.xml": "sha256:524da22cf38154b15677ee55b601eddd06dd5c0a2d77669a07102b5aabd40ea3",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/CustomersServiceApplication.java": "sha256:39cc196d51306e65c116b65f2415ad8ca1dd8e873952f7722713f26c11926b45",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/config/MetricConfig.java": "sha256:d5f312b003d28e5369163c721abab72b1dd1e53dd10e6e9d85700e02fd434068",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/model/Owner.java": "sha256:6df66be3f7f4d2660a32046d2558791770c6d784f7f837ec9b246fdc35425e48",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/model/OwnerRepository.java": "sha256:92ab726623c8cdff735f19cba352c589e03c500da2b55a207772ef93a6c9cba9",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/model/Pet.java": "sha256:1bb94a5c15797d7c3f74aea21458803ac39a2d924984bc1a37e6d299bbdf8b3d",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/model/PetRepository.java": "sha256:79c420e0b326a93e0fc0597ac73eeb27731b6e1c82bcd88913acc9d3f33c4d92",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/model/PetType.java": "sha256:e3ca76f8d86045f7678dd73ee77bd86a15d8fc68b64d363a3e79e4311bf9d23b",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerRequest.java": "sha256:ca4012a84a28250e1ca438e66144fd68a5763e62d210c3a40353f413447166de",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java": "sha256:5e1d5ad2be62a445219c22a24d154b9853237ef51d3a4c6ddb86413e286166c5",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetDetails.java": "sha256:e0593532be4aa5b546d422d8f3b88822687d720d432499edde04de561b5a393a",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetRequest.java": "sha256:a17bc2f95918da76cb601dac60e0730687f4d187fab536bf311cb7d326fa7c04",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java": "sha256:f77c78814244a2751c4e5b93bd5751e8b9399cc3ddf2e5598e6d5295fd4f8dd8",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/ResourceNotFoundException.java": "sha256:e6b23287c223ec699ffd766a22162df398923e8ec480f9f7f79784e6242562e8",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/mapper/Mapper.java": "sha256:936a1a6b7187f5aaa4386aefa32a583cf1b968eb20b2011eecef36e160c00c0f",
+    "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/mapper/OwnerEntityMapper.java": "sha256:349b12c65e25ad2d1193bcaef93270b35f178d8e5083933fe1eb4b0661c4e34b",
+    "spring-petclinic-customers-service/src/main/resources/application.yml": "sha256:2a53b9cef28855da47c29a88715da6457bc349e80bd1a7a5e8f2003de2050138",
+    "spring-petclinic-customers-service/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43",
+    "spring-petclinic-discovery-server/pom.xml": "sha256:11dc37d161647612bed51a1fd9f5822e8a215d3c285e7d5ac8dd4432f7a06b38",
+    "spring-petclinic-discovery-server/src/main/java/org/springframework/samples/petclinic/discovery/DiscoveryServerApplication.java": "sha256:9b1649655c4f1e47e526bfe6cff654f5a8335141b64fde66d0eb9f975dd664c0",
+    "spring-petclinic-discovery-server/src/main/resources/application.yml": "sha256:07fc95fbe8d1ed17eb9efc43e4e7b007386d90ea85fe6c5203df8bbfcbebee04",
+    "spring-petclinic-genai-service/pom.xml": "sha256:f3cd02d9756bd5596c3eeeffbb28be1053e4f531d7c3eb2ca0b0b583f26aaf58",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIBeanConfiguration.java": "sha256:6b4fc759ce6c05c2c501ea43ca7f4c599d9b694406797eb754eef4c8fe13f39b",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIDataProvider.java": "sha256:470acdf3731761a96756bc734e39830c7161af34b6c680034c6861773e0c9eac",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/GenAIServiceApplication.java": "sha256:b0c6dcd7f0ee5f939a6c5cb2266236a52cef8db92aa4292c5a30427125e50c33",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/PetclinicChatClient.java": "sha256:0d44c2accafe9dcd15f735a25c81d37779ca59daf0a3f26524c086d1c3168fcb",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/PetclinicTools.java": "sha256:e0b16e5150c57138197698305de19258ec644fde67ae87ee647b971fecf39040",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/VectorStoreController.java": "sha256:7614bc858007677b737f981e4ada8660336616bc759e8a7aad90f98034137441",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/OwnerDetails.java": "sha256:5cc61ccb82e56d3bc9c0dd92551465deae5d00cdb21e7cdd492aa164b7e0798b",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/PetDetails.java": "sha256:4d75b0d18839775d722c86a60eb8e799f632105ea5f5bf8cb6c39403537fb7bd",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/PetRequest.java": "sha256:88cf9bd410d6e138687da1eb2630f2658e58294bb29b65337b623df31c70cf3b",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/PetType.java": "sha256:a1d14dd4dd521134b28864b8c54456334cc2e777d41af99d75cb2da1f1d2d50a",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/Specialty.java": "sha256:7b6a6f6b3cc1f8c945fc56106624a7d2935659cbca2007f153769660232c05ca",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/Vet.java": "sha256:a1599b27e6f467242bb4c15ef325411c551eccc83497ed0703e3c3379d6b553e",
+    "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/dto/VisitDetails.java": "sha256:c35d276c13d4ffc69ce5063ddaa76d0077a114254ef87c430d5b4946bcbda66a",
+    "spring-petclinic-genai-service/src/main/resources/application.yml": "sha256:b7ba1a5f566d1517da08ecca4fe9476cce5e9ce945d4478fa869bdc828d80d81",
+    "spring-petclinic-genai-service/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43",
+    "spring-petclinic-vets-service/pom.xml": "sha256:b96b054ea94a32ff7c0395e1708915c6e30d1e7b05cea7c9f5f7541a51e3547d",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/VetsServiceApplication.java": "sha256:ac51d8189c2d1838f08a36b497f69efb34b7dfd9c3b94d332d176dbf06918d13",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/model/Specialty.java": "sha256:5893928b2816f0e5b42a3df0866775ba348e9b51b02b75fe874c6b88ebf365c6",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/model/Vet.java": "sha256:aa77ef80aaad4614025dc506dd16a646bdc06d8276ff05e4615a2153b9bed457",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/model/VetRepository.java": "sha256:4d0b1c1e3e49312b1b71bd6987c42b189ea1934165f9e855f5d4698fe87f4530",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/system/CacheConfig.java": "sha256:b3c9ffedad946ae444ed0818ad03b441ddddbd05cbbe0e8e0704b91a9a307629",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/system/VetsProperties.java": "sha256:2ca54e519315f8cc99ed46f39985451062a4f273cce6349f8fe61fe9d824befd",
+    "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/web/VetResource.java": "sha256:ea0d7d1c30a2059515c72908cd600c005ca7e81120394f430cd12ecd7a8e599f",
+    "spring-petclinic-vets-service/src/main/resources/application.yml": "sha256:2d0ce7902a6152435ebeb01a4668c462db2ad5fd71a739e9af8fdc57f344b7c9",
+    "spring-petclinic-vets-service/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43",
+    "spring-petclinic-visits-service/pom.xml": "sha256:5338de2fb356637e7ab9890cdb019c5263ae30d5bbb9c85ca127a9b380c8e49e",
+    "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/VisitsServiceApplication.java": "sha256:16a0d1277c98c8324f37c9f262f17ac27e2920abf41855ee0ee374408f8e0586",
+    "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/config/MetricConfig.java": "sha256:8c21debf71078cf739c6f867306cb979761f4c9e362c33e1bb92909278560458",
+    "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/model/Visit.java": "sha256:44121d284f8a823987cb76f3ccbea1164a990ede99da4baf1e91684247ba33c7",
+    "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/model/VisitRepository.java": "sha256:a58b7f5b417ee85716ec20d013a23cdba52ac0128647305b0c0ce3aaabb68f8a",
+    "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/web/VisitResource.java": "sha256:78841fc2f1bc5b69339e085a3934040e467578e257af86dd9bbe352a30a1fe48",
+    "spring-petclinic-visits-service/src/main/resources/application.yml": "sha256:86edd4ee85144a2aed003e8d3699c455d01433304a5c811158b213c893ee67bb",
+    "spring-petclinic-visits-service/src/main/resources/logback-spring.xml": "sha256:7ec0861f94086c4804d869d9da56a53dcfc829ad598b574476d83ba69ed34a43"
+  },
+  "db_accesses": [
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java",
+      "line": 61,
+      "function": "OwnerResource.createOwner",
+      "op": "write",
+      "table": "owners",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java",
+      "line": 69,
+      "function": "OwnerResource.findOwner",
+      "op": "read",
+      "table": "owners",
+      "filter_columns": [
+        "id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java",
+      "line": 77,
+      "function": "OwnerResource.findAll",
+      "op": "read",
+      "table": "owners",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java",
+      "line": 86,
+      "function": "OwnerResource.updateOwner",
+      "op": "read",
+      "table": "owners",
+      "filter_columns": [
+        "id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/OwnerResource.java",
+      "line": 90,
+      "function": "OwnerResource.updateOwner",
+      "op": "write",
+      "table": "owners",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java",
+      "line": 52,
+      "function": "PetResource.getPetTypes",
+      "op": "read",
+      "table": "types",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java",
+      "line": 61,
+      "function": "PetResource.processCreationForm",
+      "op": "read",
+      "table": "owners",
+      "filter_columns": [
+        "id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java",
+      "line": 82,
+      "function": "PetResource.save",
+      "op": "read",
+      "table": "types",
+      "filter_columns": [
+        "id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java",
+      "line": 86,
+      "function": "PetResource.save",
+      "op": "write",
+      "table": "pets",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/java/org/springframework/samples/petclinic/customers/web/PetResource.java",
+      "line": 97,
+      "function": "PetResource.findPetById",
+      "op": "read",
+      "table": "pets",
+      "filter_columns": [
+        "id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/web/VetResource.java",
+      "line": 47,
+      "function": "VetResource.showResourcesVetList",
+      "op": "read",
+      "table": "vets",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/web/VisitResource.java",
+      "line": 64,
+      "function": "VisitResource.create",
+      "op": "write",
+      "table": "visits",
+      "filter_columns": [],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/web/VisitResource.java",
+      "line": 69,
+      "function": "VisitResource.read",
+      "op": "read",
+      "table": "visits",
+      "filter_columns": [
+        "pet_id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/web/VisitResource.java",
+      "line": 74,
+      "function": "VisitResource.read",
+      "op": "read",
+      "table": "visits",
+      "filter_columns": [
+        "pet_id"
+      ],
+      "join_columns": [],
+      "conditions": [],
+      "found_by": "rule"
+    }
+  ],
+  "log_writes": [],
+  "log_formats": [],
+  "config_reads": [
+    {
+      "file": "spring-petclinic-admin-server/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-api-gateway/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-config-server/src/main/resources/application.yml",
+      "line": 11,
+      "name": "spring.cloud.config.server.native.searchLocations",
+      "variable": "GIT_REPO",
+      "required": true,
+      "default": "",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-customers-service/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-discovery-server/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/resources/application.yml",
+      "line": 9,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/resources/application.yml",
+      "line": 15,
+      "name": "spring.ai.openai.api-key",
+      "variable": "OPENAI_API_KEY",
+      "required": false,
+      "default": "demo",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-vets-service/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-visits-service/src/main/resources/application.yml",
+      "line": 5,
+      "name": "spring.config.import",
+      "variable": "CONFIG_SERVER_URL",
+      "required": false,
+      "default": "http://localhost:8888/",
+      "found_by": "rule"
+    }
+  ],
+  "outbound_calls": [
+    {
+      "file": "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/application/CustomersServiceClient.java",
+      "line": 36,
+      "function": "CustomersServiceClient.getOwner",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "http://customers-service/owners/{ownerId}",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/application/VisitsServiceClient.java",
+      "line": 43,
+      "function": "VisitsServiceClient.getVisitsForPets",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "http://visits-service/pets/visits",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIDataProvider.java",
+      "line": 43,
+      "function": "AIDataProvider.getAllOwners",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "http://customers-service/owners",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIDataProvider.java",
+      "line": 66,
+      "function": "AIDataProvider.getVets",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "org.springframework.ai/VectorStore.similaritySearch",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIDataProvider.java",
+      "line": 71,
+      "function": "AIDataProvider.addPetToOwner",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "http://customers-service/owners/{ownerId}/pets",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/AIDataProvider.java",
+      "line": 80,
+      "function": "AIDataProvider.addOwnerToPetclinic",
+      "protocol": "http",
+      "method": "POST",
+      "base": "",
+      "path": "http://customers-service/owners",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/PetclinicChatClient.java",
+      "line": 62,
+      "function": "PetclinicChatClient.exchange",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "org.springframework.ai/ChatClient.call",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/VectorStoreController.java",
+      "line": 67,
+      "function": "VectorStoreController.loadVetDataToVectorStoreOnStartup",
+      "protocol": "http",
+      "method": "GET",
+      "base": "",
+      "path": "http://vets-service/vets",
+      "found_by": "rule"
+    },
+    {
+      "file": "spring-petclinic-genai-service/src/main/java/org/springframework/samples/petclinic/genai/VectorStoreController.java",
+      "line": 80,
+      "function": "VectorStoreController.loadVetDataToVectorStoreOnStartup",
+      "protocol": "http",
+      "method": "CALL",
+      "base": "",
+      "path": "org.springframework.ai/VectorStore.add",
+      "found_by": "rule"
+    }
+  ],
+  "unresolved": []
+}

@@ -1,0 +1,46 @@
+"""Deterministic source file walker, sha256 hasher, and --tables loader."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "site-packages", "vendor",
+    "build", "dist", "target", "tests", "test", "testdata", "migrations", "revisions",
+})
+
+SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
+
+
+def should_skip(path: Path, root: Path) -> bool:
+    rel = path.relative_to(root)
+    if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+        return True
+    name = path.name
+    return (
+        name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go"))
+        or name == "conftest.py"
+        or (name.startswith("test_") and name.endswith(".py"))
+    )
+
+
+def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tuple[str, Path, str]]:
+    """Return sorted list of (rel_posix_path, abs_path, 'sha256:<hex>')."""
+    results: list[tuple[str, Path, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix not in exts:
+            continue
+        if should_skip(path, root):
+            continue
+        rel = path.relative_to(root).as_posix()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        results.append((rel, path, f"sha256:{digest}"))
+    results.sort(key=lambda x: x[0])
+    return results
+
+
+def load_tables(tables_path: Path | None) -> list[str]:
+    if tables_path is None:
+        return []
+    lines = tables_path.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
