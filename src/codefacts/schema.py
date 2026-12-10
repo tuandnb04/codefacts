@@ -22,6 +22,7 @@ class DbAccess:
 @dataclass(frozen=True)
 class LogField:
     name: str
+    # 'from' is a Python keyword; mapped back to "from" in to_dict().
     from_: str = ""
 
     def to_dict(self) -> dict[str, str]:
@@ -85,6 +86,7 @@ class UnresolvedItem:
 
 
 def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
+    # Sort deterministically by (file, line), then serialized JSON to break ties.
     return (
         str(item.get("file", "")),
         int(item.get("line", 0)),

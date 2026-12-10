@@ -17,6 +17,7 @@ from codefacts.schema import (
     UnresolvedItem,
 )
 
+# Pluggable LLM callback: complete(system_prompt, user_prompt) -> response_text
 CompleteFn = Callable[[str, str], str]
 
 PKG_VERSION = "0.1.0"
@@ -25,6 +26,7 @@ PKG_VERSION = "0.1.0"
 def compute_analyzer_version(
     rules_blob: bytes = b"m1-init", prompt_blob: bytes | None = None
 ) -> str:
+    """Build deterministic version string; changes only when code, rules, or prompt change."""
     rules_sha = hashlib.sha256(rules_blob).hexdigest()[:8]
     ver = f"codefacts {PKG_VERSION} rules {rules_sha}"
     if prompt_blob is not None:

@@ -13,6 +13,7 @@ SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
 
 
 def should_skip(path: Path, root: Path) -> bool:
+    """Return True for test, vendor, build, migration, or generated files."""
     rel = path.relative_to(root)
     if any(part in SKIP_DIRS for part in rel.parts[:-1]):
         return True
@@ -40,6 +41,7 @@ def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tup
 
 
 def load_tables(tables_path: Path | None) -> list[str]:
+    """Load optional schema.table whitelist from --tables (one name per line)."""
     if tables_path is None:
         return []
     lines = tables_path.read_text(encoding="utf-8").splitlines()
