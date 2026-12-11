@@ -1,0 +1,162 @@
+"""Scoring utilities for comparing extracted facts against ground-truth JSON."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_PLACEHOLDER_RE = re.compile(r"\{[^}]+\}")
+
+
+def _norm_path(path: str) -> str:
+    return path.split("?", 1)[0].rstrip("/")
+
+
+def _norm_path_placeholders(path: str) -> str:
+    return _PLACEHOLDER_RE.sub("{}", _norm_path(path))
+
+
+def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
+    if pred.get("file") != gold.get("file"):
+        return False
+    if abs(int(pred.get("line", 0)) - int(gold.get("line", 0))) > 2:
+        return False
+    if kind == "db_accesses":
+        return (
+            pred.get("function") == gold.get("function")
+            and pred.get("table") == gold.get("table")
+            and pred.get("op") == gold.get("op")
+        )
+    if kind == "config_reads":
+        return pred.get("variable") == gold.get("variable")
+    if kind == "outbound_calls":
+        return pred.get("function") == gold.get("function") and pred.get("protocol") == gold.get(
+            "protocol"
+        )
+    if kind == "outbound_target":
+        if (
+            pred.get("function") != gold.get("function")
+            or pred.get("protocol") != gold.get("protocol")
+            or pred.get("base") != gold.get("base")
+        ):
+            return False
+        p_path = _norm_path(str(pred.get("path", "")))
+        g_path = _norm_path(str(gold.get("path", "")))
+        if p_path == g_path:
+            return True
+        return _norm_path_placeholders(p_path) == _norm_path_placeholders(g_path)
+    if kind == "log_writes":
+        p_fields = {f.get("name", "") for f in pred.get("fields", [])}
+        g_fields = {f.get("name", "") for f in gold.get("fields", [])}
+        return pred.get("function") == gold.get("function") and p_fields == g_fields
+    if kind == "log_formats":
+        return pred.get("format") == gold.get("format")
+    return False
+
+
+def _has_unresolved(gold: dict[str, Any], unresolved: list[dict[str, Any]]) -> bool:
+    g_file = gold.get("file")
+    g_line = int(gold.get("line", 0))
+    return any(
+        u.get("file") == g_file and abs(int(u.get("line", 0)) - g_line) <= 2 for u in unresolved
+    )
+
+
+def score_reports(
+    facts_data: dict[str, Any], truth_data: dict[str, Any]
+) -> dict[str, dict[str, float | int]]:
+    """Score extracted facts against ground-truth JSON per sections 6.2 & 6.3."""
+    results: dict[str, dict[str, float | int]] = {}
+    specs = (
+        ("db_accesses", "db_accesses"),
+        ("config_reads", "config_reads"),
+        ("outbound_calls", "outbound_calls"),
+        ("outbound_target", "outbound_calls"),
+        ("log_writes", "log_writes"),
+        ("log_formats", "log_formats"),
+    )
+    matched_golds_by_kind: dict[str, set[int]] = {}
+    for out_key, data_key in specs:
+        preds: list[dict[str, Any]] = facts_data.get(data_key, [])
+        golds: list[dict[str, Any]] = truth_data.get(data_key, [])
+        matched_g: set[int] = set()
+        tp = 0
+        for p in preds:
+            for idx, g in enumerate(golds):
+                if idx not in matched_g and _match_fact(out_key, p, g):
+                    matched_g.add(idx)
+                    tp += 1
+                    break
+        matched_golds_by_kind[out_key] = matched_g
+        prec = tp / len(preds) if preds else (1.0 if not golds else 0.0)
+        rec = tp / len(golds) if golds else 1.0
+        results[out_key] = {
+            "tp": tp,
+            "pred": len(preds),
+            "gold": len(golds),
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+        }
+
+    # Table coverage
+    gold_tables = {
+        str(x.get("table", "")) for x in truth_data.get("db_accesses", []) if x.get("table")
+    }
+    pred_tables = {
+        str(x.get("table", "")) for x in facts_data.get("db_accesses", []) if x.get("table")
+    }
+    covered_tables = {
+        str(truth_data["db_accesses"][idx].get("table", ""))
+        for idx in matched_golds_by_kind.get("db_accesses", set())
+    }
+    results["table_coverage"] = {
+        "covered": len(covered_tables),
+        "overlap": len(gold_tables & pred_tables),
+        "pred_tables": len(pred_tables),
+        "gold_tables": len(gold_tables),
+        "coverage": round(len(covered_tables) / len(gold_tables), 4) if gold_tables else 1.0,
+    }
+
+    # filter_columns precision & recall across matched db_accesses
+    db_preds: list[dict[str, Any]] = facts_data.get("db_accesses", [])
+    db_golds: list[dict[str, Any]] = truth_data.get("db_accesses", [])
+    fc_tp = 0
+    fc_pred = 0
+    fc_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
+    fc_matched_g: set[int] = set()
+    for p in db_preds:
+        p_fc = set(p.get("filter_columns", []))
+        if not p_fc:
+            continue
+        fc_pred += len(p_fc)
+        for idx, g in enumerate(db_golds):
+            if idx not in fc_matched_g and _match_fact("db_accesses", p, g):
+                fc_matched_g.add(idx)
+                fc_tp += len(p_fc & set(g.get("filter_columns", [])))
+                break
+    results["filter_columns"] = {
+        "tp": fc_tp,
+        "pred": fc_pred,
+        "gold": fc_gold,
+        "precision": round(fc_tp / fc_pred, 4) if fc_pred else 1.0,
+        "recall": round(fc_tp / fc_gold, 4) if fc_gold else 1.0,
+    }
+
+    # Silent miss rate across the 4 primary fact kinds
+    unres: list[dict[str, Any]] = facts_data.get("unresolved", [])
+    total_gold = 0
+    total_silent = 0
+    for kind in ("db_accesses", "config_reads", "outbound_calls", "log_writes"):
+        golds = truth_data.get(kind, [])
+        matched = matched_golds_by_kind.get(kind, set())
+        total_gold += len(golds)
+        for idx, g in enumerate(golds):
+            if idx not in matched and not _has_unresolved(g, unres):
+                total_silent += 1
+    results["silent_miss"] = {
+        "missed": total_silent,
+        "gold": total_gold,
+        "rate": round(total_silent / total_gold, 4) if total_gold else 0.0,
+    }
+
+    return results

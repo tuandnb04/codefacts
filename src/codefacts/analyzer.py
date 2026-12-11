@@ -1,4 +1,5 @@
 """Core analyzer interfaces and version helpers."""
+
 from __future__ import annotations
 
 import hashlib
@@ -53,8 +54,6 @@ class FileFacts:
 
 
 class LanguageAnalyzer(Protocol):
-    # TODO(M1): Tạo module mới (vd: codefacts/python_analyzer.py) implement Protocol này
-    #           cho Python (config_reads, db_accesses, outbound_calls, log_writes, log_formats).
     suffixes: frozenset[str]
 
     def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None: ...

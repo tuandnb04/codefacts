@@ -1,13 +1,37 @@
 """Deterministic source file walker, sha256 hasher, and --tables loader."""
+
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
-SKIP_DIRS = frozenset({
-    ".git", ".venv", "venv", "node_modules", "site-packages", "vendor",
-    "build", "dist", "target", "tests", "test", "testdata", "migrations", "revisions",
-})
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "site-packages",
+        "vendor",
+        "build",
+        "dist",
+        "target",
+        "tests",
+        "test",
+        "testdata",
+        "migrations",
+        "revisions",
+        ".semgrep",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".eggs",
+    }
+)
 
 SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
 
@@ -28,14 +52,19 @@ def should_skip(path: Path, root: Path) -> bool:
 def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tuple[str, Path, str]]:
     """Return sorted list of (rel_posix_path, abs_path, 'sha256:<hex>')."""
     results: list[tuple[str, Path, str]] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix not in exts:
-            continue
-        if should_skip(path, root):
-            continue
-        rel = path.relative_to(root).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        results.append((rel, path, f"sha256:{digest}"))
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        filenames.sort()
+        base = Path(dirpath)
+        for fname in filenames:
+            path = base / fname
+            if path.suffix not in exts:
+                continue
+            if should_skip(path, root):
+                continue
+            rel = path.relative_to(root).as_posix()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            results.append((rel, path, f"sha256:{digest}"))
     results.sort(key=lambda x: x[0])
     return results
 

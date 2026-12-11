@@ -1,0 +1,166 @@
+"""Built-in declarative client SDK specifications for Python outbound_calls."""
+
+from __future__ import annotations
+
+from codefacts.registry import SdkSpec, register_sdk_spec
+
+_BUILTIN_SPECS: tuple[SdkSpec, ...] = (
+    SdkSpec(
+        name="stripe",
+        imports=("stripe",),
+        module_call_style=True,
+        deny_methods=frozenset({"error", "api_key", "api_base"}),
+    ),
+    SdkSpec(
+        name="braintree",
+        imports=("braintree",),
+        client_classes=("BraintreeGateway",),
+        factory_funcs=("BraintreeGateway", "braintree.BraintreeGateway"),
+        chained_resource_style=True,
+    ),
+    SdkSpec(
+        name="razorpay",
+        imports=("razorpay",),
+        client_classes=("Client",),
+        factory_funcs=("Client", "razorpay.Client"),
+        chained_resource_style=True,
+    ),
+    SdkSpec(
+        name="authorizenet",
+        imports=("authorizenet",),
+        class_suffixes=("Controller",),
+        url_constants=(
+            ("SANDBOX", "https://apitest.authorize.net/xml/v1/request.api"),
+            ("PRODUCTION", "https://api2.authorize.net/xml/v1/request.api"),
+        ),
+        allow_methods=frozenset({"execute"}),
+    ),
+    SdkSpec(
+        name="boto3",
+        imports=("boto3",),
+        factory_funcs=("boto3.client", "boto3.resource"),
+        deny_methods=frozenset(
+            {
+                "get_paginator",
+                "get_waiter",
+                "generate_presigned_url",
+                "exceptions",
+            }
+        ),
+    ),
+    SdkSpec(
+        name="google.cloud.pubsub_v1",
+        imports=("google.cloud.pubsub_v1", "pubsub_v1"),
+        client_classes=("PublisherClient", "SubscriberClient"),
+        allow_methods=frozenset(
+            {"publish", "pull", "acknowledge", "create_topic", "create_subscription"}
+        ),
+    ),
+    SdkSpec(
+        name="google.cloud.secretmanager_v1",
+        imports=("google.cloud.secretmanager_v1", "secretmanager_v1"),
+        client_classes=("SecretManagerServiceClient",),
+        allow_methods=frozenset(
+            {
+                "access_secret_version",
+                "create_secret",
+                "add_secret_version",
+                "get_secret",
+            }
+        ),
+    ),
+    SdkSpec(
+        name="langchain_google_genai",
+        imports=("langchain_google_genai",),
+        client_classes=(
+            "ChatGoogleGenerativeAI",
+            "GoogleGenerativeAI",
+            "GoogleGenerativeAIEmbeddings",
+        ),
+        allow_methods=frozenset(
+            {"invoke", "ainvoke", "stream", "batch", "embed_query", "embed_documents"}
+        ),
+    ),
+    SdkSpec(
+        name="slack_sdk",
+        imports=("slack_sdk", "slack_bolt"),
+        client_classes=("WebClient", "AsyncWebClient", "WebhookClient"),
+    ),
+    SdkSpec(
+        name="googleapiclient",
+        imports=("googleapiclient",),
+        factory_funcs=("build", "googleapiclient.discovery.build"),
+        chained_resource_style=True,
+    ),
+    SdkSpec(
+        name="jira",
+        imports=("jira",),
+        client_classes=("JIRA",),
+    ),
+    SdkSpec(
+        name="pdpyras",
+        imports=("pdpyras",),
+        client_classes=("APISession", "EventsAPISession", "ChangeEventsAPISession"),
+        allow_methods=frozenset(
+            {
+                "rget",
+                "rpost",
+                "rput",
+                "rdelete",
+                "get",
+                "post",
+                "put",
+                "delete",
+                "iter_all",
+                "jget",
+                "trigger",
+                "acknowledge",
+                "resolve",
+            }
+        ),
+    ),
+    SdkSpec(
+        name="atlassian",
+        imports=("atlassian",),
+        client_classes=("Confluence", "Jira", "Bitbucket"),
+    ),
+    SdkSpec(
+        name="duo_client",
+        imports=("duo_client",),
+        client_classes=("Auth", "Admin", "Accounts"),
+        factory_funcs=(
+            "Auth",
+            "Admin",
+            "Accounts",
+            "duo_client.Auth",
+            "duo_client.Admin",
+            "duo_client.Accounts",
+        ),
+        module_call_style=True,
+    ),
+    SdkSpec(
+        name="msal",
+        imports=("msal",),
+        client_classes=("ConfidentialClientApplication", "PublicClientApplication"),
+        allow_methods=frozenset(
+            {
+                "acquire_token_for_client",
+                "acquire_token_by_authorization_code",
+                "acquire_token_silent",
+                "acquire_token_by_username_password",
+            }
+        ),
+    ),
+    SdkSpec(
+        name="openai",
+        imports=("openai",),
+        client_classes=("OpenAI", "AsyncOpenAI", "AzureOpenAI"),
+        chained_resource_style=True,
+        allow_methods=frozenset({"create", "retrieve", "list", "delete", "stream", "parse"}),
+    ),
+)
+
+
+def register_builtin_sdks() -> None:
+    for spec in _BUILTIN_SPECS:
+        register_sdk_spec(spec)

@@ -8,7 +8,7 @@ def test_extract_python_all_four_facts_and_determinism(tmp_path: Path) -> None:
     app = tmp_path / "orders"
     app.mkdir()
     (app / "service.py").write_text(
-        '''import logging
+        """import logging
 import os
 import requests
 
@@ -23,7 +23,7 @@ def process_order(order_id: int, dynamic_url: str) -> None:
     logger.info("charging", extra={"order_id": order_id})
     requests.post(f"{PAYMENTS_URL}/v1/charges")
     requests.get(dynamic_url)
-''',
+""",
         encoding="utf-8",
     )
 
@@ -49,9 +49,7 @@ def process_order(order_id: int, dynamic_url: str) -> None:
 
 def test_score_reports_self_match() -> None:
     sample = {
-        "db_accesses": [
-            {"file": "a.py", "line": 10, "function": "f", "table": "t", "op": "read"}
-        ],
+        "db_accesses": [{"file": "a.py", "line": 10, "function": "f", "table": "t", "op": "read"}],
         "config_reads": [{"file": "a.py", "line": 5, "variable": "V"}],
         "outbound_calls": [
             {
@@ -63,9 +61,7 @@ def test_score_reports_self_match() -> None:
                 "path": "/x/",
             }
         ],
-        "log_writes": [
-            {"file": "a.py", "line": 12, "function": "f", "fields": [{"name": "id"}]}
-        ],
+        "log_writes": [{"file": "a.py", "line": 12, "function": "f", "fields": [{"name": "id"}]}],
     }
     scores = score_reports(sample, sample)
     for k in ("db_accesses", "config_reads", "outbound_calls", "outbound_target", "log_writes"):

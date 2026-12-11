@@ -1,4 +1,5 @@
 """Output JSON schema dataclasses for codefacts."""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +18,11 @@ class DbAccess:
     join_columns: list[str] = field(default_factory=list)
     conditions: list[str] = field(default_factory=list)
     found_by: str = "rule"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "filter_columns", sorted(set(self.filter_columns)))
+        object.__setattr__(self, "join_columns", sorted(set(self.join_columns)))
+        object.__setattr__(self, "conditions", sorted(set(self.conditions)))
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,18 @@ def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
     )
 
 
+def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    unique.sort(key=_sort_key)
+    return unique
+
+
 @dataclass
 class CodeFactsReport:
     analyzer_version: str
@@ -111,12 +129,12 @@ class CodeFactsReport:
             "analyzer_version": self.analyzer_version,
             "complete": self.complete,
             "files": dict(sorted(self.files.items())),
-            "db_accesses": sorted((asdict(x) for x in self.db_accesses), key=_sort_key),
-            "log_writes": sorted((x.to_dict() for x in self.log_writes), key=_sort_key),
-            "log_formats": sorted((asdict(x) for x in self.log_formats), key=_sort_key),
-            "config_reads": sorted((asdict(x) for x in self.config_reads), key=_sort_key),
-            "outbound_calls": sorted((asdict(x) for x in self.outbound_calls), key=_sort_key),
-            "unresolved": sorted((asdict(x) for x in self.unresolved), key=_sort_key),
+            "db_accesses": _dedup_sort([asdict(x) for x in self.db_accesses]),
+            "log_writes": _dedup_sort([x.to_dict() for x in self.log_writes]),
+            "log_formats": _dedup_sort([asdict(x) for x in self.log_formats]),
+            "config_reads": _dedup_sort([asdict(x) for x in self.config_reads]),
+            "outbound_calls": _dedup_sort([asdict(x) for x in self.outbound_calls]),
+            "unresolved": _dedup_sort([asdict(x) for x in self.unresolved]),
         }
 
     def to_json(self) -> str:

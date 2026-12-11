@@ -6,88 +6,20 @@ import argparse
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
+import codefacts.languages  # noqa: F401  # registers built-in language analyzers
 from codefacts.analyzer import (
     AnalyzerContext,
-    LanguageAnalyzer,
     compute_analyzer_version,
     merge_into_report,
 )
-from codefacts.python_analyzer import PythonAnalyzer
+from codefacts.registry import get_analyzers
 from codefacts.scanner import collect_files, load_tables
 from codefacts.schema import CodeFactsReport
+from codefacts.scorer import _match_fact, score_reports
 
+__all__ = ["_match_fact", "build_parser", "main", "score_reports"]
 
-def _norm_path(path: str) -> str:
-    return path.split("?", 1)[0].rstrip("/")
-
-
-def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
-    if pred.get("file") != gold.get("file"):
-        return False
-    if abs(int(pred.get("line", 0)) - int(gold.get("line", 0))) > 2:
-        return False
-    if kind == "db_accesses":
-        return (
-            pred.get("function") == gold.get("function")
-            and pred.get("table") == gold.get("table")
-            and pred.get("op") == gold.get("op")
-        )
-    if kind == "config_reads":
-        return pred.get("variable") == gold.get("variable")
-    if kind == "outbound_calls":
-        return (
-            pred.get("function") == gold.get("function")
-            and pred.get("protocol") == gold.get("protocol")
-        )
-    if kind == "outbound_target":
-        return (
-            pred.get("function") == gold.get("function")
-            and pred.get("protocol") == gold.get("protocol")
-            and pred.get("base") == gold.get("base")
-            and _norm_path(str(pred.get("path", ""))) == _norm_path(str(gold.get("path", "")))
-        )
-    if kind == "log_writes":
-        p_fields = {f.get("name", "") for f in pred.get("fields", [])}
-        g_fields = {f.get("name", "") for f in gold.get("fields", [])}
-        return pred.get("function") == gold.get("function") and p_fields == g_fields
-    return False
-
-
-def score_reports(
-    facts_data: dict[str, Any], truth_data: dict[str, Any]
-) -> dict[str, dict[str, float | int]]:
-    """Score extracted facts against ground-truth JSON per section 6.2."""
-    results: dict[str, dict[str, float | int]] = {}
-    specs = (
-        ("db_accesses", "db_accesses"),
-        ("config_reads", "config_reads"),
-        ("outbound_calls", "outbound_calls"),
-        ("outbound_target", "outbound_calls"),
-        ("log_writes", "log_writes"),
-    )
-    for out_key, data_key in specs:
-        preds: list[dict[str, Any]] = facts_data.get(data_key, [])
-        golds: list[dict[str, Any]] = truth_data.get(data_key, [])
-        matched_g: set[int] = set()
-        tp = 0
-        for p in preds:
-            for idx, g in enumerate(golds):
-                if idx not in matched_g and _match_fact(out_key, p, g):
-                    matched_g.add(idx)
-                    tp += 1
-                    break
-        prec = tp / len(preds) if preds else 0.0
-        rec = tp / len(golds) if golds else 0.0
-        results[out_key] = {
-            "tp": tp,
-            "pred": len(preds),
-            "gold": len(golds),
-            "precision": round(prec, 4),
-            "recall": round(rec, 4),
-        }
-    return results
 
 def build_parser() -> argparse.ArgumentParser:
     """Configure CLI subcommands: extract, version, and score."""
@@ -110,8 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _load_rules_blob() -> bytes:
-    rules_path = Path(__file__).with_name("python_analyzer.py")
-    return rules_path.read_bytes() if rules_path.exists() else b"m1-init"
+    pkg_dir = Path(__file__).parent
+    parts: list[bytes] = []
+    for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
+        rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
+        parts.append(rel + b"\0" + py_file.read_bytes() + b"\0")
+    return b"".join(parts) if parts else b"m1-init"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -124,7 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "extract":
         files = collect_files(args.dir)
         ctx = AnalyzerContext(root=args.dir, tables=load_tables(args.tables))
-        analyzers: list[LanguageAnalyzer] = [PythonAnalyzer()]
+        analyzers = get_analyzers()
         report = CodeFactsReport(
             analyzer_version=compute_analyzer_version(rules_blob=_load_rules_blob()),
             complete=True,
@@ -144,11 +80,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
         truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
         scores = score_reports(facts_data, truth_data)
-        for kind, s in scores.items():
+        for kind in (
+            "db_accesses",
+            "config_reads",
+            "outbound_calls",
+            "outbound_target",
+            "log_writes",
+            "log_formats",
+            "filter_columns",
+        ):
+            s = scores[kind]
             print(
-                f"{kind:16s} | TP={int(s['tp']):3d} pred={int(s['pred']):3d} "
-                f"gold={int(s['gold']):3d} | P={s['precision']:.1%} R={s['recall']:.1%}"
+                f"{kind:16s} | TP={int(s['tp']):4d} pred={int(s['pred']):4d} "
+                f"gold={int(s['gold']):4d} | P={s['precision']:.1%} R={s['recall']:.1%}"
             )
+        tc = scores["table_coverage"]
+        print(
+            f"{'table_coverage':16s} | covered={int(tc['covered']):3d}/{int(tc['gold_tables']):3d} "
+            f"overlap={int(tc['overlap']):3d} | cov={tc['coverage']:.1%}"
+        )
+        sm = scores["silent_miss"]
+        print(
+            f"{'silent_miss':16s} | missed={int(sm['missed']):4d}/{int(sm['gold']):4d} "
+            f"| rate={sm['rate']:.1%}"
+        )
         return 0
 
     return 1

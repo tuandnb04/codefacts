@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from codefacts.cli import main
 
 
-def test_version(capsys) -> None:
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["version"])
     assert rc == 0
     out = capsys.readouterr().out.strip()
