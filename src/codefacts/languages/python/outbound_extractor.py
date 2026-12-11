@@ -175,6 +175,7 @@ def _bind_sdk_vars(
     imap: ImportMap,
     index: RepoIndex,
     specs: dict[str, SdkSpec],
+    config_names: set[str],
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
     """Return (sdk_vars, grpc_stubs) for a scope."""
     sdk_vars: dict[str, tuple[str, str]] = {}
@@ -221,7 +222,11 @@ def _bind_sdk_vars(
             rfn in ("grpc.insecure_channel", "grpc.secure_channel", "grpc.aio.insecure_channel")
             and pos
         ):
-            grpc_channels[lname] = node_text(pos[0], src)
+            arg0 = pos[0]
+            arg0_t = node_text(arg0, src)
+            grpc_channels[lname] = (
+                arg0_t if arg0.type == "identifier" and arg0_t in config_names else ""
+            )
             continue
 
         if rfn_short.endswith("Stub") and len(rfn_short) > 4:
@@ -264,6 +269,17 @@ def _bind_sdk_vars(
             if sp.class_suffixes and any(rfn_short.endswith(suf) for suf in sp.class_suffixes):
                 sdk_vars[lname] = (sname, rfn_short)
                 break
+
+        # Chained resource binding: doc_client = service.documents()
+        if right.child_by_field_name("function") is not None:
+            fn_c = right.child_by_field_name("function")
+            if fn_c is not None and fn_c.type == "attribute":
+                obj_t = node_text(fn_c.child_by_field_name("object"), src)
+                res_t = node_text(fn_c.child_by_field_name("attribute"), src)
+                if obj_t in sdk_vars:
+                    sname, svc_hint = sdk_vars[obj_t]
+                    new_hint = f"{svc_hint}.{res_t}" if svc_hint else res_t
+                    sdk_vars[lname] = (sname, new_hint)
 
     return sdk_vars, grpc_stubs
 
@@ -315,6 +331,17 @@ def _try_dispatch_wrapper(
                 base="",
                 path=f"{sname}/{prefix}.{meth_str}",
             )
+        if s0 and any("googleapiclient" in m for m in sdk_vars.values()):
+            res = s0[0][0]
+            return OutboundCall(
+                file=rel_path,
+                line=line,
+                function=fn,
+                protocol="http",
+                method="CALL",
+                base="",
+                path=f"googleapiclient/{res}.{meth_str}",
+            )
     else:
         r0_text = node_text(obj_arg, src).split(".")[0]
         if r0_text in sdk_vars:
@@ -354,7 +381,9 @@ def extract_outbound_calls(
     mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
     consts = {**index.global_constants, **mod_consts}
 
-    mod_sdk_vars, mod_grpc_stubs = _bind_sdk_vars(tree.root_node, src, imap, index, specs)
+    mod_sdk_vars, mod_grpc_stubs = _bind_sdk_vars(
+        tree.root_node, src, imap, index, specs, config_names
+    )
     has_locust = imap.has_package("locust")
 
     scope_cache: dict[
@@ -368,7 +397,7 @@ def extract_outbound_calls(
         sid = snode.start_byte
         if sid not in scope_cache:
             fs = collect_scope(snode, src, consts)
-            sv, gs = _bind_sdk_vars(snode, src, imap, index, specs)
+            sv, gs = _bind_sdk_vars(snode, src, imap, index, specs, config_names)
             scope_cache[sid] = (fs, {**mod_sdk_vars, **sv}, {**mod_grpc_stubs, **gs})
         return scope_cache[sid]
 
@@ -440,18 +469,31 @@ def extract_outbound_calls(
         if root_base in sdk_vars:
             sname, svc_hint = sdk_vars[root_base]
             sp = specs[sname]
-            if last_attr in sp.deny_methods:
-                continue
-            if sp.allow_methods and last_attr not in sp.allow_methods:
-                continue
-            if sname == "googleapiclient" and last_attr == "execute" and len(steps) >= 2:
-                chain_parts = root_attrs + [s[0] for s in steps[:-1]]
+            exec_idx = next((i for i, s in enumerate(steps) if s[0] == "execute"), -1)
+            if sname == "googleapiclient" and exec_idx >= 1:
+                chain_parts = root_attrs + [s[0] for s in steps[:exec_idx]]
                 path = (
                     f"googleapiclient/{svc_hint}.{'.'.join(chain_parts)}"
                     if svc_hint
                     else f"googleapiclient/{'.'.join(chain_parts)}"
                 )
-            elif sname == "boto3" and svc_hint:
+                calls.append(
+                    OutboundCall(
+                        file=rel_path,
+                        line=line,
+                        function=fn,
+                        protocol="http",
+                        method="CALL",
+                        base="",
+                        path=path,
+                    )
+                )
+                continue
+            if last_attr in sp.deny_methods:
+                continue
+            if sp.allow_methods and last_attr not in sp.allow_methods:
+                continue
+            if sname == "boto3" and svc_hint:
                 path = f"boto3/{svc_hint}.{last_attr}"
             elif sp.class_suffixes and svc_hint:
                 path = f"{sname}/{svc_hint}.{last_attr}"
@@ -503,12 +545,17 @@ def extract_outbound_calls(
             or root_text in index.http_client_symbols
             or (has_locust and (root_text == "self.client" or root_text.endswith(".client")))
         )
-        if is_http_receiver and (last_attr in _HTTP_METHODS or last_attr == "send_request"):
-            method = last_attr.upper()
-            url_node = last_pos[0] if last_pos else last_kw.get("url")
-            if method in ("REQUEST", "SEND_REQUEST") and len(last_pos) >= 2:
-                method = strip_quotes(node_text(last_pos[0], src)).upper() or "GET"
-                url_node = last_pos[1]
+        http_step = next(
+            (s for s in steps if s[0] in _HTTP_METHODS or s[0] == "send_request"),
+            None,
+        )
+        if is_http_receiver and http_step is not None:
+            h_attr, _, h_pos, h_kw = http_step
+            method = h_attr.upper()
+            url_node = h_pos[0] if h_pos else h_kw.get("url")
+            if method in ("REQUEST", "SEND_REQUEST") and len(h_pos) >= 2:
+                method = strip_quotes(node_text(h_pos[0], src)).upper() or "GET"
+                url_node = h_pos[1]
             cands = _resolve_url_candidates(
                 url_node, src, scope, consts, config_names, sdk_url_consts
             )

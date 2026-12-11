@@ -185,7 +185,8 @@ class ImportMap:
 
     def has_package(self, pkg: str) -> bool:
         return any(m == pkg or m.startswith(pkg + ".") for m in self.all_modules) or any(
-            mod == pkg or mod.startswith(pkg + ".") for mod, _ in self.symbols.values()
+            mod == pkg or mod.startswith(pkg + ".") or orig == pkg or f"{mod}.{orig}" == pkg
+            for mod, orig in self.symbols.values()
         )
 
 
@@ -249,7 +250,10 @@ def clean_type_annotation(text: str) -> str:
     if "|" in t:
         parts = [strip_quotes(p.strip()) for p in t.split("|") if p.strip() != "None"]
         t = parts[0] if parts else t
-    m = re.match(r"^(?:Optional|Annotated|List|list|Sequence|Iterable|Set|set)\[(.+)\]$", t)
+    m = re.match(
+        r"^(?:Optional|Annotated|List|list|Sequence|Iterable|Set|set|QuerySet|Manager)\[(.+)\]$",
+        t,
+    )
     if m:
         inner = m.group(1).split(",")[0].strip()
         t = strip_quotes(inner)

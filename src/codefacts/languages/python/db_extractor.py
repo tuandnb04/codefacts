@@ -154,6 +154,10 @@ def _resolve_expr_model(
         return None
     if expr_node.type == "identifier":
         vname = node_text(expr_node, src)
+        if vname == "self":
+            cls_name = enclosing_class_name(expr_node, src)
+            if cls_name in index.django_models:
+                return index.django_models[cls_name]
         if vname in scope.param_types:
             tname = scope.param_types[vname]
             if tname in index.django_models:
@@ -203,6 +207,8 @@ def _map_django_field(
 
     if len(segs) == 1:
         f = segs[0]
+        if f in model.m2m_targets or (model.name, f) in index.reverse_relations:
+            return
         if f == "pk":
             real_col = model.pk_column
         elif f in model.fk_columns:
@@ -338,15 +344,38 @@ def _resolve_django_target(
                     dj_model = index.django_models[target_name]
                     is_dj_chain = True
 
-    if not is_dj_chain and len(steps) == 1 and step_names[0] in ("save", "delete"):
+    if (
+        not is_dj_chain
+        and len(steps) == 1
+        and step_names[0]
+        in (
+            "save",
+            "delete",
+            "refresh_from_db",
+        )
+    ):
         inst_m = _resolve_expr_model(root, src, scope, index)
         if inst_m is not None and not inst_m.abstract:
             tbl = index.resolve_table(inst_m.table, ctx)
             if tbl:
-                accesses.append(
-                    DbAccess(file=rel_path, line=line, function=fn, op="write", table=tbl)
-                )
+                op = "read" if step_names[0] == "refresh_from_db" else "write"
+                accesses.append(DbAccess(file=rel_path, line=line, function=fn, op=op, table=tbl))
             return None, True
+
+    if not is_dj_chain and root.type == "call":
+        r_fn = node_text(root.child_by_field_name("function"), src).split(".")[-1]
+        if r_fn in index.qs_factories:
+            mname = index.qs_factories[r_fn]
+            if mname in index.django_models:
+                return index.django_models[mname], False
+
+    if not is_dj_chain and root.type == "identifier":
+        r_txt = node_text(root, src)
+        t_name = scope.param_types.get(r_txt, "")
+        if t_name in index.django_models and any(
+            m in _DJANGO_READ_OPS or m in _DJANGO_WRITE_OPS for m in step_names
+        ):
+            return index.django_models[t_name], False
 
     return (dj_model if is_dj_chain else None), False
 
@@ -397,23 +426,6 @@ def _extract_django_chain(
                 _extract_q_filters(
                     p_arg, src, dj_model, index, filter_cols, join_cols, conditions, extra_accesses
                 )
-        elif mname in ("prefetch_related", "select_related"):
-            for p_arg in pos:
-                if p_arg.type == "string" and not any(
-                    c.type == "interpolation" for c in p_arg.children
-                ):
-                    cur_m: DjangoModelInfo | None = dj_model
-                    for seg in strip_quotes(node_text(p_arg, src)).split("__"):
-                        if cur_m is None:
-                            break
-                        t_name = (
-                            cur_m.fk_targets.get(seg)
-                            or cur_m.m2m_targets.get(seg)
-                            or index.reverse_relations.get((cur_m.name, seg))
-                        )
-                        cur_m = index.django_models.get(t_name) if t_name else None
-                        if cur_m is not None and not cur_m.abstract:
-                            extra_accesses.append((cur_m.table, [], []))
 
     tbl = index.resolve_table(dj_model.table, ctx)
     if tbl is None:
@@ -540,6 +552,18 @@ def _try_sqlalchemy_chain(
                 accesses.append(
                     DbAccess(file=rel_path, line=line, function=fn, op="write", table=tbl)
                 )
+        else:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason=(
+                        f"Dynamic SQLAlchemy model '{node_text(first_pos[0], src)}' "
+                        "could not be statically resolved"
+                    ),
+                )
+            )
         return True
 
     if first_m == "get" and first_pos:
@@ -600,6 +624,15 @@ def extract_db_accesses(
         scope = get_scope(node)
         root, steps = unwind_call_chain(node, src)
         if not steps:
+            fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
+            if fn_short in index.qs_factories:
+                mname = index.qs_factories[fn_short]
+                if mname in index.django_models and not index.django_models[mname].abstract:
+                    tbl = index.resolve_table(index.django_models[mname].table, ctx)
+                    if tbl:
+                        accesses.append(
+                            DbAccess(file=rel_path, line=line, function=fn, op="read", table=tbl)
+                        )
             continue
 
         root_text = node_text(root, src)
@@ -732,6 +765,9 @@ def _extract_sa_filter(
         if cur.type == "comparison_operator":
             children = cur.named_children
             if len(children) >= 2 and children[0].type == "attribute":
+                obj_name = node_text(children[0].child_by_field_name("object"), src)
+                if obj_name != primary.name:
+                    continue
                 col = node_text(children[0].child_by_field_name("attribute"), src)
                 filter_cols.append(col)
                 if "==" in node_text(cur, src):
@@ -748,6 +784,9 @@ def _extract_sa_filter(
                     and obj is not None
                     and obj.type == "attribute"
                 ):
+                    obj_name = node_text(obj.child_by_field_name("object"), src)
+                    if obj_name != primary.name:
+                        continue
                     col = node_text(obj.child_by_field_name("attribute"), src)
                     filter_cols.append(col)
 

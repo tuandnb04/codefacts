@@ -113,6 +113,7 @@ class RepoIndex:
     enum_values: dict[tuple[str, str], str] = field(default_factory=dict)
     log_helpers: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
     sql_builders: dict[str, str] = field(default_factory=dict)
+    qs_factories: dict[str, str] = field(default_factory=dict)
     formatter_classes: set[str] = field(default_factory=set)
     module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
     global_constants: dict[str, str] = field(default_factory=dict)
@@ -377,10 +378,24 @@ def _index_functions(
                                     method_param_idx=pnames.index(m_txt),
                                 )
 
+            ret_type_n = node.child_by_field_name("return_type")
+            if ret_type_n is not None:
+                rt_str = node_text(ret_type_n, src)
+                if "QuerySet" in rt_str:
+                    m_qs = re.search(r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", rt_str)
+                    if m_qs and m_qs.group(1) in idx.django_models:
+                        idx.qs_factories[fn_name] = m_qs.group(1)
+
             for ret in walk(body):
                 if ret.type != "return_statement" or not ret.named_children:
                     continue
                 rval = ret.named_children[0]
+                if rval.type == "call":
+                    rtext = node_text(rval, src)
+                    if ".objects." in rtext:
+                        m_name = rtext.split(".objects.", 1)[0].split(".")[-1].strip()
+                        if m_name in idx.django_models:
+                            idx.qs_factories.setdefault(fn_name, m_name)
                 if rval.type == "dictionary":
                     templates = _extract_dict_log_templates(rval, src)
                     if templates:
@@ -534,8 +549,6 @@ def build_repo_index(
     sa_candidates: dict[str, tuple[str, Node, bytes, list[str]]] = {}
     for rel_path, cls_node, src, bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
-        if cname in pydantic_classes:
-            continue
         body_text = node_text(cls_node.child_by_field_name("body"), src)
         is_sa = (
             any(b in _SA_BASE_HINTS for b in bases)
@@ -546,6 +559,8 @@ def build_repo_index(
         is_dj = any(b in _DJANGO_BASE_HINTS for b in bases) or "models.Model" in node_text(
             cls_node.child_by_field_name("superclasses"), src
         )
+        if any(b in pydantic_classes for b in bases) and not is_sa and not is_dj:
+            continue
         if is_sa and not is_dj:
             sa_candidates[cname] = (rel_path, cls_node, src, bases)
         elif is_dj:
