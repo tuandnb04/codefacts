@@ -6,7 +6,6 @@ from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
-    ImportMap,
     call_args,
     collect_scope,
     enclosing_function,
@@ -150,7 +149,6 @@ def extract_logs(
     rel_path: str,
     tree: Tree,
     src: bytes,
-    imap: ImportMap,
     index: RepoIndex,
 ) -> tuple[list[LogWrite], list[LogFormat]]:
     """Extract log_writes and log_formats from a Python file."""

@@ -290,13 +290,14 @@ def _resolve_django_target(
     fn: str,
     src: bytes,
     scope: FunctionScope,
+    imap: ImportMap,
     index: RepoIndex,
     ctx: AnalyzerContext,
     accesses: list[DbAccess],
     unresolved: list[UnresolvedItem],
-) -> tuple[DjangoModelInfo | None, bool]:
-    """Resolve a chained call's root to a Django model or emit an unresolved/instance write."""
-    dj_model: DjangoModelInfo | None = None
+) -> tuple[list[DjangoModelInfo], bool]:
+    """Resolve a chained call's root to Django model(s) or emit an unresolved/instance write."""
+    dj_models: list[DjangoModelInfo] = []
     is_dj_chain = False
 
     if root.type == "attribute":
@@ -307,22 +308,36 @@ def _resolve_django_target(
             cls_name = enclosing_class_name(node, src)
             if cls_name:
                 r_obj_text = cls_name
+        r_obj_short = r_obj_text.split(".")[-1]
+
+        if r_obj_text == "self.model" and r_attr == "objects":
+            cls_name = enclosing_class_name(node, src)
+            for mname in index.class_model_bindings.get(cls_name, []):
+                if mname in index.django_models:
+                    dj_models.append(index.django_models[mname])
+            if dj_models:
+                return dj_models, False
+
         if r_attr in ("objects", "_default_manager") or (
-            r_obj_text in index.django_models
-            and r_attr in index.django_models[r_obj_text].custom_managers
+            r_obj_short in index.django_models
+            and r_attr in index.django_models[r_obj_short].custom_managers
         ):
-            if r_obj_text in index.django_models:
-                dj_model = index.django_models[r_obj_text]
+            if r_obj_short in index.django_models:
+                dj_models.append(index.django_models[r_obj_short])
                 is_dj_chain = True
-            elif r_obj is not None and r_obj.type == "identifier" and r_attr == "objects":
-                if r_obj_text and r_obj_text[0].isupper():
+            elif r_obj is not None and r_attr == "objects":
+                if r_obj_short and r_obj_short[0].isupper():
+                    if imap.symbols.get(r_obj_short, ("", ""))[0].startswith("django."):
+                        return [], True
                     tbl_guess = (
-                        index.resolve_table(r_obj_text.lower(), ctx, strict_whitelist=False)
-                        or r_obj_text.lower()
+                        index.resolve_table(r_obj_short.lower(), ctx, strict_whitelist=False)
+                        or r_obj_short.lower()
                     )
-                    dj_model = DjangoModelInfo(name=r_obj_text, app_label="", table=tbl_guess)
+                    dj_models.append(
+                        DjangoModelInfo(name=r_obj_short, app_label="", table=tbl_guess)
+                    )
                     is_dj_chain = True
-                else:
+                elif r_obj.type == "identifier":
                     unresolved.append(
                         UnresolvedItem(
                             file=rel_path,
@@ -333,7 +348,7 @@ def _resolve_django_target(
                             ),
                         )
                     )
-                    return None, True
+                    return [], True
         else:
             base_m = _resolve_expr_model(r_obj, src, scope, index)
             if base_m is not None:
@@ -341,7 +356,7 @@ def _resolve_django_target(
                     (base_m.name, r_attr)
                 ) or base_m.m2m_targets.get(r_attr)
                 if target_name and target_name in index.django_models:
-                    dj_model = index.django_models[target_name]
+                    dj_models.append(index.django_models[target_name])
                     is_dj_chain = True
 
     if (
@@ -360,14 +375,14 @@ def _resolve_django_target(
             if tbl:
                 op = "read" if step_names[0] == "refresh_from_db" else "write"
                 accesses.append(DbAccess(file=rel_path, line=line, function=fn, op=op, table=tbl))
-            return None, True
+            return [], True
 
     if not is_dj_chain and root.type == "call":
         r_fn = node_text(root.child_by_field_name("function"), src).split(".")[-1]
         if r_fn in index.qs_factories:
             mname = index.qs_factories[r_fn]
             if mname in index.django_models:
-                return index.django_models[mname], False
+                return [index.django_models[mname]], False
 
     if not is_dj_chain and root.type == "identifier":
         r_txt = node_text(root, src)
@@ -375,9 +390,9 @@ def _resolve_django_target(
         if t_name in index.django_models and any(
             m in _DJANGO_READ_OPS or m in _DJANGO_WRITE_OPS for m in step_names
         ):
-            return index.django_models[t_name], False
+            return [index.django_models[t_name]], False
 
-    return (dj_model if is_dj_chain else None), False
+    return (dj_models if is_dj_chain else []), False
 
 
 def _extract_django_chain(
@@ -519,6 +534,7 @@ def _try_sqlalchemy_chain(
             op = "write" if any(m in _SA_WRITE_TERMINALS for m in step_names) else "read"
             sa_fc: list[str] = []
             sa_conds: list[str] = []
+            joined_models: list[SqlAlchemyModelInfo] = []
             for mname, _, pos, kw in steps[1:]:
                 if mname == "filter":
                     for p_arg in pos:
@@ -529,6 +545,14 @@ def _try_sqlalchemy_chain(
                         lit = _literal_str(v, src)
                         if lit is not None:
                             sa_conds.append(f"{k} = {lit}")
+                elif mname in ("join", "outerjoin") and pos:
+                    jname = node_text(pos[0], src).split(".")[0].strip()
+                    if (
+                        jname in index.sa_models
+                        and jname != primary.name
+                        and index.sa_models[jname] not in joined_models
+                    ):
+                        joined_models.append(index.sa_models[jname])
             tbl = index.resolve_table(primary.table, ctx)
             if tbl:
                 accesses.append(
@@ -542,6 +566,26 @@ def _try_sqlalchemy_chain(
                         conditions=sa_conds,
                     )
                 )
+            for jm in joined_models:
+                j_fc: list[str] = []
+                j_conds: list[str] = []
+                for mname, _, pos, _ in steps[1:]:
+                    if mname == "filter":
+                        for p_arg in pos:
+                            _extract_sa_filter(p_arg, src, jm, j_fc, j_conds)
+                j_tbl = index.resolve_table(jm.table, ctx)
+                if j_tbl:
+                    accesses.append(
+                        DbAccess(
+                            file=rel_path,
+                            line=line,
+                            function=fn,
+                            op="read",
+                            table=j_tbl,
+                            filter_columns=j_fc,
+                            conditions=j_conds,
+                        )
+                    )
         return True
 
     if first_m in ("add", "merge", "delete") and first_pos:
@@ -638,7 +682,7 @@ def extract_db_accesses(
         root_text = node_text(root, src)
         step_names = [s[0] for s in steps]
 
-        dj_model, handled = _resolve_django_target(
+        dj_models, handled = _resolve_django_target(
             root,
             steps,
             step_names,
@@ -648,6 +692,7 @@ def extract_db_accesses(
             fn,
             src,
             scope,
+            imap,
             index,
             ctx,
             accesses,
@@ -655,22 +700,23 @@ def extract_db_accesses(
         )
         if handled:
             continue
-        if dj_model is not None:
-            _extract_django_chain(
-                dj_model,
-                steps,
-                step_names,
-                rel_path,
-                line,
-                fn,
-                src,
-                scope,
-                consts,
-                index,
-                ctx,
-                accesses,
-                unresolved,
-            )
+        if dj_models:
+            for dj_model in dj_models:
+                _extract_django_chain(
+                    dj_model,
+                    steps,
+                    step_names,
+                    rel_path,
+                    line,
+                    fn,
+                    src,
+                    scope,
+                    consts,
+                    index,
+                    ctx,
+                    accesses,
+                    unresolved,
+                )
             continue
 
         if _try_sqlalchemy_chain(

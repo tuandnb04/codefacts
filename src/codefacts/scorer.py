@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_PLACEHOLDER_RE = re.compile(r"\{[^}]+\}")
+_PLACEHOLDER_RE = re.compile(r"\{[^}]+}")
 
 
 def _norm_path(path: str) -> str:

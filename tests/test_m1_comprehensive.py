@@ -262,6 +262,8 @@ def find_item(db_session: Session) -> None:
     data = json.loads(out.read_text(encoding="utf-8"))
     item_q = [d for d in data["db_accesses"] if d["table"] == "item"][0]
     assert item_q["filter_columns"] == ["id"]
+    tag_q = [d for d in data["db_accesses"] if d["table"] == "tag"][0]
+    assert tag_q["filter_columns"] == ["label"]
     assert any(d["table"] == "public.app_order" and d["op"] == "write" for d in data["db_accesses"])
 
 
@@ -282,83 +284,6 @@ def run() -> None:
     requests.get("https://example.com/jwks").json()["keys"]
     sm.access_secret_version(request={"name": "x"})
 """,
-        encoding="utf-8",
-    )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
-    grpc_calls = [c for c in data["outbound_calls"] if c["protocol"] == "grpc"]
-    assert len(grpc_calls) == 1
-    assert grpc_calls[0]["base"] == ""
-    assert any(c["path"] == "https://example.com/jwks" for c in data["outbound_calls"])
-    assert any("access_secret_version" in c["path"] for c in data["outbound_calls"])
-
-
-def test_django_self_qs_factory_and_sa_join_filter(tmp_path: Path) -> None:
-    app = tmp_path / "app"
-    app.mkdir()
-    (app / "models.py").write_text(
-        '''from django.db import models
-from django.db.models import QuerySet
-
-class Order(models.Model):
-    status = models.CharField(max_length=20)
-
-    def mark_paid(self) -> None:
-        self.save()
-        self.refresh_from_db()
-
-def active_orders() -> QuerySet[Order]:
-    return Order.objects.filter(status="active")
-
-def run() -> None:
-    active_orders().first()
-''',
-        encoding="utf-8",
-    )
-    (app / "sa.py").write_text(
-        '''from sqlalchemy.orm import Session
-
-class Item(Base):
-    __tablename__ = "item"
-    id = Column(Integer, primary_key=True)
-    name = Column(String)
-
-class Tag(Base):
-    __tablename__ = "tag"
-    id = Column(Integer, primary_key=True)
-    label = Column(String)
-
-def find_item(db_session: Session) -> None:
-    db_session.query(Item).join(Tag).filter(Item.id == 1, Tag.label == "x").first()
-''',
-        encoding="utf-8",
-    )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
-    item_q = [d for d in data["db_accesses"] if d["table"] == "item"][0]
-    assert item_q["filter_columns"] == ["id"]
-    assert any(d["table"] == "public.app_order" and d["op"] == "write" for d in data["db_accesses"])
-
-
-def test_grpc_literal_base_empty_and_chained_http_json(tmp_path: Path) -> None:
-    app = tmp_path / "svc"
-    app.mkdir()
-    (app / "client.py").write_text(
-        '''import grpc
-import requests
-from google.cloud import secretmanager_v1
-
-ch = grpc.insecure_channel("localhost:50051")
-stub = PingServiceStub(ch)
-sm = secretmanager_v1.SecretManagerServiceClient()
-
-def run() -> None:
-    stub.Ping(None)
-    requests.get("https://example.com/jwks").json()["keys"]
-    sm.access_secret_version(request={"name": "x"})
-''',
         encoding="utf-8",
     )
     out = tmp_path / "facts.json"

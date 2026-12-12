@@ -28,6 +28,28 @@ _SCHEMA_TRANSLATE_RE = re.compile(
     r'schema_translate_map\s*=\s*\{[^}]*None\s*:\s*f?["\']([^"\']+)["\']'
 )
 _SCHEMA_PREFIX_SUB_RE = re.compile(r"\{[^}]+\}")
+_DJANGO_TERMINAL_OPS = frozenset(
+    {
+        "create",
+        "bulk_create",
+        "update",
+        "bulk_update",
+        "delete",
+        "get",
+        "get_or_create",
+        "update_or_create",
+        "first",
+        "last",
+        "exists",
+        "count",
+        "aggregate",
+        "in_bulk",
+        "earliest",
+        "latest",
+        "values_list",
+        "values",
+    }
+)
 _CONFIG_CALL_TOKENS = (
     "os.getenv",
     "os.environ",
@@ -114,6 +136,7 @@ class RepoIndex:
     log_helpers: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
     sql_builders: dict[str, str] = field(default_factory=dict)
     qs_factories: dict[str, str] = field(default_factory=dict)
+    class_model_bindings: dict[str, list[str]] = field(default_factory=dict)
     formatter_classes: set[str] = field(default_factory=set)
     module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
     global_constants: dict[str, str] = field(default_factory=dict)
@@ -393,9 +416,11 @@ def _index_functions(
                 if rval.type == "call":
                     rtext = node_text(rval, src)
                     if ".objects." in rtext:
-                        m_name = rtext.split(".objects.", 1)[0].split(".")[-1].strip()
-                        if m_name in idx.django_models:
-                            idx.qs_factories.setdefault(fn_name, m_name)
+                        after_obj = rtext.split(".objects.", 1)[1]
+                        if not any(f".{op}(" in f".{after_obj}" for op in _DJANGO_TERMINAL_OPS):
+                            m_name = rtext.split(".objects.", 1)[0].split(".")[-1].strip()
+                            if m_name in idx.django_models:
+                                idx.qs_factories.setdefault(fn_name, m_name)
                 if rval.type == "dictionary":
                     templates = _extract_dict_log_templates(rval, src)
                     if templates:
@@ -655,6 +680,25 @@ def build_repo_index(
         )
 
     _index_functions(trees, idx)
+
+    # Populate class_model_bindings for `class Foo(Base): model = SomeModel`
+    for _rel_path, cls_node, src, bases in raw_classes:
+        cname = node_text(cls_node.child_by_field_name("name"), src)
+        body = cls_node.child_by_field_name("body")
+        if body is None:
+            continue
+        for stmt in body.named_children:
+            if stmt.type != "expression_statement" or not stmt.named_children:
+                continue
+            expr = stmt.named_children[0]
+            if expr.type != "assignment":
+                continue
+            if node_text(expr.child_by_field_name("left"), src) == "model":
+                m_short = node_text(expr.child_by_field_name("right"), src).split(".")[-1].strip()
+                if m_short in idx.django_models and not idx.django_models[m_short].abstract:
+                    idx.class_model_bindings.setdefault(cname, []).append(m_short)
+                    for b in bases:
+                        idx.class_model_bindings.setdefault(b, []).append(m_short)
 
     # Mark module-level assignments calling discovered env wrappers as config_names
     if idx.env_wrappers:

@@ -300,6 +300,7 @@ def _try_dispatch_wrapper(
     line: int,
     fn: str,
     src: bytes,
+    imap: ImportMap,
     index: RepoIndex,
     sdk_vars: dict[str, tuple[str, str]],
 ) -> OutboundCall | None:
@@ -331,8 +332,10 @@ def _try_dispatch_wrapper(
                 base="",
                 path=f"{sname}/{prefix}.{meth_str}",
             )
-        if s0 and any("googleapiclient" in m for m in sdk_vars.values()):
+        if s0 and imap.has_package("googleapiclient"):
             res = s0[0][0]
+            svc = next((v[1] for v in sdk_vars.values() if v[0] == "googleapiclient" and v[1]), "")
+            prefix = f"{svc}.{res}" if svc else res
             return OutboundCall(
                 file=rel_path,
                 line=line,
@@ -340,7 +343,7 @@ def _try_dispatch_wrapper(
                 protocol="http",
                 method="CALL",
                 base="",
-                path=f"googleapiclient/{res}.{meth_str}",
+                path=f"googleapiclient/{prefix}.{meth_str}",
             )
     else:
         r0_text = node_text(obj_arg, src).split(".")[0]
@@ -410,7 +413,7 @@ def extract_outbound_calls(
         root, steps = unwind_call_chain(node, src)
 
         if not steps:
-            wrapped = _try_dispatch_wrapper(node, rel_path, line, fn, src, index, sdk_vars)
+            wrapped = _try_dispatch_wrapper(node, rel_path, line, fn, src, imap, index, sdk_vars)
             if wrapped is not None:
                 calls.append(wrapped)
                 continue

@@ -50,7 +50,7 @@ class PythonAnalyzer:
         outbound_calls, out_unres = extract_outbound_calls(
             rel_path, tree, src, imap, self._index, local_config_names
         )
-        log_writes, log_formats = extract_logs(rel_path, tree, src, imap, self._index)
+        log_writes, log_formats = extract_logs(rel_path, tree, src, self._index)
 
         return FileFacts(
             db_accesses=db_accesses,
