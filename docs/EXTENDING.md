@@ -34,7 +34,7 @@ class GoAnalyzer:
         return FileFacts()
 ```
 
-3. Register it in `src/codefacts/languages/__init__.py`:
+1. Register it in `src/codefacts/languages/__init__.py`:
 
 ```python
 from codefacts.languages.go import GoAnalyzer
