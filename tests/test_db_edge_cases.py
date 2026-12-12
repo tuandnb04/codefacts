@@ -299,3 +299,69 @@ async def run(
     # 8. Dynamic session.execute, session.query, Model.objects.raw recorded in unresolved
     unres_reasons = [u["reason"] for u in data["unresolved"] if u["kind"] == "db_access"]
     assert len(unres_reasons) >= 3
+
+
+def test_m1_hidden_repo_db_gaps(tmp_path: Path) -> None:
+    app = tmp_path / "hidden_db"
+    app.mkdir()
+    (app / "models.py").write_text(
+        """from django.db import models
+
+class SomeModel(models.Model):
+    code = models.CharField(max_length=20)
+
+class BaseLoader:
+    model = None
+    def load(self):
+        return self.model.objects.filter(code="x").first()
+
+class ChildLoader(BaseLoader):
+    model = SomeModel
+""",
+        encoding="utf-8",
+    )
+    (app / "core_sa.py").write_text(
+        """from sqlalchemy import Table, MetaData, Column, Integer, String, select
+from sqlalchemy.orm import Session
+
+metadata = MetaData()
+audit_logs = Table(
+    "audit_logs",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("action", String),
+)
+
+def run_core(session: Session, conn) -> None:
+    with conn.cursor() as c:
+        c.execute("SELECT id FROM users WHERE 'active' = status")
+    conn.execute("SELECT u.id FROM users u JOIN audit_logs a USING (id)")
+    session.execute(select(audit_logs).where(audit_logs.c.action == "login"))
+    session.execute(audit_logs.insert().values(action="logout"))
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    dbs = json.loads(out.read_text(encoding="utf-8"))["db_accesses"]
+
+    # 1. self.model.objects resolved via class_model_bindings
+    assert any(
+        d["table"] == "public.hidden_db_somemodel" and d["filter_columns"] == ["code"] for d in dbs
+    )
+    # 2. with conn.cursor() as c: c.execute(...)
+    assert any(d["table"] == "users" and d["conditions"] == ["status = 'active'"] for d in dbs)
+    # 3. JOIN USING records join_columns on BOTH tables
+    using_users = [d for d in dbs if d["line"] == 15 and d["table"] == "users"]
+    using_audit = [d for d in dbs if d["line"] == 15 and d["table"] == "audit_logs"]
+    assert using_users and using_users[0]["join_columns"] == ["id"]
+    assert using_audit and using_audit[0]["join_columns"] == ["id"]
+    # 4. SQLAlchemy Core Table(...) select + insert
+    assert any(
+        d["table"] == "audit_logs"
+        and d["op"] == "read"
+        and d["filter_columns"] == ["action"]
+        and "action = 'login'" in d["conditions"]
+        for d in dbs
+    )
+    assert any(d["table"] == "audit_logs" and d["op"] == "write" for d in dbs)

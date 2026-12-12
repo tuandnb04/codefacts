@@ -111,6 +111,34 @@ def _get_bound_log_fields(
     return is_bound, bound_fields
 
 
+def _extract_inline_bind_fields(
+    obj_node: Node | None, scope: FunctionScope, src: bytes, index: RepoIndex
+) -> tuple[bool, list[LogField]]:
+    bound_fields: list[LogField] = []
+    is_bound = False
+    cur = obj_node
+    while cur is not None and cur.type == "call":
+        callee = cur.child_by_field_name("function")
+        if (
+            callee is not None
+            and callee.type == "attribute"
+            and node_text(callee.child_by_field_name("attribute"), src) == "bind"
+        ):
+            is_bound = True
+            _, bind_kwargs = call_args(cur)
+            for field_name, field_value in bind_kwargs.items():
+                lineage = _resolve_value_lineage(field_value, src, scope, index)
+                bound_fields.append(LogField(name=field_name, from_=lineage))
+            cur = callee.child_by_field_name("object")
+            continue
+        break
+    if cur is not None:
+        var_bound, var_fields = _get_bound_log_fields(node_text(cur, src), scope, src, index)
+        is_bound = is_bound or var_bound
+        bound_fields = var_fields + bound_fields
+    return is_bound, bound_fields
+
+
 def _extract_dict_fields(
     dict_node: Node,
     src: bytes,
@@ -269,8 +297,14 @@ def extract_logs(
         if func_node is None or func_node.type != "attribute":
             continue
         attr = node_text(func_node.child_by_field_name("attribute"), src)
-        obj_text = node_text(func_node.child_by_field_name("object"), src)
-        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, scope, src, index)
+        obj_node = func_node.child_by_field_name("object")
+        obj_text = node_text(obj_node, src)
+        if obj_node is not None and obj_node.type == "call":
+            is_bound_logger, bound_fields = _extract_inline_bind_fields(
+                obj_node, scope, src, index
+            )
+        else:
+            is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, scope, src, index)
         if attr not in _LOG_LEVELS or (
             not is_bound_logger and "log" not in obj_text.lower() and obj_text != "logging"
         ):

@@ -65,19 +65,24 @@ def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = No
                 return node_text(left, src)
             return ""
         if parent.type == "pair":
-            key_n = parent.child_by_field_name("key")
-            key_txt = strip_quotes(node_text(key_n, src)) if key_n is not None else ""
-            if key_n is not None and key_n.type == "identifier" and consts and key_txt in consts:
-                key_txt = consts[key_txt]
-            gp = parent.parent
-            if gp is not None and gp.type == "dictionary":
-                ggp = gp.parent
-                if ggp is not None and ggp.type == "assignment":
-                    d_left = ggp.child_by_field_name("left")
-                    if d_left is not None and d_left.type == "identifier" and key_txt:
-                        return f"{node_text(d_left, src)}.{key_txt}"
-            if key_txt:
-                return key_txt
+            key_node = parent.child_by_field_name("key")
+            key_text = strip_quotes(node_text(key_node, src)) if key_node is not None else ""
+            if (
+                key_node is not None
+                and key_node.type == "identifier"
+                and consts
+                and key_text in consts
+            ):
+                key_text = consts[key_text]
+            grandparent = parent.parent
+            if grandparent is not None and grandparent.type == "dictionary":
+                great_grandparent = grandparent.parent
+                if great_grandparent is not None and great_grandparent.type == "assignment":
+                    dict_left = great_grandparent.child_by_field_name("left")
+                    if dict_left is not None and dict_left.type == "identifier" and key_text:
+                        return f"{node_text(dict_left, src)}.{key_text}"
+            if key_text:
+                return key_text
         if parent.type in (
             "argument_list",
             "call",
@@ -176,30 +181,34 @@ def _extract_pydantic_settings(
             if stmt.type == "class_definition" and node_text(
                 stmt.child_by_field_name("name"), src
             ) == "Config":
-                cbody = stmt.child_by_field_name("body")
-                if cbody is not None:
-                    for cstmt in cbody.named_children:
-                        if cstmt.type == "expression_statement" and cstmt.named_children:
-                            cex = cstmt.named_children[0]
+                config_body = stmt.child_by_field_name("body")
+                if config_body is not None:
+                    for config_stmt in config_body.named_children:
+                        if (
+                            config_stmt.type == "expression_statement"
+                            and config_stmt.named_children
+                        ):
+                            config_expr = config_stmt.named_children[0]
                             if (
-                                cex.type == "assignment"
-                                and node_text(cex.child_by_field_name("left"), src) == "env_prefix"
+                                config_expr.type == "assignment"
+                                and node_text(config_expr.child_by_field_name("left"), src)
+                                == "env_prefix"
                             ):
                                 env_prefix = strip_quotes(
-                                    node_text(cex.child_by_field_name("right"), src)
+                                    node_text(config_expr.child_by_field_name("right"), src)
                                 )
             elif stmt.type == "expression_statement" and stmt.named_children:
-                ex = stmt.named_children[0]
+                expr = stmt.named_children[0]
                 if (
-                    ex.type == "assignment"
-                    and node_text(ex.child_by_field_name("left"), src) == "model_config"
+                    expr.type == "assignment"
+                    and node_text(expr.child_by_field_name("left"), src) == "model_config"
                 ):
-                    m = re.search(
+                    match = re.search(
                         r'env_prefix\s*=\s*["\']([^"\']+)["\']',
-                        node_text(ex.child_by_field_name("right"), src),
+                        node_text(expr.child_by_field_name("right"), src),
                     )
-                    if m:
-                        env_prefix = m.group(1)
+                    if match:
+                        env_prefix = match.group(1)
         for stmt in body.named_children:
             if stmt.type != "expression_statement" or not stmt.named_children:
                 continue
@@ -229,6 +238,9 @@ def _extract_pydantic_settings(
                         var_name = strip_quotes(node_text(fkw["validation_alias"], src))
                     if "default" in fkw:
                         default_val = strip_quotes(node_text(fkw["default"], src))
+                        req = False
+                    elif "default_factory" in fkw:
+                        default_val = ""
                         req = False
                     elif fpos and node_text(fpos[0], src) != "...":
                         default_val = strip_quotes(node_text(fpos[0], src))
@@ -322,8 +334,10 @@ def _extract_call_config(
             and node_text(func_node.child_by_field_name("attribute"), src) in ("get", "setdefault")
         )
     )
-    is_starlette_or_decouple = func_text in starlette_vars or (
-        func_text == "decouple.config" and imap.has_package("decouple")
+    is_starlette_or_decouple = (
+        func_text in starlette_vars
+        or func_text in environs_vars
+        or (func_text == "decouple.config" and imap.has_package("decouple"))
     )
 
     if is_os_getenv or is_starlette_or_decouple:
@@ -386,9 +400,9 @@ def _extract_call_config(
     if func_text in ("dj_database_url.config", "django_cache_url.config"):
         var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
         if "env" in kw:
-            ev = eval_string_expr(kw["env"], src, consts)
-            if ev:
-                var = ev
+            env_var = eval_string_expr(kw["env"], src, consts)
+            if env_var:
+                var = env_var
         default = strip_quotes(node_text(kw["default"], src)) if "default" in kw else ""
         name = _assigned_name(node, src, consts) or var
         out.append(
@@ -405,11 +419,11 @@ def _extract_call_config(
         return
 
     if func_node is not None and func_node.type == "attribute":
-        obj_t = node_text(func_node.child_by_field_name("object"), src)
-        attr_t = node_text(func_node.child_by_field_name("attribute"), src)
+        obj_text = node_text(func_node.child_by_field_name("object"), src)
+        attr_text = node_text(func_node.child_by_field_name("attribute"), src)
         if (
-            obj_t in environs_vars
-            and attr_t in _ENVIRONS_METHODS
+            obj_text in environs_vars
+            and attr_text in _ENVIRONS_METHODS
             and pos
             and pos[0].type == "string"
         ):
@@ -437,11 +451,11 @@ def _extract_call_config(
         and pos
         and pos[0].type == "string"
     ):
-        fpath = strip_quotes(node_text(pos[0], src))
-        if fpath.startswith(_MOUNTED_PATH_PREFIXES):
-            name = _assigned_name(node, src, consts) or Path(fpath).name
+        file_path = strip_quotes(node_text(pos[0], src))
+        if file_path.startswith(_MOUNTED_PATH_PREFIXES):
+            name = _assigned_name(node, src, consts) or Path(file_path).name
             out.append(
-                ConfigRead(file=rel_path, line=line, name=name, variable=fpath, required=True)
+                ConfigRead(file=rel_path, line=line, name=name, variable=file_path, required=True)
             )
             local_config_names.add(name)
 

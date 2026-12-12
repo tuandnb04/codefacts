@@ -9,11 +9,16 @@ from tree_sitter import Node, Parser, Tree
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     PY_LANGUAGE,
+    call_args,
     eval_string_expr,
     node_text,
     parse_imports,
     strip_quotes,
     walk,
+)
+from codefacts.languages.python.indexing.http_wrappers import (
+    index_class_http_wrappers,
+    index_module_http_wrappers,
 )
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
@@ -29,10 +34,8 @@ from codefacts.languages.python.indexing.orm import (
 )
 from codefacts.languages.python.indexing.wrappers import (
     index_class_attributes,
-    index_class_http_wrappers,
     index_fn_param_sdks,
     index_functions,
-    index_module_http_wrappers,
 )
 
 __all__ = [
@@ -141,6 +144,45 @@ def build_repo_index(
                     sym_mod in ("decouple", "starlette.config") and sym_orig == "config"
                 ):
                     idx.config_names.add(lname)
+                if (
+                    rfn_t.split(".")[-1] == "Table"
+                    and idx.imports_by_file[rel_path].has_package("sqlalchemy")
+                ):
+                    t_pos, t_kw = call_args(right)
+                    if t_pos and t_pos[0].type == "string":
+                        raw_tbl_name = strip_quotes(node_text(t_pos[0], src))
+                        schema_name = (
+                            strip_quotes(node_text(t_kw["schema"], src))
+                            if "schema" in t_kw
+                            else idx.sa_default_schema
+                        )
+                        raw_full = f"{schema_name}.{raw_tbl_name}" if schema_name else raw_tbl_name
+                        resolved_tbl = (
+                            idx.resolve_table(raw_full, ctx, strict_whitelist=False) or raw_full
+                        )
+                        tbl_cols: set[str] = set()
+                        tbl_pk = "id"
+                        for arg_node in t_pos[2:]:
+                            if arg_node.type == "call":
+                                arg_fn = node_text(
+                                    arg_node.child_by_field_name("function"), src
+                                ).split(".")[-1]
+                                if arg_fn == "Column":
+                                    c_pos, c_kw = call_args(arg_node)
+                                    if c_pos and c_pos[0].type == "string":
+                                        col_name = strip_quotes(node_text(c_pos[0], src))
+                                        tbl_cols.add(col_name)
+                                        if (
+                                            "primary_key" in c_kw
+                                            and node_text(c_kw["primary_key"], src) == "True"
+                                        ):
+                                            tbl_pk = col_name
+                        idx.sa_models[lname] = SqlAlchemyModelInfo(
+                            name=lname,
+                            table=resolved_tbl,
+                            pk_column=tbl_pk,
+                            columns=tbl_cols,
+                        )
             if any(tok in rtext for tok in _HTTP_CLIENT_TOKENS):
                 idx.http_client_symbols.add(lname)
 

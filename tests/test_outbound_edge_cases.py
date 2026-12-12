@@ -203,3 +203,35 @@ def publish_msg() -> None:
     assert any(
         c["method"] == "POST" and c["path"] == "https://api.example.com/v1/req" for c in calls
     )
+
+
+def test_m1_hidden_repo_outbound_gaps(tmp_path: Path) -> None:
+    (tmp_path / "net.py").write_text(
+        """import os, grpc, httpx
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+GRPC_ADDR = os.getenv("GRPC_ADDR", "localhost:50051")
+
+def call_ctx() -> None:
+    with httpx.Client(base_url=API_BASE) as client:
+        client.get("/v1/orders")
+        client.get("https://external.example.com/health")
+    with grpc.insecure_channel(GRPC_ADDR) as channel:
+        stub = PaymentServiceStub(channel)
+        stub.Charge(None)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    assert any(c["base"] == "API_BASE" and c["path"] == "/v1/orders" for c in calls)
+    assert any(
+        c["base"] == "" and c["path"] == "https://external.example.com/health" for c in calls
+    )
+    assert any(
+        c["protocol"] == "grpc"
+        and c["base"] == "GRPC_ADDR"
+        and c["path"] == "PaymentService/Charge"
+        for c in calls
+    )

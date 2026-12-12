@@ -209,13 +209,22 @@ def extract_sql(
                 jn_tbl = alias_to_table.get(jn.this.alias_or_name) or alias_to_table.get(
                     jn.this.name, ""
                 )
+            from_tbl = single_tbl
+            if not from_tbl and isinstance(jn.parent, sql_exp.Select):
+                from_arg = jn.parent.args.get("from_") or jn.parent.args.get("from")
+                if isinstance(from_arg, sql_exp.From):
+                    from_arg = from_arg.this
+                if isinstance(from_arg, sql_exp.Table) and from_arg.name not in cte_names:
+                    from_tbl = alias_to_table.get(from_arg.alias_or_name) or alias_to_table.get(
+                        from_arg.name, ""
+                    )
             for u_exp in using_exprs:
                 u_name = u_exp.name
                 if u_name:
                     if jn_tbl and jn_tbl in per_tbl_jc:
                         per_tbl_jc[jn_tbl].append(u_name)
-                    if single_tbl and single_tbl in per_tbl_jc:
-                        per_tbl_jc[single_tbl].append(u_name)
+                    if from_tbl and from_tbl in per_tbl_jc and from_tbl != jn_tbl:
+                        per_tbl_jc[from_tbl].append(u_name)
 
     seen_tbls: set[str] = set()
     for _, t_name in tables_in_query:

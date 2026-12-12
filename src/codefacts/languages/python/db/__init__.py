@@ -19,8 +19,8 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.db.django import (
-    extract_django_chain,
+from codefacts.languages.python.db.django import extract_django_chain
+from codefacts.languages.python.db.django_resolve import (
     extract_lookup_strings,
     resolve_django_target,
     resolve_expr_model,
@@ -32,6 +32,20 @@ from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
 __all__ = ["extract_db_accesses"]
+
+
+def _is_sql_receiver(root_text: str, scope: FunctionScope, src: bytes) -> bool:
+    if any(
+        tok in root_text.lower()
+        for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
+    ):
+        return True
+    for rhs in scope.var_exprs.get(root_text, []):
+        if rhs.type == "call":
+            fn_text = node_text(rhs.child_by_field_name("function"), src)
+            if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
+                return True
+    return False
 
 
 def extract_db_accesses(
@@ -157,10 +171,7 @@ def extract_db_accesses(
             "fetchmany",
         ):
             pos = steps[0][2]
-            if pos and any(
-                tok in root_text.lower()
-                for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
-            ):
+            if pos and _is_sql_receiver(root_text, scope, src):
                 sql_str = resolve_sql_expr(pos[0], src, scope, consts, index)
                 is_fetch = step_names[0].startswith("fetch")
                 if sql_str and SQL_KEYWORDS.search(sql_str):

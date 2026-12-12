@@ -31,9 +31,9 @@ class ScopeBindings:
     amqp_vars: dict[str, str] = field(default_factory=dict)
 
 
-def is_http_client_ctor(rfn: str, imap: ImportMap) -> bool:
-    """Return True if rfn is an HTTP client constructor (guarded against SQLAlchemy Session)."""
-    if rfn in (
+def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
+    """Return True if callee_name is an HTTP client constructor (not SQLAlchemy Session)."""
+    if callee_name in (
         "requests.Session",
         "requests_hardened.Manager",
         "httpx.Client",
@@ -42,33 +42,39 @@ def is_http_client_ctor(rfn: str, imap: ImportMap) -> bool:
         "urllib3.PoolManager",
     ):
         return True
-    if rfn == "Session":
+    if callee_name == "Session":
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0
         ].startswith("sqlalchemy")
-    if rfn in ("Client", "AsyncClient"):
-        return imap.has_package("httpx") and imap.symbols.get(rfn, ("", ""))[0] in ("", "httpx")
-    if rfn == "ClientSession":
+    if callee_name in ("Client", "AsyncClient"):
+        return imap.has_package("httpx") and imap.symbols.get(callee_name, ("", ""))[0] in (
+            "",
+            "httpx",
+        )
+    if callee_name == "ClientSession":
         return imap.has_package("aiohttp")
-    if rfn == "PoolManager":
+    if callee_name == "PoolManager":
         return imap.has_package("urllib3")
     return False
 
 
+_GRPC_CHANNEL_CTORS = (
+    "grpc.insecure_channel",
+    "grpc.secure_channel",
+    "grpc.aio.insecure_channel",
+    "grpc.aio.secure_channel",
+)
+
+
 def _extract_grpc_channel_base(call_node: Node, src: bytes, config_names: set[str]) -> str:
-    rfn = node_text(call_node.child_by_field_name("function"), src)
-    if rfn not in (
-        "grpc.insecure_channel",
-        "grpc.secure_channel",
-        "grpc.aio.insecure_channel",
-        "grpc.aio.secure_channel",
-    ):
+    callee_name = node_text(call_node.child_by_field_name("function"), src)
+    if callee_name not in _GRPC_CHANNEL_CTORS:
         return ""
-    pos, _ = call_args(call_node)
-    if pos and pos[0].type == "identifier":
-        arg0_t = node_text(pos[0], src)
-        if arg0_t in config_names:
-            return arg0_t
+    pos_args, _ = call_args(call_node)
+    if pos_args and pos_args[0].type == "identifier":
+        arg0_text = node_text(pos_args[0], src)
+        if arg0_text in config_names:
+            return arg0_text
     return ""
 
 
@@ -82,12 +88,12 @@ def _extract_config_base_from_node(
     if node is None:
         return ""
     if node.type == "identifier":
-        t = node_text(node, src)
-        return t if t in config_names else ""
-    cands = resolve_url_candidates(
+        ident = node_text(node, src)
+        return ident if ident in config_names else ""
+    candidates = resolve_url_candidates(
         node, src, FunctionScope(), consts, config_names, sdk_url_consts
     )
-    return cands[0][0] if cands and cands[0][0] else ""
+    return candidates[0][0] if candidates and candidates[0][0] else ""
 
 
 def _walk_scope_nodes(scope_node: Node) -> list[Node]:
@@ -169,24 +175,35 @@ def bind_scope_vars(
 
     for node in _walk_scope_nodes(scope_node):
         if node.type == "as_pattern" and node.named_children:
-            alias_n = node.child_by_field_name("alias")
-            expr_n = node.named_children[0]
-            if alias_n is not None and expr_n.type == "call":
-                t_n = alias_n.named_children[0] if alias_n.named_children else alias_n
-                if t_n.type == "identifier":
-                    lname = node_text(t_n, src)
-                    rfn = node_text(expr_n.child_by_field_name("function"), src)
-                    if is_http_client_ctor(rfn, imap):
-                        _, ckw = call_args(expr_n)
-                        b_node = ckw.get("base_url")
-                        b_pair = ("", "")
-                        if b_node is not None:
-                            bcands = resolve_url_candidates(
-                                b_node, src, FunctionScope(), consts, config_names, sdk_url_consts
+            alias_node = node.child_by_field_name("alias")
+            expr_node = node.named_children[0]
+            if alias_node is not None and expr_node.type == "call":
+                target_node = (
+                    alias_node.named_children[0] if alias_node.named_children else alias_node
+                )
+                if target_node.type == "identifier":
+                    target_name = node_text(target_node, src)
+                    callee_name = node_text(expr_node.child_by_field_name("function"), src)
+                    if is_http_client_ctor(callee_name, imap):
+                        _, call_kwargs = call_args(expr_node)
+                        base_node = call_kwargs.get("base_url")
+                        base_pair = ("", "")
+                        if base_node is not None:
+                            base_candidates = resolve_url_candidates(
+                                base_node,
+                                src,
+                                FunctionScope(),
+                                consts,
+                                config_names,
+                                sdk_url_consts,
                             )
-                            if bcands:
-                                b_pair = bcands[0]
-                        local_http_clients[lname] = b_pair
+                            if base_candidates:
+                                base_pair = base_candidates[0]
+                        local_http_clients[target_name] = base_pair
+                    elif callee_name in _GRPC_CHANNEL_CTORS:
+                        grpc_channels[target_name] = _extract_grpc_channel_base(
+                            expr_node, src, config_names
+                        )
             continue
         if node.type != "assignment":
             continue
@@ -195,47 +212,44 @@ def bind_scope_vars(
         if left is None or right is None or right.type != "call":
             continue
         if left.type == "pattern_list" and left.named_children:
-            lname = node_text(left.named_children[0], src)
+            target_name = node_text(left.named_children[0], src)
         else:
-            lname = node_text(left, src)
+            target_name = node_text(left, src)
 
-        rfn = node_text(right.child_by_field_name("function"), src)
-        rfn_short = rfn.split(".")[-1]
-        pos, rkw = call_args(right)
+        callee_name = node_text(right.child_by_field_name("function"), src)
+        callee_short = callee_name.split(".")[-1]
+        pos_args, right_kwargs = call_args(right)
 
-        if is_http_client_ctor(rfn, imap):
-            b_node = rkw.get("base_url")
-            b_pair = ("", "")
-            if b_node is not None:
-                bcands = resolve_url_candidates(
-                    b_node, src, FunctionScope(), consts, config_names, sdk_url_consts
+        if is_http_client_ctor(callee_name, imap):
+            base_node = right_kwargs.get("base_url")
+            base_pair = ("", "")
+            if base_node is not None:
+                base_candidates = resolve_url_candidates(
+                    base_node, src, FunctionScope(), consts, config_names, sdk_url_consts
                 )
-                if bcands:
-                    b_pair = bcands[0]
-            local_http_clients[lname] = b_pair
+                if base_candidates:
+                    base_pair = base_candidates[0]
+            local_http_clients[target_name] = base_pair
             continue
 
-        if (
-            rfn in ("grpc.insecure_channel", "grpc.secure_channel", "grpc.aio.insecure_channel")
-            and pos
-        ):
-            grpc_channels[lname] = _extract_grpc_channel_base(right, src, config_names)
+        if callee_name in _GRPC_CHANNEL_CTORS and pos_args:
+            grpc_channels[target_name] = _extract_grpc_channel_base(right, src, config_names)
             continue
 
-        if rfn_short.endswith("Stub") and len(rfn_short) > 4:
-            svc = rfn_short[:-4]
+        if callee_short.endswith("Stub") and len(callee_short) > 4:
+            svc = callee_short[:-4]
             base_addr = ""
-            if pos:
-                if pos[0].type == "call":
-                    base_addr = _extract_grpc_channel_base(pos[0], src, config_names)
-                elif pos[0].type == "identifier":
-                    ch_var = node_text(pos[0], src)
+            if pos_args:
+                if pos_args[0].type == "call":
+                    base_addr = _extract_grpc_channel_base(pos_args[0], src, config_names)
+                elif pos_args[0].type == "identifier":
+                    ch_var = node_text(pos_args[0], src)
                     base_addr = grpc_channels.get(ch_var, ch_var if ch_var in config_names else "")
-            grpc_stubs[lname] = (svc, base_addr)
+            grpc_stubs[target_name] = (svc, base_addr)
             continue
 
         if imap.has_package("redis") and (
-            rfn
+            callee_name
             in (
                 "redis.Redis",
                 "redis.StrictRedis",
@@ -244,11 +258,15 @@ def bind_scope_vars(
                 "redis.asyncio.from_url",
                 "aioredis.from_url",
             )
-            or rfn_short in ("Redis", "StrictRedis")
+            or callee_short in ("Redis", "StrictRedis")
         ):
-            b_n = pos[0] if pos else (rkw.get("url") or rkw.get("host"))
-            redis_vars[lname] = _extract_config_base_from_node(
-                b_n, src, config_names, consts, sdk_url_consts
+            base_node = (
+                pos_args[0]
+                if pos_args
+                else (right_kwargs.get("url") or right_kwargs.get("host"))
+            )
+            redis_vars[target_name] = _extract_config_base_from_node(
+                base_node, src, config_names, consts, sdk_url_consts
             )
             continue
 
@@ -256,93 +274,104 @@ def bind_scope_vars(
             imap.has_package("kafka")
             or imap.has_package("confluent_kafka")
             or imap.has_package("aiokafka")
-        ) and rfn_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
-            b_n = rkw.get("bootstrap_servers") or (pos[0] if pos else None)
-            kafka_vars[lname] = _extract_config_base_from_node(
-                b_n, src, config_names, consts, sdk_url_consts
+        ) and callee_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
+            base_node = right_kwargs.get("bootstrap_servers") or (
+                pos_args[0] if pos_args else None
+            )
+            kafka_vars[target_name] = _extract_config_base_from_node(
+                base_node, src, config_names, consts, sdk_url_consts
             )
             continue
 
-        if (imap.has_package("pika") or imap.has_package("aio_pika")) and rfn in (
+        if (imap.has_package("pika") or imap.has_package("aio_pika")) and callee_name in (
             "pika.BlockingConnection",
             "pika.SelectConnection",
             "pika.URLParameters",
             "aio_pika.connect",
             "aio_pika.connect_robust",
         ):
-            b_n = pos[0] if pos else rkw.get("url")
-            amqp_vars[lname] = _extract_config_base_from_node(
-                b_n, src, config_names, consts, sdk_url_consts
+            base_node = pos_args[0] if pos_args else right_kwargs.get("url")
+            amqp_vars[target_name] = _extract_config_base_from_node(
+                base_node, src, config_names, consts, sdk_url_consts
             )
             continue
 
-        if rfn.endswith((".channel", ".default_exchange")):
-            conn_obj = rfn.rsplit(".", 1)[0]
+        if callee_name.endswith((".channel", ".default_exchange")):
+            conn_obj = callee_name.rsplit(".", 1)[0]
             if conn_obj in amqp_vars:
-                amqp_vars[lname] = amqp_vars[conn_obj]
+                amqp_vars[target_name] = amqp_vars[conn_obj]
                 continue
 
-        if rfn_short in index.sdk_factories:
-            fspec = index.sdk_factories[rfn_short]
-            hint = fspec.service_hint
+        if callee_short in index.sdk_factories:
+            factory_spec = index.sdk_factories[callee_short]
+            hint = factory_spec.service_hint
             if (
                 not hint
-                and fspec.service_param_idx is not None
-                and fspec.service_param_idx < len(pos)
-                and pos[fspec.service_param_idx].type == "string"
+                and factory_spec.service_param_idx is not None
+                and factory_spec.service_param_idx < len(pos_args)
+                and pos_args[factory_spec.service_param_idx].type == "string"
             ):
-                hint = strip_quotes(node_text(pos[fspec.service_param_idx], src))
-            sdk_vars[lname] = (fspec.sdk_name, hint)
+                hint = strip_quotes(node_text(pos_args[factory_spec.service_param_idx], src))
+            sdk_vars[target_name] = (factory_spec.sdk_name, hint)
             continue
 
-        for sname, sp in specs.items():
-            if not any(imap.has_package(imp) for imp in sp.imports):
+        for sdk_name, sdk_spec in specs.items():
+            if not any(imap.has_package(imp) for imp in sdk_spec.imports):
                 continue
             if (
-                rfn_short in sp.client_classes
-                or rfn in sp.factory_funcs
-                or rfn_short in sp.factory_funcs
+                callee_short in sdk_spec.client_classes
+                or callee_name in sdk_spec.factory_funcs
+                or callee_short in sdk_spec.factory_funcs
             ):
                 svc_hint = (
-                    strip_quotes(node_text(pos[0], src))
-                    if pos and sname in ("boto3", "googleapiclient")
+                    strip_quotes(node_text(pos_args[0], src))
+                    if pos_args and sdk_name in ("boto3", "googleapiclient")
                     else ""
                 )
-                sdk_vars[lname] = (sname, svc_hint)
+                sdk_vars[target_name] = (sdk_name, svc_hint)
                 break
-            if sp.class_suffixes and any(rfn_short.endswith(suf) for suf in sp.class_suffixes):
-                sdk_vars[lname] = (sname, rfn_short)
+            if sdk_spec.class_suffixes and any(
+                callee_short.endswith(suf) for suf in sdk_spec.class_suffixes
+            ):
+                sdk_vars[target_name] = (sdk_name, callee_short)
                 break
 
-        fn_c = right.child_by_field_name("function")
-        if fn_c is not None and fn_c.type == "attribute":
-            r_root, r_steps = unwind_call_chain(right, src)
-            if r_root.type == "call":
-                rr_fn = node_text(r_root.child_by_field_name("function"), src).split(".")[-1]
-                if rr_fn in index.sdk_factories:
-                    fspec = index.sdk_factories[rr_fn]
-                    rr_pos, _ = call_args(r_root)
-                    hint = fspec.service_hint
+        fn_call = right.child_by_field_name("function")
+        if fn_call is not None and fn_call.type == "attribute":
+            root_expr, root_steps = unwind_call_chain(right, src)
+            if root_expr.type == "call":
+                root_fn_name = node_text(
+                    root_expr.child_by_field_name("function"), src
+                ).split(".")[-1]
+                if root_fn_name in index.sdk_factories:
+                    factory_spec = index.sdk_factories[root_fn_name]
+                    root_pos_args, _ = call_args(root_expr)
+                    hint = factory_spec.service_hint
                     if (
                         not hint
-                        and fspec.service_param_idx is not None
-                        and fspec.service_param_idx < len(rr_pos)
-                        and rr_pos[fspec.service_param_idx].type == "string"
+                        and factory_spec.service_param_idx is not None
+                        and factory_spec.service_param_idx < len(root_pos_args)
+                        and root_pos_args[factory_spec.service_param_idx].type == "string"
                     ):
-                        hint = strip_quotes(node_text(rr_pos[fspec.service_param_idx], src))
-                    step_str = ".".join(s[0] for s in r_steps)
-                    sdk_vars[lname] = (fspec.sdk_name, f"{hint}.{step_str}" if hint else step_str)
+                        hint = strip_quotes(
+                            node_text(root_pos_args[factory_spec.service_param_idx], src)
+                        )
+                    step_str = ".".join(s[0] for s in root_steps)
+                    sdk_vars[target_name] = (
+                        factory_spec.sdk_name,
+                        f"{hint}.{step_str}" if hint else step_str,
+                    )
                     continue
-            obj_t = node_text(fn_c.child_by_field_name("object"), src)
-            res_t = node_text(fn_c.child_by_field_name("attribute"), src)
-            if obj_t in sdk_vars:
-                sname, svc_hint = sdk_vars[obj_t]
-                sp_cur = specs.get(sname)
-                if (sp_cur is not None and sp_cur.chained_resource_style) or (
-                    sname == "jira" and res_t == "issue"
+            obj_text = node_text(fn_call.child_by_field_name("object"), src)
+            res_text = node_text(fn_call.child_by_field_name("attribute"), src)
+            if obj_text in sdk_vars:
+                sdk_name, svc_hint = sdk_vars[obj_text]
+                cur_spec = specs.get(sdk_name)
+                if (cur_spec is not None and cur_spec.chained_resource_style) or (
+                    sdk_name == "jira" and res_text == "issue"
                 ):
-                    new_hint = f"{svc_hint}.{res_t}" if svc_hint else res_t
-                    sdk_vars[lname] = (sname, new_hint)
+                    new_hint = f"{svc_hint}.{res_text}" if svc_hint else res_text
+                    sdk_vars[target_name] = (sdk_name, new_hint)
 
     return ScopeBindings(
         sdk_vars=sdk_vars,

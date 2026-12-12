@@ -190,3 +190,43 @@ API_KEY = Path("/secrets/api_key").read_text()
     assert by_var["ENV"]["name"] == "IS_PROD"
     assert by_var["/secrets/api_key"]["name"] == "API_KEY"
     assert any(f["format"] == "%(levelname)s %(message)s" for f in data["log_formats"])
+
+
+def test_m1_hidden_repo_config_and_inline_bind_gaps(tmp_path: Path) -> None:
+    app = tmp_path / "hidden_cfg"
+    app.mkdir()
+    (app / "models.py").write_text(
+        """from django.db import models
+class User(models.Model):
+    email = models.EmailField()
+""",
+        encoding="utf-8",
+    )
+    (app / "svc.py").write_text(
+        """from environs import Env
+from pydantic import Field
+from pydantic_settings import BaseSettings
+from loguru import logger as loguru_logger
+from hidden_cfg.models import User
+
+env = Env()
+DIRECT = env("DIRECT_ENV_VAR")
+
+class SvcSettings(BaseSettings):
+    tags: list[str] = Field(default_factory=list)
+
+def run_log(user: User) -> None:
+    loguru_logger.bind(user_id=user.id).info("bound loguru")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["DIRECT_ENV_VAR"]["name"] == "DIRECT"
+    assert by_var["TAGS"]["required"] is False
+    assert len(data["log_writes"]) == 1
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "user_id", "from": "public.hidden_cfg_user.id"}
+    ]

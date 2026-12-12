@@ -76,43 +76,43 @@ def _parse_class_meta(body: Node, src: bytes) -> tuple[bool, str, str]:
             continue
         if node_text(stmt.child_by_field_name("name"), src) != "Meta":
             continue
-        mbody = stmt.child_by_field_name("body")
-        if mbody is None:
+        meta_body = stmt.child_by_field_name("body")
+        if meta_body is None:
             continue
-        for mstmt in mbody.named_children:
-            if mstmt.type != "expression_statement" or not mstmt.named_children:
+        for meta_stmt in meta_body.named_children:
+            if meta_stmt.type != "expression_statement" or not meta_stmt.named_children:
                 continue
-            expr = mstmt.named_children[0]
+            expr = meta_stmt.named_children[0]
             if expr.type != "assignment":
                 continue
-            k = node_text(expr.child_by_field_name("left"), src)
-            v = node_text(expr.child_by_field_name("right"), src)
-            if k == "abstract" and v == "True":
+            key = node_text(expr.child_by_field_name("left"), src)
+            val = node_text(expr.child_by_field_name("right"), src)
+            if key == "abstract" and val == "True":
                 abstract = True
-            elif k == "db_table":
-                db_table = strip_quotes(v)
-            elif k == "app_label":
-                app_label = strip_quotes(v)
+            elif key == "db_table":
+                db_table = strip_quotes(val)
+            elif key == "app_label":
+                app_label = strip_quotes(val)
     return abstract, db_table, app_label
 
 
 def _parse_sa_table_args_schema(expr: Node, src: bytes) -> str:
-    def _from_dict(dnode: Node) -> str:
-        for pair in dnode.named_children:
+    def _from_dict(dict_node: Node) -> str:
+        for pair in dict_node.named_children:
             if pair.type == "pair":
-                k = strip_quotes(node_text(pair.child_by_field_name("key"), src))
-                if k == "schema":
+                key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
+                if key == "schema":
                     return strip_quotes(node_text(pair.child_by_field_name("value"), src))
         return ""
 
     if expr.type == "dictionary":
         return _from_dict(expr)
     if expr.type == "tuple":
-        for ch in expr.named_children:
-            if ch.type == "dictionary":
-                s = _from_dict(ch)
-                if s:
-                    return s
+        for child in expr.named_children:
+            if child.type == "dictionary":
+                schema_name = _from_dict(child)
+                if schema_name:
+                    return schema_name
     return ""
 
 
@@ -288,26 +288,26 @@ def index_orm_models(
                 right = expr.child_by_field_name("right")
                 if left is None or left.type != "identifier" or right is None:
                     continue
-                lname = node_text(left, src)
-                if lname == "__tablename__":
+                field_name = node_text(left, src)
+                if field_name == "__tablename__":
                     explicit_tbl = strip_quotes(node_text(right, src))
-                elif lname == "__table_args__":
+                elif field_name == "__table_args__":
                     explicit_schema = _parse_sa_table_args_schema(right, src)
                 elif right.type == "call":
                     fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
-                    rtxt = node_text(right, src)
+                    right_text = node_text(right, src)
                     if fn_short in ("Column", "mapped_column"):
-                        if "primary_key=True" in rtxt:
-                            pk_col = lname
-                        m_fk = re.search(r'ForeignKey\(\s*["\']([^"\']+)["\']', rtxt)
-                        if m_fk:
-                            fk_cols[m_fk.group(1).split(".")[0]] = lname
+                        if "primary_key=True" in right_text:
+                            pk_col = field_name
+                        match_fk = re.search(r'ForeignKey\(\s*["\']([^"\']+)["\']', right_text)
+                        if match_fk:
+                            fk_cols[match_fk.group(1).split(".")[0]] = field_name
                     elif fn_short == "relationship":
-                        rpos, _ = call_args(right)
-                        if rpos:
-                            target = strip_quotes(node_text(rpos[0], src)).split(".")[-1]
+                        rel_pos_args, _ = call_args(right)
+                        if rel_pos_args:
+                            target = strip_quotes(node_text(rel_pos_args[0], src)).split(".")[-1]
                             if target:
-                                rels[lname] = target
+                                rels[field_name] = target
         tbl_name = explicit_tbl or camel_to_snake(cname)
         schema = explicit_schema or idx.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
