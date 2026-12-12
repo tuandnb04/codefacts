@@ -288,6 +288,8 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                         r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", ret_type_str
                     )
                     if match_qs and match_qs.group(1) in idx.django_models:
+                        # Scope methods by (class_name, method) so shared names like
+                        # `get_ordering_queryset` do not overwrite each other globally.
                         if is_method and cls_scope_name:
                             idx.class_qs_factories[(cls_scope_name, fn_name)] = match_qs.group(1)
                         else:

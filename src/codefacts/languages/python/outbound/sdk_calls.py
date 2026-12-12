@@ -21,9 +21,9 @@ def _resolve_method_arg(arg_node: Node, src: bytes, index: RepoIndex) -> str:
     if arg_node.type == "string":
         return strip_quotes(node_text(arg_node, src))
     if arg_node.type == "attribute":
-        cls_t = node_text(arg_node.child_by_field_name("object"), src).split(".")[-1]
-        attr_t = node_text(arg_node.child_by_field_name("attribute"), src)
-        return index.enum_values.get((cls_t, attr_t), attr_t)
+        cls_name = node_text(arg_node.child_by_field_name("object"), src).split(".")[-1]
+        attr_name = node_text(arg_node.child_by_field_name("attribute"), src)
+        return index.enum_values.get((cls_name, attr_name), attr_name)
     return node_text(arg_node, src)
 
 
@@ -97,11 +97,11 @@ def try_dispatch_wrapper(
         if obj_arg.type == "attribute":
             o_base = node_text(obj_arg.child_by_field_name("object"), src)
             o_attr = node_text(obj_arg.child_by_field_name("attribute"), src)
-            cls_t = scope.param_types.get(o_base, "")
-            attr_t = index.class_attr_types.get((cls_t, o_attr), "")
-            if attr_t:
+            cls_name = scope.param_types.get(o_base, "")
+            attr_type = index.class_attr_types.get((cls_name, o_attr), "")
+            if attr_type:
                 for sname, sp in specs.items():
-                    if attr_t in sp.client_classes:
+                    if attr_type in sp.client_classes:
                         return OutboundCall(
                             file=rel_path,
                             line=line,

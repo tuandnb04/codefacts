@@ -28,7 +28,7 @@ def snake_to_model(
     if cand in models:
         return cand
     low = var_name.replace("_", "").lower()
-    for mname in models:
-        if mname.lower() == low:
-            return mname
+    for model_name in models:
+        if model_name.lower() == low:
+            return model_name
     return None

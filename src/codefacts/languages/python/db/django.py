@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from tree_sitter import Node
 
@@ -78,17 +79,22 @@ _DJANGO_LOOKUPS = frozenset(
 )
 
 
+@dataclass
+class _DjangoChainState:
+    filter_cols: list[str]
+    join_cols: list[str]
+    conditions: list[str]
+    extra_accesses: list[tuple[str, list[str], list[str], list[str]]]
+    annotated_aliases: set[str]
+
+
 def _map_django_field(
     model: DjangoModelInfo,
     raw_key: str,
     rhs_node: Node | None,
     src: bytes,
     index: RepoIndex,
-    filter_cols: list[str],
-    join_cols: list[str],
-    conditions: list[str],
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
-    annotated_aliases: set[str] | None = None,
+    state: _DjangoChainState,
 ) -> None:
     if raw_key in ("defaults", "create_defaults"):
         return
@@ -100,8 +106,8 @@ def _map_django_field(
     if len(segments) == 1:
         field_name = segments[0]
         if (
-            annotated_aliases
-            and field_name in annotated_aliases
+            state.annotated_aliases
+            and field_name in state.annotated_aliases
             and field_name not in model.fields
             and field_name != model.pk_column
         ):
@@ -113,7 +119,7 @@ def _map_django_field(
                 target_name = index.reverse_relations.get((model.name, field_name))
                 target_model = index.django_models.get(target_name) if target_name else None
                 if target_model is not None and not target_model.abstract:
-                    extra_accesses.append((target_model.table, [], [], []))
+                    state.extra_accesses.append((target_model.table, [], [], []))
             return
         if field_name == "pk":
             real_col = model.pk_column
@@ -121,25 +127,25 @@ def _map_django_field(
             real_col = model.fk_columns[field_name]
         else:
             real_col = field_name
-        filter_cols.append(real_col)
+        state.filter_cols.append(real_col)
         if lookup in ("", "exact"):
             lit = literal_str(rhs_node, src)
             if lit is not None:
-                conditions.append(f"{real_col} = {lit}")
+                state.conditions.append(f"{real_col} = {lit}")
         return
 
     first_seg = segments[0]
     if first_seg in model.fk_targets and len(segments) == 2 and segments[1] in ("pk", "id"):
         real_col = model.fk_columns.get(first_seg, f"{first_seg}_id")
-        filter_cols.append(real_col)
+        state.filter_cols.append(real_col)
         if lookup in ("", "exact"):
             lit = literal_str(rhs_node, src)
             if lit is not None:
-                conditions.append(f"{real_col} = {lit}")
+                state.conditions.append(f"{real_col} = {lit}")
         return
 
     if first_seg in model.fk_columns:
-        join_cols.append(model.fk_columns[first_seg])
+        state.join_cols.append(model.fk_columns[first_seg])
     cur_model: DjangoModelInfo | None = model
     for rel_seg in segments[:-1]:
         if cur_model is None:
@@ -151,7 +157,7 @@ def _map_django_field(
         )
         cur_model = index.django_models.get(target_name) if target_name else None
         if cur_model is not None and not cur_model.abstract and rel_seg != segments[-2]:
-            extra_accesses.append((cur_model.table, [], [], []))
+            state.extra_accesses.append((cur_model.table, [], [], []))
 
     if cur_model is not None and not cur_model.abstract:
         leaf = segments[-1]
@@ -162,7 +168,9 @@ def _map_django_field(
             if lit is not None:
                 target_conds.append(f"{target_col} = {lit}")
         target_join_cols = [cur_model.pk_column] if first_seg in model.fk_columns else []
-        extra_accesses.append((cur_model.table, [target_col], target_join_cols, target_conds))
+        state.extra_accesses.append(
+            (cur_model.table, [target_col], target_join_cols, target_conds)
+        )
 
 
 def _extract_q_filters(
@@ -170,11 +178,7 @@ def _extract_q_filters(
     src: bytes,
     model: DjangoModelInfo,
     index: RepoIndex,
-    filter_cols: list[str],
-    join_cols: list[str],
-    conditions: list[str],
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
-    annotated_aliases: set[str] | None = None,
+    state: _DjangoChainState,
 ) -> None:
     for node in walk(q_node):
         if (
@@ -183,18 +187,7 @@ def _extract_q_filters(
         ):
             _, q_kwargs = call_args(node)
             for key, value_node in q_kwargs.items():
-                _map_django_field(
-                    model,
-                    key,
-                    value_node,
-                    src,
-                    index,
-                    filter_cols,
-                    join_cols,
-                    conditions,
-                    extra_accesses,
-                    annotated_aliases=annotated_aliases,
-                )
+                _map_django_field(model, key, value_node, src, index, state)
 
 
 def extract_django_chain(
@@ -242,45 +235,26 @@ def extract_django_chain(
         len(step_names) >= 1 and not has_write and not has_both
     )
 
-    filter_cols: list[str] = []
-    join_cols: list[str] = []
-    conditions: list[str] = []
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]] = []
-    annotated_aliases: set[str] = {
-        k for method_name, _, _, kw_args in steps if method_name == "annotate" for k in kw_args
-    }
+    state = _DjangoChainState(
+        filter_cols=[],
+        join_cols=[],
+        conditions=[],
+        extra_accesses=[],
+        annotated_aliases={
+            k for method_name, _, _, kw_args in steps if method_name == "annotate" for k in kw_args
+        },
+    )
 
     for method_name, _, pos_args, kw_args in steps:
         if method_name in ("filter", "exclude", "get", "get_or_create", "update_or_create"):
             for key, value_node in kw_args.items():
-                _map_django_field(
-                    dj_model,
-                    key,
-                    value_node,
-                    src,
-                    index,
-                    filter_cols,
-                    join_cols,
-                    conditions,
-                    extra_accesses,
-                    annotated_aliases=annotated_aliases,
-                )
+                _map_django_field(dj_model, key, value_node, src, index, state)
             for pos_arg in pos_args:
-                _extract_q_filters(
-                    pos_arg,
-                    src,
-                    dj_model,
-                    index,
-                    filter_cols,
-                    join_cols,
-                    conditions,
-                    extra_accesses,
-                    annotated_aliases=annotated_aliases,
-                )
+                _extract_q_filters(pos_arg, src, dj_model, index, state)
         elif method_name in ("select_related", "prefetch_related"):
             for lookup_path in extract_lookup_strings(pos_args, src, scope, consts):
                 for rel_model in resolve_relation_path_models(dj_model, lookup_path, index):
-                    extra_accesses.append((rel_model.table, [], [], []))
+                    state.extra_accesses.append((rel_model.table, [], [], []))
         elif method_name in ("values", "values_list", "annotate"):
             for arg_node in list(pos_args) + list(kw_args.values()):
                 for sub_call in walk(arg_node):
@@ -296,7 +270,7 @@ def extract_django_chain(
                                 for rel_model in resolve_relation_path_models(
                                     dj_model, "__".join(f_path.split("__")[:-1]), index
                                 ):
-                                    extra_accesses.append((rel_model.table, [], [], []))
+                                    state.extra_accesses.append((rel_model.table, [], [], []))
 
     table = index.resolve_table(dj_model.table, ctx)
     if table is None:
@@ -318,9 +292,9 @@ def extract_django_chain(
                 function=fn,
                 op="read",
                 table=table,
-                filter_columns=filter_cols,
-                join_columns=join_cols,
-                conditions=conditions,
+                filter_columns=state.filter_cols,
+                join_columns=state.join_cols,
+                conditions=state.conditions,
             )
         )
         accesses.append(DbAccess(file=rel_path, line=line, function=fn, op="write", table=table))
@@ -332,14 +306,14 @@ def extract_django_chain(
                 function=fn,
                 op="write" if has_write else "read",
                 table=table,
-                filter_columns=filter_cols,
-                join_columns=join_cols,
-                conditions=conditions,
+                filter_columns=state.filter_cols,
+                join_columns=state.join_cols,
+                conditions=state.conditions,
             )
         )
 
     merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
-    for extra_table, extra_fc, extra_jc, extra_conds in extra_accesses:
+    for extra_table, extra_fc, extra_jc, extra_conds in state.extra_accesses:
         resolved_table = index.resolve_table(extra_table, ctx)
         if resolved_table:
             fc_acc, jc_acc, cond_acc = merged_extra.setdefault(resolved_table, ([], [], []))

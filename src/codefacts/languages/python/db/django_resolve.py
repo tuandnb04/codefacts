@@ -302,6 +302,8 @@ def _resolve_identifier_model(
             return iter_model
     if var_name in scope.var_exprs:
         rhs_list = scope.var_exprs[var_name]
+        # Reject dict/list results (e.g. `orders = Model.objects.in_bulk(...)`) so `orders.get(1)`
+        # is not mistaken for a QuerySet.get() database read.
         if for_queryset and all(is_non_queryset_rhs(rhs, src) for rhs in rhs_list):
             return None
         for rhs in rhs_list:

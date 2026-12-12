@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from tree_sitter import Node
 
@@ -21,6 +22,21 @@ from codefacts.languages.python.indexing import RepoIndex, SqlAlchemyModelInfo
 from codefacts.schema import DbAccess, UnresolvedItem
 
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
+
+
+@dataclass(frozen=True)
+class _SaCallCtx:
+    rel_path: str
+    line: int
+    fn: str
+    src: bytes
+    scope: FunctionScope
+    imap: ImportMap
+    consts: Mapping[str, str]
+    index: RepoIndex
+    ctx: AnalyzerContext
+    accesses: list[DbAccess]
+    unresolved: list[UnresolvedItem]
 
 
 def is_sqlalchemy_session_var(
@@ -390,29 +406,22 @@ def _handle_sa_query(
     first_pos: list[Node],
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
+    call: _SaCallCtx,
 ) -> None:
     sa_models_in_query = [
-        index.sa_models[model_name]
+        call.index.sa_models[model_name]
         for arg in first_pos
-        if (model_name := node_text(arg, src).split(".")[0].split("(")[-1].strip())
-        in index.sa_models
+        if (model_name := node_text(arg, call.src).split(".")[0].split("(")[-1].strip())
+        in call.index.sa_models
     ]
     if not sa_models_in_query:
-        unresolved.append(
+        call.unresolved.append(
             UnresolvedItem(
-                file=rel_path,
-                line=line,
+                file=call.rel_path,
+                line=call.line,
                 kind="db_access",
                 reason=(
-                    f"Dynamic SQLAlchemy model '{node_text(first_pos[0], src)}' "
+                    f"Dynamic SQLAlchemy model '{node_text(first_pos[0], call.src)}' "
                     "could not be statically resolved"
                 ),
             )
@@ -428,15 +437,17 @@ def _handle_sa_query(
     for step_name, _, pos_args, kw_args in steps[1:]:
         if step_name == "filter":
             for pos_arg in pos_args:
-                _extract_sa_filter(pos_arg, src, primary, filter_cols, conditions)
+                _extract_sa_filter(pos_arg, call.src, primary, filter_cols, conditions)
         elif step_name == "filter_by":
             for key, value_node in kw_args.items():
                 filter_cols.append(key)
-                lit = literal_str(value_node, src)
+                lit = literal_str(value_node, call.src)
                 if lit is not None:
                     conditions.append(f"{key} = {lit}")
         elif step_name in ("join", "outerjoin") and pos_args:
-            joined_model = _resolve_joined_model(pos_args[0], primary, src, index, join_cols)
+            joined_model = _resolve_joined_model(
+                pos_args[0], primary, call.src, call.index, join_cols
+            )
             if (
                 joined_model is not None
                 and joined_model.name != primary.name
@@ -444,16 +455,16 @@ def _handle_sa_query(
             ):
                 joined_models.append(joined_model)
             if len(pos_args) >= 2:
-                _extract_sa_join_cols(pos_args[1], src, primary, join_cols)
+                _extract_sa_join_cols(pos_args[1], call.src, primary, join_cols)
         elif step_name == "options" and pos_args:
             for opt_call in walk(pos_args[0]):
                 if opt_call.type == "call" and node_text(
-                    opt_call.child_by_field_name("function"), src
+                    opt_call.child_by_field_name("function"), call.src
                 ).split(".")[-1] in ("joinedload", "selectinload"):
                     opt_pos_args, _ = call_args(opt_call)
                     if opt_pos_args and opt_pos_args[0].type == "attribute":
                         joined_model = _resolve_joined_model(
-                            opt_pos_args[0], primary, src, index, []
+                            opt_pos_args[0], primary, call.src, call.index, []
                         )
                         if (
                             joined_model is not None
@@ -464,89 +475,84 @@ def _handle_sa_query(
     _emit_table_or_unresolved(
         primary.table,
         op,
-        rel_path,
-        line,
-        fn,
-        index,
-        ctx,
-        accesses,
-        unresolved,
+        call.rel_path,
+        call.line,
+        call.fn,
+        call.index,
+        call.ctx,
+        call.accesses,
+        call.unresolved,
         filter_columns=filter_cols,
         join_columns=join_cols,
         conditions=conditions,
     )
     _emit_joined_accesses(
-        joined_models, steps[1:], ("filter",), rel_path, line, fn, src, index, ctx, accesses
+        joined_models,
+        steps[1:],
+        ("filter",),
+        call.rel_path,
+        call.line,
+        call.fn,
+        call.src,
+        call.index,
+        call.ctx,
+        call.accesses,
     )
 
 
-def _handle_sa_session_write(
-    first_pos: list[Node],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
-) -> None:
-    model_info = _resolve_sa_expr_model(first_pos[0], src, scope, index)
+def _handle_sa_session_write(first_pos: list[Node], call: _SaCallCtx) -> None:
+    model_info = _resolve_sa_expr_model(first_pos[0], call.src, call.scope, call.index)
     if model_info is not None:
         _emit_table_or_unresolved(
-            model_info.table, "write", rel_path, line, fn, index, ctx, accesses, unresolved
+            model_info.table,
+            "write",
+            call.rel_path,
+            call.line,
+            call.fn,
+            call.index,
+            call.ctx,
+            call.accesses,
+            call.unresolved,
         )
     else:
-        unresolved.append(
+        call.unresolved.append(
             UnresolvedItem(
-                file=rel_path,
-                line=line,
+                file=call.rel_path,
+                line=call.line,
                 kind="db_access",
                 reason=(
-                    f"Dynamic SQLAlchemy model '{node_text(first_pos[0], src)}' "
+                    f"Dynamic SQLAlchemy model '{node_text(first_pos[0], call.src)}' "
                     "could not be statically resolved"
                 ),
             )
         )
 
 
-def _handle_sa_get(
-    first_pos: list[Node],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    imap: ImportMap,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
-) -> None:
-    model_name = node_text(first_pos[0], src)
-    if model_name in index.sa_models:
-        model_info = index.sa_models[model_name]
+def _handle_sa_get(first_pos: list[Node], call: _SaCallCtx) -> None:
+    model_name = node_text(first_pos[0], call.src)
+    if model_name in call.index.sa_models:
+        model_info = call.index.sa_models[model_name]
         _emit_table_or_unresolved(
             model_info.table,
             "read",
-            rel_path,
-            line,
-            fn,
-            index,
-            ctx,
-            accesses,
-            unresolved,
+            call.rel_path,
+            call.line,
+            call.fn,
+            call.index,
+            call.ctx,
+            call.accesses,
+            call.unresolved,
             filter_columns=[model_info.pk_column],
         )
     elif (
         len(first_pos) >= 2
-        and imap.has_package("sqlalchemy")
+        and call.imap.has_package("sqlalchemy")
         and first_pos[0].type in ("identifier", "attribute")
     ):
-        unresolved.append(
+        call.unresolved.append(
             UnresolvedItem(
-                file=rel_path,
-                line=line,
+                file=call.rel_path,
+                line=call.line,
                 kind="db_access",
                 reason=(
                     f"Dynamic SQLAlchemy model '{model_name}' could not be statically resolved"
@@ -555,66 +561,68 @@ def _handle_sa_get(
         )
 
 
-def _handle_sa_bulk(
-    first_method: str,
-    first_pos: list[Node],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
-) -> None:
+def _handle_sa_bulk(first_method: str, first_pos: list[Node], call: _SaCallCtx) -> None:
     if first_method in ("bulk_save_objects", "add_all"):
-        model_info = _resolve_sa_collection_model(first_pos[0], src, scope, index)
+        model_info = _resolve_sa_collection_model(first_pos[0], call.src, call.scope, call.index)
         if model_info is not None:
             _emit_table_or_unresolved(
-                model_info.table, "write", rel_path, line, fn, index, ctx, accesses, unresolved
+                model_info.table,
+                "write",
+                call.rel_path,
+                call.line,
+                call.fn,
+                call.index,
+                call.ctx,
+                call.accesses,
+                call.unresolved,
             )
     else:
-        model_name = node_text(first_pos[0], src).split(".")[-1]
-        if model_name in index.sa_models:
+        model_name = node_text(first_pos[0], call.src).split(".")[-1]
+        if model_name in call.index.sa_models:
             _emit_table_or_unresolved(
-                index.sa_models[model_name].table,
+                call.index.sa_models[model_name].table,
                 "write",
-                rel_path,
-                line,
-                fn,
-                index,
-                ctx,
-                accesses,
-                unresolved,
+                call.rel_path,
+                call.line,
+                call.fn,
+                call.index,
+                call.ctx,
+                call.accesses,
+                call.unresolved,
             )
 
 
-def _handle_sa_execute(
-    first_pos: list[Node],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    consts: Mapping[str, str],
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
-) -> None:
+def _handle_sa_execute(first_pos: list[Node], call: _SaCallCtx) -> None:
     if try_sqlalchemy_v2(
-        first_pos[0], rel_path, line, fn, src, scope, index, ctx, accesses, unresolved
+        first_pos[0],
+        call.rel_path,
+        call.line,
+        call.fn,
+        call.src,
+        call.scope,
+        call.index,
+        call.ctx,
+        call.accesses,
+        call.unresolved,
     ):
         return
-    sql_str = resolve_sql_expr(first_pos[0], src, scope, consts, index)
+    sql_str = resolve_sql_expr(first_pos[0], call.src, call.scope, call.consts, call.index)
     if sql_str and SQL_KEYWORDS.search(sql_str):
-        extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
+        extract_sql(
+            sql_str,
+            call.rel_path,
+            call.line,
+            call.fn,
+            call.ctx,
+            call.index,
+            call.accesses,
+            call.unresolved,
+        )
     elif sql_str is None:
-        unresolved.append(
+        call.unresolved.append(
             UnresolvedItem(
-                file=rel_path,
-                line=line,
+                file=call.rel_path,
+                line=call.line,
                 kind="db_access",
                 reason="Dynamic SQL or SQLAlchemy statement could not be resolved statically",
             )
@@ -644,18 +652,27 @@ def try_sqlalchemy_chain(
     first_method, _, first_pos, _ = steps[0]
     if not first_pos:
         return False
+    call = _SaCallCtx(
+        rel_path=rel_path,
+        line=line,
+        fn=fn,
+        src=src,
+        scope=scope,
+        imap=imap,
+        consts=consts,
+        index=index,
+        ctx=ctx,
+        accesses=accesses,
+        unresolved=unresolved,
+    )
     if first_method == "query":
-        _handle_sa_query(
-            first_pos, steps, step_names, rel_path, line, fn, src, index, ctx, accesses, unresolved
-        )
+        _handle_sa_query(first_pos, steps, step_names, call)
         return True
     if first_method in ("add", "merge", "delete"):
-        _handle_sa_session_write(
-            first_pos, rel_path, line, fn, src, scope, index, ctx, accesses, unresolved
-        )
+        _handle_sa_session_write(first_pos, call)
         return True
     if first_method == "get":
-        _handle_sa_get(first_pos, rel_path, line, fn, src, imap, index, ctx, accesses, unresolved)
+        _handle_sa_get(first_pos, call)
         return True
     if first_method in (
         "bulk_save_objects",
@@ -663,23 +680,9 @@ def try_sqlalchemy_chain(
         "bulk_insert_mappings",
         "bulk_update_mappings",
     ):
-        _handle_sa_bulk(
-            first_method,
-            first_pos,
-            rel_path,
-            line,
-            fn,
-            src,
-            scope,
-            index,
-            ctx,
-            accesses,
-            unresolved,
-        )
+        _handle_sa_bulk(first_method, first_pos, call)
         return True
     if first_method in ("execute", "scalars", "scalar", "exec"):
-        _handle_sa_execute(
-            first_pos, rel_path, line, fn, src, scope, consts, index, ctx, accesses, unresolved
-        )
+        _handle_sa_execute(first_pos, call)
         return True
     return False

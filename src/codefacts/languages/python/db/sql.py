@@ -37,8 +37,8 @@ def resolve_sql_expr(
     if sval is not None:
         return sval
     if node.type == "identifier":
-        vname = node_text(node, src)
-        for rhs in reversed(scope.var_exprs.get(vname, [])):
+        var_name = node_text(node, src)
+        for rhs in reversed(scope.var_exprs.get(var_name, [])):
             res = resolve_sql_expr(rhs, src, scope, consts, index, depth=depth + 1)
             if res is not None:
                 return res
@@ -59,6 +59,8 @@ def resolve_sql_expr(
                 if static_val and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", static_val):
                     parts.append(static_val)
                 else:
+                    # Use a bind-parameter token rather than a string literal so sqlglot
+                    # preserves valid SQL structure without emitting synthetic conditions.
                     parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":

@@ -59,7 +59,7 @@ async def call_all() -> None:
     assert ("POST", "API_BASE", "/v1/events") in paths
 
 
-def test_hidden_repo_outbound_patterns(tmp_path: Path) -> None:
+def test_class_http_wrapper_messaging_and_inline_grpc(tmp_path: Path) -> None:
     (tmp_path / "net.py").write_text(
         """import os
 import requests
@@ -179,7 +179,7 @@ metadata:
     assert ("recommendationservice", "productcatalogservice") in edges
 
 
-def test_m1_audit_outbound_regressions(tmp_path: Path) -> None:
+def test_tuple_return_sdk_factory_and_keyword_request_method(tmp_path: Path) -> None:
     (tmp_path / "pub.py").write_text(
         """import requests
 from google.cloud import pubsub_v1
@@ -205,7 +205,7 @@ def publish_msg() -> None:
     )
 
 
-def test_m1_hidden_repo_outbound_gaps(tmp_path: Path) -> None:
+def test_httpx_absolute_url_and_grpc_context_manager(tmp_path: Path) -> None:
     (tmp_path / "net.py").write_text(
         """import os, grpc, httpx
 

@@ -133,7 +133,7 @@ def load_user(engine, uid: int) -> None:
     }
 
 
-def test_hidden_repo_sql_and_sa2_patterns(tmp_path: Path) -> None:
+def test_sql_builder_function_and_sa2_join_conditions(tmp_path: Path) -> None:
     (tmp_path / "models.py").write_text(
         """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy import ForeignKey, String
@@ -189,7 +189,7 @@ def run(db: Session, cur) -> None:
     )
 
 
-def test_m1_audit_db_regressions(tmp_path: Path) -> None:
+def test_fstring_sql_multistep_sa2_and_django_edge_cases(tmp_path: Path) -> None:
     app = tmp_path / "audit_db"
     app.mkdir()
     (app / "models.py").write_text(
@@ -301,7 +301,7 @@ async def run(
     assert len(unres_reasons) >= 3
 
 
-def test_m1_hidden_repo_db_gaps(tmp_path: Path) -> None:
+def test_sqlalchemy_core_table_cursor_context_and_join_using(tmp_path: Path) -> None:
     app = tmp_path / "hidden_db"
     app.mkdir()
     (app / "models.py").write_text(

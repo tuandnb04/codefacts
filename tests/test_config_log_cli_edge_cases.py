@@ -72,7 +72,7 @@ def test_scanner_skips_test_py_and_cli_filters_files(tmp_path: Path) -> None:
     assert [c["variable"] for c in data["config_reads"]] == ["X"]
 
 
-def test_hidden_repo_config_patterns(tmp_path: Path) -> None:
+def test_direct_env_imports_mounted_secrets_and_pydantic_v1(tmp_path: Path) -> None:
     app = tmp_path / "app"
     app.mkdir()
     (app / "cfg.py").write_text(
@@ -169,7 +169,9 @@ def test_cli_m2_flags_rejected_clearly(tmp_path: Path) -> None:
     assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 2
 
 
-def test_m1_audit_config_and_yaml_regressions(tmp_path: Path) -> None:
+def test_comparison_env_assignment_secrets_path_and_nested_yaml_log_format(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "cfg.py").write_text(
         """import os
 from pathlib import Path
@@ -192,7 +194,9 @@ API_KEY = Path("/secrets/api_key").read_text()
     assert any(f["format"] == "%(levelname)s %(message)s" for f in data["log_formats"])
 
 
-def test_m1_hidden_repo_config_and_inline_bind_gaps(tmp_path: Path) -> None:
+def test_environs_direct_call_pydantic_default_factory_and_inline_bind(
+    tmp_path: Path,
+) -> None:
     app = tmp_path / "hidden_cfg"
     app.mkdir()
     (app / "models.py").write_text(

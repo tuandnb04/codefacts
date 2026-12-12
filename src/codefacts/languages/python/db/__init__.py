@@ -65,11 +65,11 @@ def extract_db_accesses(
     scope_cache: dict[int, FunctionScope] = {}
 
     def get_scope(node: Node) -> FunctionScope:
-        snode = enclosing_scope_node(node) or tree.root_node
-        sid = snode.start_byte
-        if sid not in scope_cache:
-            scope_cache[sid] = collect_scope(snode, src, consts)
-        return scope_cache[sid]
+        scope_node = enclosing_scope_node(node) or tree.root_node
+        scope_id = scope_node.start_byte
+        if scope_id not in scope_cache:
+            scope_cache[scope_id] = collect_scope(scope_node, src, consts)
+        return scope_cache[scope_id]
 
     for node in walk(tree.root_node):
         if not is_outermost_chain_call(node):

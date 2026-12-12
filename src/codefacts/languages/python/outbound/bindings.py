@@ -43,6 +43,7 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
     ):
         return True
     if callee_name == "Session":
+        # Avoid colliding with sqlalchemy.orm.Session when bare `Session` is imported.
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0
         ].startswith("sqlalchemy")

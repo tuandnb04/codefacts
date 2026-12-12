@@ -167,9 +167,9 @@ def extract_dict_log_templates(
         if v.type == "dictionary":
             out.extend(extract_dict_log_templates(v, src, prefix=full_k))
         elif v.type == "attribute":
-            obj_t = node_text(v.child_by_field_name("object"), src).split(".")[-1]
-            attr_t = node_text(v.child_by_field_name("attribute"), src)
-            out.append(LogFieldTemplate(name=full_k, obj_hint=obj_t, attr_name=attr_t))
+            obj_name = node_text(v.child_by_field_name("object"), src).split(".")[-1]
+            attr_name = node_text(v.child_by_field_name("attribute"), src)
+            out.append(LogFieldTemplate(name=full_k, obj_hint=obj_name, attr_name=attr_name))
         else:
             out.append(LogFieldTemplate(name=full_k, obj_hint="", attr_name=""))
     return out

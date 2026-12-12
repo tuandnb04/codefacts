@@ -154,6 +154,7 @@ def index_class_http_wrappers(
 
     if not idx.class_http_wrappers:
         return
+    # Bounded 3-hop closure covers multi-layer client wrappers without risking cycles.
     for _ in range(3):
         added = False
         for _rel_path, cls_node, src, _bases in raw_classes:
