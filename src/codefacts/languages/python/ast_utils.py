@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import ChainMap
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,7 +44,7 @@ def walk(node: Node) -> list[Node]:
     while stack:
         cur = stack.pop()
         out.append(cur)
-        for child in reversed(cur.children):
+        for child in reversed(cur.named_children):
             stack.append(child)
     return out
 
@@ -103,14 +105,27 @@ def call_args(call_node: Node) -> tuple[list[Node], dict[str, Node]]:
     return pos, kw
 
 
+def unwrap_parens(node: Node | None) -> Node | None:
+    """Unwrap any enclosing parenthesized_expression nodes."""
+    cur = node
+    while cur is not None and cur.type == "parenthesized_expression":
+        if cur.named_children:
+            cur = cur.named_children[0]
+        else:
+            return None
+    return cur
+
+
 def is_outermost_chain_call(node: Node) -> bool:
     """Return True if this call node is not immediately the receiver of an attribute call."""
     if node.type != "call":
         return False
-    parent = node.parent
-    if parent is not None and parent.type == "attribute":
-        gp = parent.parent
-        if gp is not None and gp.type == "call" and gp.child_by_field_name("function") == parent:
+    cur: Node | None = node.parent
+    while cur is not None and cur.type == "parenthesized_expression":
+        cur = cur.parent
+    if cur is not None and cur.type == "attribute":
+        gp = cur.parent
+        if gp is not None and gp.type == "call" and gp.child_by_field_name("function") == cur:
             return False
     return True
 
@@ -126,7 +141,7 @@ def unwind_call_chain(
         pos, kw = call_args(cur)
         if fn_node is not None and fn_node.type == "attribute":
             attr = node_text(fn_node.child_by_field_name("attribute"), src)
-            obj = fn_node.child_by_field_name("object")
+            obj = unwrap_parens(fn_node.child_by_field_name("object"))
             steps.append((attr, cur, pos, kw))
             if obj is not None and obj.type == "call":
                 cur = obj
@@ -142,7 +157,7 @@ def unwind_call_chain(
 def eval_string_expr(
     node: Node | None,
     src: bytes,
-    consts: dict[str, str] | None = None,
+    consts: Mapping[str, str] | None = None,
 ) -> str | None:
     """Evaluate a static string expression (plain, concatenated, parenthesized, +)."""
     if node is None:
@@ -182,12 +197,28 @@ class ImportMap:
         default_factory=dict
     )  # local -> (module, orig_name)
     all_modules: set[str] = field(default_factory=set)
+    _pkg_prefixes: set[str] = field(default_factory=set)
+
+    def _add_pkg(self, pkg: str) -> None:
+        if not pkg:
+            return
+        parts = pkg.split(".")
+        for i in range(1, len(parts) + 1):
+            self._pkg_prefixes.add(".".join(parts[:i]))
+
+    def finalize(self) -> None:
+        self._pkg_prefixes.clear()
+        for m in self.all_modules:
+            self._add_pkg(m)
+        for mod, orig in self.symbols.values():
+            self._add_pkg(mod)
+            if orig:
+                self._pkg_prefixes.add(orig)
+                if mod:
+                    self._pkg_prefixes.add(f"{mod}.{orig}")
 
     def has_package(self, pkg: str) -> bool:
-        return any(m == pkg or m.startswith(pkg + ".") for m in self.all_modules) or any(
-            mod == pkg or mod.startswith(pkg + ".") or orig == pkg or f"{mod}.{orig}" == pkg
-            for mod, orig in self.symbols.values()
-        )
+        return pkg in self._pkg_prefixes
 
 
 def _resolve_relative_module(rel_path: str, dots: int, mod_name: str) -> str:
@@ -205,9 +236,29 @@ def _resolve_relative_module(rel_path: str, dots: int, mod_name: str) -> str:
     return base
 
 
+_IMPORT_CONTAINERS = frozenset(
+    {
+        "module",
+        "block",
+        "if_statement",
+        "else_clause",
+        "elif_clause",
+        "try_statement",
+        "except_clause",
+        "finally_clause",
+        "with_statement",
+        "function_definition",
+        "class_definition",
+        "decorated_definition",
+    }
+)
+
+
 def parse_imports(tree: Tree, src: bytes, rel_path: str) -> ImportMap:
     imap = ImportMap()
-    for node in walk(tree.root_node):
+    stack: list[Node] = [tree.root_node]
+    while stack:
+        node = stack.pop()
         if node.type == "import_statement":
             for ch in node.named_children:
                 if ch.type == "dotted_name":
@@ -241,6 +292,10 @@ def parse_imports(tree: Tree, src: bytes, rel_path: str) -> ImportMap:
                         orig = node_text(name_n, src)
                         alias = node_text(alias_n, src)
                         imap.symbols[alias] = (full_mod, orig)
+        elif node.type in _IMPORT_CONTAINERS:
+            for ch in reversed(node.named_children):
+                stack.append(ch)
+    imap.finalize()
     return imap
 
 
@@ -267,11 +322,28 @@ class FunctionScope:
     param_types: dict[str, str] = field(default_factory=dict)
     var_exprs: dict[str, list[Node]] = field(default_factory=dict)
     var_strings: dict[str, str] = field(default_factory=dict)
+    for_iterables: dict[str, Node] = field(default_factory=dict)
+    with_exprs: dict[str, Node] = field(default_factory=dict)
+    list_strings: dict[str, list[str]] = field(default_factory=dict)
+    except_types: dict[str, str] = field(default_factory=dict)
 
 
-def collect_scope(scope_node: Node, src: bytes, module_consts: dict[str, str]) -> FunctionScope:
+def _extract_str_list(node: Node, src: bytes, lookup: Mapping[str, str]) -> list[str]:
+    items: list[str] = []
+    if node.type in ("list", "tuple"):
+        for ch in node.named_children:
+            s = eval_string_expr(ch, src, lookup)
+            if s is not None:
+                items.append(s)
+    return items
+
+
+def collect_scope(
+    scope_node: Node, src: bytes, module_consts: MutableMapping[str, str]
+) -> FunctionScope:
     """Collect parameter type annotations and local variable assignments for a function/module."""
     fs = FunctionScope()
+    lookup: ChainMap[str, str] = ChainMap(fs.var_strings, module_consts)
     if scope_node.type == "function_definition":
         params = scope_node.child_by_field_name("parameters")
         if params is not None:
@@ -306,9 +378,94 @@ def collect_scope(scope_node: Node, src: bytes, module_consts: dict[str, str]) -
                     fs.param_types[vname] = clean_type_annotation(node_text(type_n, src))
                 if right is not None:
                     fs.var_exprs.setdefault(vname, []).append(right)
-                    s_val = eval_string_expr(right, src, {**module_consts, **fs.var_strings})
+                    s_val = eval_string_expr(right, src, lookup)
                     if s_val is not None:
                         fs.var_strings[vname] = s_val
+                    elif right.type in ("list", "tuple"):
+                        lst = _extract_str_list(right, src, lookup)
+                        if lst:
+                            fs.list_strings[vname] = lst
+            elif (
+                left is not None
+                and left.type in ("pattern_list", "tuple_pattern")
+                and left.named_children
+                and right is not None
+            ):
+                first = left.named_children[0]
+                if first.type == "identifier":
+                    fs.var_exprs.setdefault(node_text(first, src), []).append(right)
+        elif cur.type == "augmented_assignment":
+            left = cur.child_by_field_name("left")
+            right = cur.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                vname = node_text(left, src)
+                lst = _extract_str_list(right, src, lookup)
+                if lst:
+                    fs.list_strings.setdefault(vname, []).extend(lst)
+        elif cur.type == "named_expression":
+            name_n = cur.child_by_field_name("name")
+            val_n = cur.child_by_field_name("value")
+            if name_n is not None and name_n.type == "identifier" and val_n is not None:
+                vname = node_text(name_n, src)
+                fs.var_exprs.setdefault(vname, []).append(val_n)
+                s_val = eval_string_expr(val_n, src, lookup)
+                if s_val is not None:
+                    fs.var_strings[vname] = s_val
+        elif cur.type == "for_statement":
+            left = cur.child_by_field_name("left")
+            right = cur.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                fs.for_iterables[node_text(left, src)] = right
+        elif cur.type == "as_pattern":
+            alias_n = cur.child_by_field_name("alias")
+            if alias_n is not None and cur.named_children:
+                expr_n = cur.named_children[0]
+                if alias_n.type == "as_pattern_target" and alias_n.named_children:
+                    t_n = alias_n.named_children[0]
+                else:
+                    t_n = alias_n
+                if t_n.type == "identifier":
+                    vname = node_text(t_n, src)
+                    fs.with_exprs[vname] = expr_n
+                    fs.var_exprs.setdefault(vname, []).append(expr_n)
+        elif cur.type == "except_clause":
+            # `except SomeError as err:`
+            err_type = ""
+            err_var = ""
+            for ch in cur.named_children:
+                if ch.type in ("identifier", "attribute") and not err_type:
+                    err_type = node_text(ch, src).split(".")[-1]
+                elif ch.type == "as_pattern":
+                    if ch.named_children:
+                        err_type = node_text(ch.named_children[0], src).split(".")[-1]
+                    al = ch.child_by_field_name("alias")
+                    if al is not None:
+                        t_n = al.named_children[0] if al.named_children else al
+                        if t_n.type == "identifier":
+                            err_var = node_text(t_n, src)
+            if err_type and err_var:
+                fs.except_types[err_var] = err_type
+        elif cur.type == "call":
+            fn_n = cur.child_by_field_name("function")
+            if fn_n is not None and fn_n.type == "attribute":
+                attr = node_text(fn_n.child_by_field_name("attribute"), src)
+                obj_n = fn_n.child_by_field_name("object")
+                if (
+                    attr in ("append", "extend")
+                    and obj_n is not None
+                    and obj_n.type == "identifier"
+                ):
+                    vname = node_text(obj_n, src)
+                    pos, _ = call_args(cur)
+                    if pos:
+                        if attr == "append":
+                            s = eval_string_expr(pos[0], src, lookup)
+                            if s is not None:
+                                fs.list_strings.setdefault(vname, []).append(s)
+                        else:
+                            lst = _extract_str_list(pos[0], src, lookup)
+                            if lst:
+                                fs.list_strings.setdefault(vname, []).extend(lst)
         for ch in reversed(cur.children):
             stack.append(ch)
     return fs

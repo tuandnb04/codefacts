@@ -11,6 +11,7 @@ from tree_sitter import Node, Parser, Tree
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     PY_LANGUAGE,
+    ImportMap,
     call_args,
     camel_to_snake,
     eval_string_expr,
@@ -88,6 +89,18 @@ class SqlAlchemyModelInfo:
     table: str
     pk_column: str = "id"
     columns: set[str] = field(default_factory=set)
+    relationships: dict[str, str] = field(default_factory=dict)
+    fk_columns: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HttpWrapperSpec:
+    name: str
+    method: str = ""
+    method_param_idx: int | None = None
+    url_param_idx: int = 0
+    base_config: str = ""
+    base_prefix: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,19 +140,28 @@ class RepoIndex:
     django_models: dict[str, DjangoModelInfo] = field(default_factory=dict)
     sa_models: dict[str, SqlAlchemyModelInfo] = field(default_factory=dict)
     reverse_relations: dict[tuple[str, str], str] = field(default_factory=dict)
+    queryset_models: dict[str, str] = field(default_factory=dict)
+    django_write_methods: dict[str, set[str]] = field(default_factory=dict)
     config_names: set[str] = field(default_factory=set)
     env_wrappers: dict[str, EnvWrapperSpec] = field(default_factory=dict)
     http_client_symbols: set[str] = field(default_factory=set)
     sdk_factories: dict[str, SdkFactorySpec] = field(default_factory=dict)
     dispatch_wrappers: dict[str, DispatchWrapperSpec] = field(default_factory=dict)
+    dispatch_wrapper_names: set[str] = field(default_factory=set)
+    http_wrappers: dict[str, HttpWrapperSpec] = field(default_factory=dict)
     enum_values: dict[tuple[str, str], str] = field(default_factory=dict)
     log_helpers: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
+    class_extra_fields: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
+    class_attr_types: dict[tuple[str, str], str] = field(default_factory=dict)
+    class_string_attrs: dict[tuple[str, str], str] = field(default_factory=dict)
+    fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     sql_builders: dict[str, str] = field(default_factory=dict)
     qs_factories: dict[str, str] = field(default_factory=dict)
     class_model_bindings: dict[str, list[str]] = field(default_factory=dict)
     formatter_classes: set[str] = field(default_factory=set)
     module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
     global_constants: dict[str, str] = field(default_factory=dict)
+    imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
     sa_default_schema: str = ""
 
     def resolve_table(
@@ -261,8 +283,21 @@ def _parse_django_fields(
         short_fn = node_text(right.child_by_field_name("function"), src).split(".")[-1]
         pos, kw = call_args(right)
 
-        if fname == "objects" or "Manager" in short_fn:
+        if (
+            fname == "objects"
+            or "Manager" in short_fn
+            or "Queryset" in short_fn
+            or "QuerySet" in short_fn
+        ):
             info.custom_managers.add(fname)
+            if short_fn and short_fn not in ("Manager",):
+                mgr_cls = short_fn
+                if "from_queryset" in node_text(right, src) and pos:
+                    qs_cls = node_text(pos[0], src).split(".")[-1]
+                    if qs_cls:
+                        mgr_cls = qs_cls
+                if mgr_cls:
+                    info.custom_managers.add(mgr_cls)
             continue
         if "primary_key" in kw and node_text(kw["primary_key"], src) == "True":
             info.pk_column = fname
@@ -350,7 +385,12 @@ def _index_functions(
 ) -> None:
     specs = get_sdk_specs()
     for rel_path, (src, tree) in trees.items():
-        imap = parse_imports(tree, src, rel_path)
+        imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        active_specs = {
+            sname: sp
+            for sname, sp in specs.items()
+            if any(imap.has_package(imp) for imp in sp.imports)
+        }
         for node in walk(tree.root_node):
             if node.type != "function_definition":
                 continue
@@ -382,24 +422,40 @@ def _index_functions(
                         )
                         break
 
-            # Detect generic getattr(obj_param, method_param)(...) dispatch wrappers
-            for call_n in walk(body):
-                if call_n.type != "call":
-                    continue
-                fn_c = call_n.child_by_field_name("function")
-                if fn_c is not None and fn_c.type == "call":
-                    inner_fn = node_text(fn_c.child_by_field_name("function"), src)
-                    if inner_fn == "getattr":
-                        gpos, _ = call_args(fn_c)
-                        if len(gpos) >= 2:
-                            o_txt = node_text(gpos[0], src)
-                            m_txt = node_text(gpos[1], src)
-                            if o_txt in pnames and m_txt in pnames:
-                                idx.dispatch_wrappers[fn_name] = DispatchWrapperSpec(
-                                    name=fn_name,
-                                    obj_param_idx=pnames.index(o_txt),
-                                    method_param_idx=pnames.index(m_txt),
-                                )
+            # Detect getattr(obj_param, method_param)(...) or obj_param.api_call(...)
+            if "getattr" in body_text or "api_call" in body_text:
+                for call_n in walk(body):
+                    if call_n.type != "call":
+                        continue
+                    fn_c = call_n.child_by_field_name("function")
+                    if fn_c is not None and fn_c.type == "call":
+                        inner_fn = node_text(fn_c.child_by_field_name("function"), src)
+                        if inner_fn == "getattr":
+                            gpos, _ = call_args(fn_c)
+                            if len(gpos) >= 2:
+                                o_txt = node_text(gpos[0], src)
+                                m_txt = node_text(gpos[1], src)
+                                if o_txt in pnames and m_txt in pnames:
+                                    idx.dispatch_wrappers[fn_name] = DispatchWrapperSpec(
+                                        name=fn_name,
+                                        obj_param_idx=pnames.index(o_txt),
+                                        method_param_idx=pnames.index(m_txt),
+                                    )
+                                    idx.dispatch_wrapper_names.add(fn_name)
+                    elif fn_c is not None and fn_c.type == "attribute":
+                        attr_c = node_text(fn_c.child_by_field_name("attribute"), src)
+                        obj_c = node_text(fn_c.child_by_field_name("object"), src)
+                        if attr_c == "api_call" and obj_c in pnames:
+                            cpos, _ = call_args(call_n)
+                            if cpos and cpos[0].type == "identifier":
+                                ep_txt = node_text(cpos[0], src)
+                                if ep_txt in pnames:
+                                    idx.dispatch_wrappers[fn_name] = DispatchWrapperSpec(
+                                        name=fn_name,
+                                        obj_param_idx=pnames.index(obj_c),
+                                        method_param_idx=pnames.index(ep_txt),
+                                    )
+                                    idx.dispatch_wrapper_names.add(fn_name)
 
             ret_type_n = node.child_by_field_name("return_type")
             if ret_type_n is not None:
@@ -426,6 +482,22 @@ def _index_functions(
                     if templates:
                         idx.log_helpers[fn_name] = templates
                     continue
+                if rval.type == "identifier":
+                    rvar = node_text(rval, src)
+                    for stmt_b in body.named_children:
+                        if stmt_b.type == "expression_statement" and stmt_b.named_children:
+                            ex_b = stmt_b.named_children[0]
+                            if (
+                                ex_b.type == "assignment"
+                                and node_text(ex_b.child_by_field_name("left"), src) == rvar
+                            ):
+                                rhs_b = ex_b.child_by_field_name("right")
+                                if rhs_b is not None and rhs_b.type == "dictionary":
+                                    templates = _extract_dict_log_templates(rhs_b, src)
+                                    if templates:
+                                        idx.log_helpers[fn_name] = templates
+                                    break
+                    continue
                 ret_calls = (
                     [rval]
                     if rval.type == "call"
@@ -436,12 +508,12 @@ def _index_functions(
                     ]
                 )
                 for rc in ret_calls:
+                    if not active_specs:
+                        break
                     rfn = node_text(rc.child_by_field_name("function"), src)
                     rfn_short = rfn.split(".")[-1]
                     pos, _ = call_args(rc)
-                    for sname, sp in specs.items():
-                        if not any(imap.has_package(imp) for imp in sp.imports):
-                            continue
+                    for sname, sp in active_specs.items():
                         if (
                             rfn_short in sp.client_classes
                             or rfn in sp.factory_funcs
@@ -465,6 +537,340 @@ def _index_functions(
                 sval = eval_string_expr(rval, src, idx.global_constants)
                 if sval and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sval, re.IGNORECASE):
                     idx.sql_builders[fn_name] = sval
+
+
+_DJANGO_WRITE_BODY_TOKENS = (
+    "self.save(",
+    "super().save(",
+    ".create(",
+    ".bulk_create(",
+    ".update(",
+    ".bulk_update(",
+    ".delete(",
+    "._raw_delete(",
+)
+_HTTP_WRAPPER_LIBS = frozenset({"requests", "httpx", "aiohttp"})
+_HTTP_WRAPPER_METHODS = frozenset(
+    {"get", "post", "put", "patch", "delete", "head", "options", "request"}
+)
+
+
+_DJANGO_WRITE_BODY_TOKENS = (
+    "self.save(",
+    "super().save(",
+    ".create(",
+    ".bulk_create(",
+    ".update(",
+    ".bulk_update(",
+    ".delete(",
+    "._raw_delete(",
+)
+_HTTP_WRAPPER_LIBS = frozenset({"requests", "httpx", "aiohttp"})
+_HTTP_WRAPPER_METHODS = frozenset(
+    {"get", "post", "put", "patch", "delete", "head", "options", "request"}
+)
+
+
+def _index_extra_metadata(
+    trees: dict[str, tuple[bytes, Tree]],
+    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    idx: RepoIndex,
+) -> None:
+    """Populate queryset_models, django_write_methods, class attrs, http_wrappers, param_sdks."""
+    # 1. Django QuerySet/Manager -> Model mapping
+    for mname, info in idx.django_models.items():
+        for mgr in info.custom_managers:
+            if mgr != "objects":
+                idx.queryset_models.setdefault(mgr, mname)
+    for _rel_path, cls_node, src, bases in raw_classes:
+        cname = node_text(cls_node.child_by_field_name("name"), src)
+        super_txt = node_text(cls_node.child_by_field_name("superclasses"), src)
+        if (
+            any(b in ("QuerySet", "Manager") for b in bases)
+            or "QuerySet[" in super_txt
+            or "Manager[" in super_txt
+        ):
+            m_sub = re.search(
+                r"(?:QuerySet|Manager)\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", super_txt
+            )
+            if m_sub and m_sub.group(1) in idx.django_models:
+                idx.queryset_models.setdefault(cname, m_sub.group(1))
+            if cname in idx.queryset_models and "from_queryset(" in super_txt:
+                m_fq = re.search(r"from_queryset\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", super_txt)
+                if m_fq:
+                    idx.queryset_models.setdefault(m_fq.group(1), idx.queryset_models[cname])
+
+    # 2. Class attributes, class_extra_fields, and django_write_methods
+    for _rel_path, cls_node, src, _bases in raw_classes:
+        cname = node_text(cls_node.child_by_field_name("name"), src)
+        body = cls_node.child_by_field_name("body")
+        if body is None:
+            continue
+        for stmt in body.named_children:
+            if stmt.type == "expression_statement" and stmt.named_children:
+                ex = stmt.named_children[0]
+                if ex.type == "assignment":
+                    left = ex.child_by_field_name("left")
+                    type_n = ex.child_by_field_name("type")
+                    right = ex.child_by_field_name("right")
+                    if left is not None and left.type == "identifier":
+                        aname = node_text(left, src)
+                        if type_n is not None:
+                            t_clean = (
+                                node_text(type_n, src)
+                                .split("|")[0]
+                                .split("[")[-1]
+                                .strip("]\"' ")
+                                .split(".")[-1]
+                            )
+                            if t_clean:
+                                idx.class_attr_types[(cname, aname)] = t_clean
+                        if right is not None:
+                            sval = eval_string_expr(right, src, idx.global_constants)
+                            if sval is not None:
+                                idx.class_string_attrs[(cname, aname)] = sval
+            elif stmt.type == "function_definition":
+                mname = node_text(stmt.child_by_field_name("name"), src)
+                mbody = stmt.child_by_field_name("body")
+                if mbody is None:
+                    continue
+                mbody_txt = node_text(mbody, src)
+                if cname in idx.django_models or cname in idx.queryset_models:
+                    if any(tok in mbody_txt for tok in _DJANGO_WRITE_BODY_TOKENS):
+                        idx.django_write_methods.setdefault(cname, set()).add(mname)
+                        owner = idx.queryset_models.get(cname)
+                        if owner:
+                            idx.django_write_methods.setdefault(owner, set()).add(mname)
+                if mname == "__init__":
+                    for sub in walk(mbody):
+                        if sub.type == "assignment":
+                            al = sub.child_by_field_name("left")
+                            ar = sub.child_by_field_name("right")
+                            if al is not None and al.type == "attribute" and ar is not None:
+                                if node_text(al.child_by_field_name("object"), src) == "self":
+                                    aname = node_text(al.child_by_field_name("attribute"), src)
+                                    if aname == "extra" and ar.type == "dictionary":
+                                        tmpls = _extract_dict_log_templates(ar, src)
+                                        if tmpls:
+                                            idx.class_extra_fields[cname] = tmpls
+                                    elif ar.type == "call":
+                                        r_fn = node_text(
+                                            ar.child_by_field_name("function"), src
+                                        ).split(".")[-1]
+                                        if r_fn and r_fn[0].isupper():
+                                            idx.class_attr_types[(cname, aname)] = r_fn
+                                    else:
+                                        sval = eval_string_expr(ar, src, idx.global_constants)
+                                        if sval is not None:
+                                            idx.class_string_attrs[(cname, aname)] = sval
+                                        elif (
+                                            ar.type == "identifier"
+                                            and node_text(ar, src) in idx.config_names
+                                        ):
+                                            idx.class_string_attrs[(cname, aname)] = node_text(
+                                                ar, src
+                                            )
+                elif mname == "extra":
+                    for sub in walk(mbody):
+                        if sub.type == "return_statement" and sub.named_children:
+                            rv = sub.named_children[0]
+                            if rv.type == "dictionary":
+                                tmpls = _extract_dict_log_templates(rv, src)
+                                if tmpls:
+                                    idx.class_extra_fields[cname] = tmpls
+                                break
+
+    # 3. HTTP wrappers (single-hop and multi-hop)
+    specs = get_sdk_specs()
+    for rel_path, (src, tree) in trees.items():
+        imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        if not any(imap.has_package(lib) for lib in _HTTP_WRAPPER_LIBS):
+            continue
+        for node in walk(tree.root_node):
+            if node.type != "function_definition":
+                continue
+            fn_name = node_text(node.child_by_field_name("name"), src)
+            pnames = _param_names(node, src)
+            body = node.child_by_field_name("body")
+            if body is None or not pnames or pnames[0] in ("self", "cls"):
+                continue
+            for call_n in walk(body):
+                if call_n.type != "call":
+                    continue
+                fn_c = call_n.child_by_field_name("function")
+                if fn_c is None or fn_c.type != "attribute":
+                    continue
+                obj_t = node_text(fn_c.child_by_field_name("object"), src)
+                attr_t = node_text(fn_c.child_by_field_name("attribute"), src)
+                if obj_t in _HTTP_WRAPPER_LIBS and attr_t in _HTTP_WRAPPER_METHODS:
+                    cpos, ckw = call_args(call_n)
+                    url_node = cpos[0] if cpos else ckw.get("url")
+                    m_str = attr_t.upper()
+                    m_param_idx: int | None = None
+                    if attr_t == "request" and len(cpos) >= 2:
+                        if cpos[0].type == "identifier" and node_text(cpos[0], src) in pnames:
+                            m_param_idx = pnames.index(node_text(cpos[0], src))
+                        else:
+                            m_str = strip_quotes(node_text(cpos[0], src)).upper() or "GET"
+                        url_node = cpos[1]
+                    if url_node is None:
+                        continue
+                    url_txt = node_text(url_node, src)
+                    for p_idx, pname in enumerate(pnames):
+                        if pname in ("self", "cls"):
+                            continue
+                        if re.search(rf"\b{re.escape(pname)}\b", url_txt):
+                            base_cfg = ""
+                            for cn in idx.config_names:
+                                if re.search(rf"\b{re.escape(cn)}\b", url_txt):
+                                    base_cfg = cn
+                                    break
+                            idx.http_wrappers[fn_name] = HttpWrapperSpec(
+                                name=fn_name,
+                                method=m_str,
+                                method_param_idx=m_param_idx,
+                                url_param_idx=p_idx,
+                                base_config=base_cfg,
+                            )
+                            break
+
+    # Multi-hop HTTP wrapper transitive closure (up to 4 hops)
+    if idx.http_wrappers:
+        for _ in range(4):
+            added = False
+            for _rel_path, (src, tree) in trees.items():
+                for node in walk(tree.root_node):
+                    if node.type != "function_definition":
+                        continue
+                    fn_name = node_text(node.child_by_field_name("name"), src)
+                    if fn_name in idx.http_wrappers:
+                        continue
+                    pnames = _param_names(node, src)
+                    body = node.child_by_field_name("body")
+                    if body is None or not pnames or pnames[0] in ("self", "cls"):
+                        continue
+                    for call_n in walk(body):
+                        if call_n.type != "call":
+                            continue
+                        callee = node_text(call_n.child_by_field_name("function"), src).split(".")[
+                            -1
+                        ]
+                        if callee not in idx.http_wrappers:
+                            continue
+                        hw = idx.http_wrappers[callee]
+                        cpos, ckw = call_args(call_n)
+                        u_arg = (
+                            cpos[hw.url_param_idx]
+                            if hw.url_param_idx < len(cpos)
+                            else ckw.get("url")
+                        )
+                        if u_arg is None:
+                            continue
+                        u_txt = node_text(u_arg, src)
+                        for p_idx, pname in enumerate(pnames):
+                            if re.search(rf"\b{re.escape(pname)}\b", u_txt):
+                                m_str = hw.method
+                                m_pidx: int | None = None
+                                if hw.method_param_idx is not None and hw.method_param_idx < len(
+                                    cpos
+                                ):
+                                    ma = cpos[hw.method_param_idx]
+                                    if ma.type == "identifier" and node_text(ma, src) in pnames:
+                                        m_pidx = pnames.index(node_text(ma, src))
+                                    else:
+                                        m_str = strip_quotes(node_text(ma, src)).upper() or m_str
+                                idx.http_wrappers[fn_name] = HttpWrapperSpec(
+                                    name=fn_name,
+                                    method=m_str,
+                                    method_param_idx=m_pidx,
+                                    url_param_idx=p_idx,
+                                    base_config=hw.base_config,
+                                )
+                                added = True
+                                break
+            if not added:
+                break
+
+    # 4. Intra-file SDK parameter propagation
+    for rel_path, (src, tree) in trees.items():
+        imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        active_specs = {
+            sname: sp
+            for sname, sp in specs.items()
+            if any(imap.has_package(imp) for imp in sp.imports)
+        }
+        src_text = src.decode("utf-8", errors="ignore")
+        if not active_specs and not any(fn in src_text for fn in idx.sdk_factories):
+            continue
+        fn_defs: dict[str, list[str]] = {}
+        for node in walk(tree.root_node):
+            if node.type == "function_definition":
+                fn_defs[node_text(node.child_by_field_name("name"), src)] = _param_names(node, src)
+        if not fn_defs:
+            continue
+        for node in walk(tree.root_node):
+            if node.type != "function_definition":
+                continue
+            body = node.child_by_field_name("body")
+            if body is None:
+                continue
+            local_sdks: dict[str, tuple[str, str]] = {}
+            for sub in walk(body):
+                if sub.type == "assignment":
+                    al = sub.child_by_field_name("left")
+                    ar = sub.child_by_field_name("right")
+                    if (
+                        al is not None
+                        and al.type == "identifier"
+                        and ar is not None
+                        and ar.type == "call"
+                    ):
+                        lname = node_text(al, src)
+                        rfn = node_text(ar.child_by_field_name("function"), src)
+                        rfn_s = rfn.split(".")[-1]
+                        pos, _ = call_args(ar)
+                        if rfn_s in idx.sdk_factories:
+                            fs = idx.sdk_factories[rfn_s]
+                            hint = fs.service_hint
+                            if (
+                                not hint
+                                and fs.service_param_idx is not None
+                                and fs.service_param_idx < len(pos)
+                            ):
+                                if pos[fs.service_param_idx].type == "string":
+                                    hint = strip_quotes(node_text(pos[fs.service_param_idx], src))
+                            local_sdks[lname] = (fs.sdk_name, hint)
+                        else:
+                            for sname, sp in specs.items():
+                                if any(imap.has_package(imp) for imp in sp.imports) and (
+                                    rfn_s in sp.client_classes
+                                    or rfn in sp.factory_funcs
+                                    or rfn_s in sp.factory_funcs
+                                ):
+                                    local_sdks[lname] = (sname, "")
+                                    break
+            if not local_sdks:
+                continue
+            for sub in walk(body):
+                if sub.type != "call":
+                    continue
+                callee = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
+                if callee not in fn_defs:
+                    continue
+                callee_pnames = fn_defs[callee]
+                cpos, ckw = call_args(sub)
+                for idx_a, arg_n in enumerate(cpos):
+                    if arg_n.type == "identifier" and idx_a < len(callee_pnames):
+                        aname = node_text(arg_n, src)
+                        if aname in local_sdks:
+                            idx.fn_param_sdks[(rel_path, callee, callee_pnames[idx_a])] = (
+                                local_sdks[aname]
+                            )
+                for kw_k, arg_n in ckw.items():
+                    if arg_n.type == "identifier" and kw_k in callee_pnames:
+                        aname = node_text(arg_n, src)
+                        if aname in local_sdks:
+                            idx.fn_param_sdks[(rel_path, callee, kw_k)] = local_sdks[aname]
 
 
 def build_repo_index(
@@ -491,6 +897,7 @@ def build_repo_index(
         src = abs_path.read_bytes()
         tree = parser.parse(src)
         trees[rel_path] = (src, tree)
+        idx.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
         src_text = src.decode("utf-8", errors="ignore")
 
         if not idx.sa_default_schema:
@@ -499,6 +906,20 @@ def build_repo_index(
                 idx.sa_default_schema = _SCHEMA_PREFIX_SUB_RE.sub("default", m.group(1))
 
         for stmt in tree.root_node.named_children:
+            if stmt.type == "if_statement":
+                for branch in stmt.named_children:
+                    if branch.type in ("block", "else_clause"):
+                        for bstmt in walk(branch):
+                            if bstmt.type == "assignment":
+                                bl = bstmt.child_by_field_name("left")
+                                br = bstmt.child_by_field_name("right")
+                                if bl is not None and bl.type == "identifier" and br is not None:
+                                    bl_name = node_text(bl, src)
+                                    sval = eval_string_expr(br, src, idx.global_constants)
+                                    if sval is not None:
+                                        idx.module_constants.setdefault((rel_path, bl_name), sval)
+                                        idx.global_constants.setdefault(bl_name, sval)
+                continue
             if stmt.type != "expression_statement" or not stmt.named_children:
                 continue
             expr = stmt.named_children[0]
@@ -646,6 +1067,8 @@ def build_repo_index(
         for b in bases:
             cols |= sa_mixin_cols.get(b, set())
         pk_col = "id"
+        rels: dict[str, str] = {}
+        fk_cols: dict[str, str] = {}
         if body is not None:
             for stmt in body.named_children:
                 if stmt.type != "expression_statement" or not stmt.named_children:
@@ -664,10 +1087,19 @@ def build_repo_index(
                     explicit_schema = _parse_sa_table_args_schema(right, src)
                 elif right.type == "call":
                     fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
-                    if fn_short in ("Column", "mapped_column") and "primary_key=True" in node_text(
-                        right, src
-                    ):
-                        pk_col = lname
+                    rtxt = node_text(right, src)
+                    if fn_short in ("Column", "mapped_column"):
+                        if "primary_key=True" in rtxt:
+                            pk_col = lname
+                        m_fk = re.search(r'ForeignKey\(\s*["\']([^"\']+)["\']', rtxt)
+                        if m_fk:
+                            fk_cols[m_fk.group(1).split(".")[0]] = lname
+                    elif fn_short == "relationship":
+                        rpos, _ = call_args(right)
+                        if rpos:
+                            target = strip_quotes(node_text(rpos[0], src)).split(".")[-1]
+                            if target:
+                                rels[lname] = target
         tbl_name = explicit_tbl or camel_to_snake(cname)
         schema = explicit_schema or idx.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
@@ -677,9 +1109,12 @@ def build_repo_index(
             table=resolved_tbl,
             pk_column=pk_col,
             columns=cols,
+            relationships=rels,
+            fk_columns=fk_cols,
         )
 
     _index_functions(trees, idx)
+    _index_extra_metadata(trees, raw_classes, idx)
 
     # Populate class_model_bindings for `class Foo(Base): model = SomeModel`
     for _rel_path, cls_node, src, bases in raw_classes:

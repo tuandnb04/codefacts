@@ -40,7 +40,7 @@ class PythonAnalyzer:
             src = abs_path.read_bytes()
             tree = self._parser.parse(src)
 
-        imap = parse_imports(tree, src, rel_path)
+        imap = self._index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         local_config_names: set[str] = set()
 
         config_reads = extract_config_reads(

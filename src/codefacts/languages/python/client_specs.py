@@ -9,7 +9,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="stripe",
         imports=("stripe",),
         module_call_style=True,
-        deny_methods=frozenset({"error", "api_key", "api_base"}),
+        deny_methods=frozenset({"error", "api_key", "api_base", "construct_event"}),
     ),
     SdkSpec(
         name="braintree",
@@ -137,6 +137,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
             "duo_client.Accounts",
         ),
         module_call_style=True,
+        deny_methods=frozenset({"Auth", "Admin", "Accounts"}),
     ),
     SdkSpec(
         name="msal",

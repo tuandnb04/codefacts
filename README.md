@@ -23,10 +23,25 @@ codefacts version
 codefacts score facts.json --truth truth.json
 ```
 
-## Extending
+## Benchmarking & Demo
 
-- **Add a language:** implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`) and register it via `register_analyzer` in `src/codefacts/languages/__init__.py`.
-- **Add a client SDK:** register an `SdkSpec` via `register_sdk_spec` (`src/codefacts/registry.py`) without modifying core extraction logic.
+```bash
+make bench
+python scripts/demo_microservices.py ../demorepos/microservices-demo --languages python
+```
+
+### Saleor Postgres `--tables` Demo
+
+```bash
+# Export schema.table list from Saleor's Postgres container after migrations
+psql "$DATABASE_URL" -Atc "SELECT table_schema || '.' || table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1;" > tables.txt
+codefacts extract ../demorepos/saleor --tables tables.txt --out saleor.facts.json
+```
+
+## Documentation
+
+- [Extending codefacts (Languages & Client SDKs)](docs/EXTENDING.md)
+- [Known Limitations (M1)](docs/KNOWN_LIMITATIONS.md)
 
 ## Development
 

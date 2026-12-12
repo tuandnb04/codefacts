@@ -43,7 +43,7 @@ def should_skip(path: Path, root: Path) -> bool:
         return True
     name = path.name
     return (
-        name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go"))
+        name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))
         or name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
     )

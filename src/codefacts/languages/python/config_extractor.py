@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import ChainMap
+from collections.abc import Mapping
 from pathlib import Path
 
 from tree_sitter import Node, Tree
@@ -43,7 +45,7 @@ _ENVIRONS_METHODS = frozenset(
 _MOUNTED_PATH_PREFIXES = ("/etc/", "/run/secrets/", "/var/run/secrets/", "/config/")
 
 
-def _assigned_name(node: Node, src: bytes) -> str:
+def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
     cur: Node | None = node
     for _ in range(7):
@@ -58,6 +60,8 @@ def _assigned_name(node: Node, src: bytes) -> str:
         if parent.type == "pair":
             key_n = parent.child_by_field_name("key")
             key_txt = strip_quotes(node_text(key_n, src)) if key_n is not None else ""
+            if key_n is not None and key_n.type == "identifier" and consts and key_txt in consts:
+                key_txt = consts[key_txt]
             gp = parent.parent
             if gp is not None and gp.type == "dictionary":
                 ggp = gp.parent
@@ -258,7 +262,7 @@ def _extract_call_config(
     line: int,
     src: bytes,
     index: RepoIndex,
-    consts: dict[str, str],
+    consts: Mapping[str, str],
     starlette_vars: set[str],
     environs_vars: set[str],
     out: list[ConfigRead],
@@ -268,7 +272,10 @@ def _extract_call_config(
     func_text = node_text(func_node, src)
     pos, kw = call_args(node)
 
-    if func_text in ("os.getenv", "os.environ.get") or func_text in starlette_vars:
+    if (
+        func_text in ("os.getenv", "os.environ.get", "os.environ.setdefault")
+        or func_text in starlette_vars
+    ):
         if pos and pos[0].type == "string":
             var = strip_quotes(node_text(pos[0], src))
             default = ""
@@ -279,7 +286,7 @@ def _extract_call_config(
             elif "default" in kw:
                 default = strip_quotes(node_text(kw["default"], src))
                 required = False
-            name = _assigned_name(node, src) or var
+            name = _assigned_name(node, src, consts) or var
             out.append(
                 ConfigRead(
                     file=rel_path,
@@ -311,7 +318,7 @@ def _extract_call_config(
             elif spec.default_param_name and spec.default_param_name in kw:
                 default = strip_quotes(node_text(kw[spec.default_param_name], src))
                 required = False
-            name = _assigned_name(node, src) or var
+            name = _assigned_name(node, src, consts) or var
             out.append(
                 ConfigRead(
                     file=rel_path,
@@ -332,7 +339,7 @@ def _extract_call_config(
             if ev:
                 var = ev
         default = strip_quotes(node_text(kw["default"], src)) if "default" in kw else ""
-        name = _assigned_name(node, src) or var
+        name = _assigned_name(node, src, consts) or var
         out.append(
             ConfigRead(
                 file=rel_path,
@@ -357,7 +364,7 @@ def _extract_call_config(
         ):
             var = strip_quotes(node_text(pos[0], src))
             default = strip_quotes(node_text(kw["default"], src)) if "default" in kw else ""
-            name = _assigned_name(node, src) or var
+            name = _assigned_name(node, src, consts) or var
             out.append(
                 ConfigRead(
                     file=rel_path,
@@ -374,7 +381,7 @@ def _extract_call_config(
     if func_text in ("open", "Path") and pos and pos[0].type == "string":
         fpath = strip_quotes(node_text(pos[0], src))
         if fpath.startswith(_MOUNTED_PATH_PREFIXES):
-            name = _assigned_name(node, src) or Path(fpath).name
+            name = _assigned_name(node, src, consts) or Path(fpath).name
             out.append(
                 ConfigRead(file=rel_path, line=line, name=name, variable=fpath, required=True)
             )
@@ -392,7 +399,7 @@ def extract_config_reads(
     """Extract all config_reads from a Python file."""
     out: list[ConfigRead] = []
     mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
-    consts = {**index.global_constants, **mod_consts}
+    consts = ChainMap(mod_consts, index.global_constants)
 
     starlette_vars, environs_vars = _collect_config_clients(tree, src, imap)
     _extract_pydantic_settings(rel_path, tree, src, out, local_config_names)

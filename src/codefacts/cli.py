@@ -61,10 +61,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         files = collect_files(args.dir)
         ctx = AnalyzerContext(root=args.dir, tables=load_tables(args.tables))
         analyzers = get_analyzers()
+        active_suffixes = frozenset().union(*(a.suffixes for a in analyzers))
         report = CodeFactsReport(
             analyzer_version=compute_analyzer_version(rules_blob=_load_rules_blob()),
             complete=True,
-            files={rel: digest for rel, _, digest in files},
+            files={rel: digest for rel, p, digest in files if p.suffix in active_suffixes},
         )
         for analyzer in analyzers:
             matched = [f for f in files if f[1].suffix in analyzer.suffixes]
