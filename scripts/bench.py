@@ -1,4 +1,4 @@
-"""Benchmark codefacts across M1 repositories and print Section 6.3 acceptance table."""
+"""Run codefacts benchmarks on the reference repositories and check thresholds."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _run_extract_twice(repo_dir: Path, out1: Path, out2: Path) -> tuple[float, b
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Benchmark codefacts on M1 repositories")
+    parser = argparse.ArgumentParser(description="Run codefacts benchmarks on reference repos")
     parser.add_argument("--repos-dir", type=Path, default=ROOT.parent / "demorepos")
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ms_edge_ok = PYTHON_EXPECTED_EDGES.issubset(ms_edges)
 
-        print("\n=== M1 Benchmark Summary ===")
+        print("\n=== Benchmark Summary ===")
         print(f"saleor   : time={sa_t:.2f}s (<600s) | deterministic={sa_det}")
         print(f"  table_coverage (full) : {sa_full['table_coverage']['coverage']:.1%} (>=85%)")
         sa_db = sa_scoped["db_accesses"]
@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             ("aggregate.outbound_P>=90%", agg_out_prec >= 0.90),
         ]
 
-        print("\n=== Section 6.3 M1 Threshold Checks ===")
+        print("\n=== Threshold Checks ===")
         failed = [name for name, ok in checks if not ok]
         print(
             f"Aggregate outbound_calls precision: {agg_out_prec:.1%} ({agg_out_tp}/{agg_out_pred})"

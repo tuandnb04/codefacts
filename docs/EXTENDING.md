@@ -1,40 +1,40 @@
 # Extending `codefacts`
 
-`codefacts` is designed so that adding a new programming language or a new outbound client SDK does **not** require modifying the core extraction pipeline (`cli.py`, `scanner.py`, `schema.py`, `scorer.py`).
+Adding a new programming language or outbound client SDK does not require editing the core pipeline (`cli.py`, `scanner.py`, `schema.py`, `scorer.py`).
 
-## Architecture Overview
+## Pipeline overview
 
-1. **File discovery (`src/codefacts/scanner.py`)**: deterministically walks the repository, skips test/vendor/build/generated directories, and computes `sha256` digests.
-2. **Language & config analyzers (`src/codefacts/analyzer.py`, `src/codefacts/registry.py`)**: implement the `LanguageAnalyzer` protocol:
-   - `suffixes: frozenset[str]`
-   - `index_repo(files, ctx) -> None` (Pass 1: repository-wide symbol/model/wrapper indexing)
-   - `extract_file(rel_path, abs_path, ctx) -> FileFacts` (Pass 2: per-file deterministic extraction)
-3. **Output (`src/codefacts/schema.py`)**: merges `FileFacts` into `CodeFactsReport`, deduplicates, and sorts deterministically by `(file, line)`.
+`scanner.py` walks the repository deterministically, skips test, vendor, build, and generated directories, and hashes each file with `sha256`. Language and config analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
 
----
+- `suffixes: frozenset[str]`
+- `index_repo(files, ctx) -> None` for repository-wide symbol, model, and wrapper indexing
+- `extract_file(rel_path, abs_path, ctx) -> FileFacts` for per-file extraction
 
-## 1. Adding a New Language
+`CodeFactsReport` (`src/codefacts/schema.py`) merges `FileFacts`, deduplicates entries, and sorts every array by `(file, line)`.
 
-1. Create a package under `src/codefacts/languages/<lang>/` (e.g. `src/codefacts/languages/go/`).
+## Adding a language
+
+1. Create a package under `src/codefacts/languages/<lang>/` (for example, `src/codefacts/languages/go/`).
 2. Implement `LanguageAnalyzer`:
 
 ```python
 from pathlib import Path
 from codefacts.analyzer import AnalyzerContext, FileFacts
 
+
 class GoAnalyzer:
     suffixes: frozenset[str] = frozenset({".go"})
 
     def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None:
-        # Pass 1: parse Go files with tree-sitter-go, index structs/interfaces/wrappers
+        # Parse Go files and index structs, interfaces, and wrappers.
         ...
 
     def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:
-        # Pass 2: extract db_accesses, log_writes, log_formats, config_reads, outbound_calls, unresolved
+        # Extract db_accesses, log_writes, log_formats, config_reads, outbound_calls, unresolved.
         return FileFacts()
 ```
 
-1. Register it in `src/codefacts/languages/__init__.py`:
+1. Register the analyzer in `src/codefacts/languages/__init__.py`:
 
 ```python
 from codefacts.languages.go import GoAnalyzer
@@ -43,13 +43,9 @@ from codefacts.registry import register_analyzer
 register_analyzer(GoAnalyzer)
 ```
 
-No changes to `cli.py`, `scanner.py`, or `schema.py` are needed.
+## Adding an outbound client SDK
 
----
-
-## 2. Adding a New Outbound Client SDK
-
-Client SDKs are declared via `SdkSpec` (`src/codefacts/registry.py`) and registered via `register_sdk_spec`:
+Client SDKs are declared with `SdkSpec` (`src/codefacts/registry.py`) and registered via `register_sdk_spec`:
 
 ```python
 from codefacts.registry import SdkSpec, register_sdk_spec
@@ -65,4 +61,4 @@ register_sdk_spec(
 )
 ```
 
-Built-in Python SDKs live in `src/codefacts/languages/python/client_specs.py`. External callers or plugins can also call `register_sdk_spec(...)` at startup without editing core code.
+Built-in Python SDK specs live in `src/codefacts/languages/python/client_specs.py`. External callers or plugins can also call `register_sdk_spec(...)` at startup.

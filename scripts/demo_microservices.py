@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         "--languages",
         choices=("python", "all"),
         default="python",
-        help="Service scope to verify (python for M1, all for M3)",
+        help="Service scope to check ('python' or 'all')",
     )
     args = parser.parse_args(argv)
 

@@ -1,0 +1,39 @@
+"""Tests for scanner, CLI flags, and scorer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from codefacts.cli import main
+from codefacts.scorer import score_reports
+
+
+def test_scanner_skips_test_files_and_unsupported_langs(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("import os\nX = os.getenv('X')\n", encoding="utf-8")
+    (tmp_path / "foo_test.py").write_text("import os\nY = os.getenv('Y')\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text("package main\n", encoding="utf-8")
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert list(data["files"].keys()) == ["app.py"]
+    assert [c["variable"] for c in data["config_reads"]] == ["X"]
+
+
+def test_unimplemented_cli_flags_return_exit_2(tmp_path: Path) -> None:
+    out = tmp_path / "facts.json"
+    prev = tmp_path / "prev.json"
+    prev.write_text("{}", encoding="utf-8")
+    assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
+    assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 2
+
+
+def test_scorer_checks_unresolved_kind() -> None:
+    pred = {"unresolved": [{"file": "a.py", "line": 10, "kind": "db_access", "reason": "x"}]}
+    gold = {
+        "outbound_calls": [
+            {"file": "a.py", "line": 10, "function": "f", "protocol": "http"}
+        ]
+    }
+    sc = score_reports(pred, gold)
+    assert sc["silent_miss"]["missed"] == 1

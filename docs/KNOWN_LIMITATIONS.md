@@ -1,51 +1,50 @@
-# Known Deterministic Static-Analysis Limitations (M1)
+# Known Limitations
 
-`codefacts` M1 runs in **deterministic, read-only, offline** mode without executing target code or calling an LLM. Below are the known patterns that static rules cannot resolve (and how they are handled):
+`codefacts` runs static analysis on source files without executing target code, importing project modules, or calling an LLM. The patterns below cannot be resolved statically and are recorded in `unresolved` or noted as known gaps.
 
-## 1. Dynamic Table Names from Runtime Configuration
+## Dynamic table names from configuration
 
-- **Example (`microservices-demo/src/shoppingassistantservice/shoppingassistantservice.py`)**:
+When a table or vector-store name comes from an environment variable or runtime config (for example, `microservices-demo/src/shoppingassistantservice/shoppingassistantservice.py`):
 
-  ```python
-  vectorstore = AlloyDBVectorStore.create_sync(
-      engine=pg_engine,
-      table_name=os.environ["ALLOYDB_TABLE_NAME"],
-      ...
-  )
-  vectorstore.similarity_search(query)
-  ```
+```python
+vectorstore = AlloyDBVectorStore.create_sync(
+    engine=pg_engine,
+    table_name=os.environ["ALLOYDB_TABLE_NAME"],
+    ...
+)
+vectorstore.similarity_search(query)
+```
 
-- **Behavior**: Recorded in `unresolved` (`kind: "db_access"`, reason: `"VectorStore table_name comes from configuration variable"`).
+`codefacts` records an `unresolved` entry with `kind: "db_access"` and reason `"VectorStore table_name comes from configuration variable"`.
 
-## 2. URLs Passed as Untyped Arguments or Loaded from Database
+## URLs passed as untyped arguments or loaded from the database
 
-- **Example (`saleor/webhook/transport/asynchronous/transport.py` / `dispatch/plugins/dispatch_zoom/client.py`)**:
+When an HTTP call uses a URL parameter whose callers or values are not statically visible in scope (such as webhook targets loaded from the database in `saleor/webhook/transport/asynchronous/transport.py` or `dispatch/plugins/dispatch_zoom/client.py`):
 
-  ```python
-  def send_webhook(target_url: str, payload: bytes) -> None:
-      requests.post(target_url, data=payload)
-  ```
+```python
+def send_webhook(target_url: str, payload: bytes) -> None:
+    requests.post(target_url, data=payload)
+```
 
-- **Behavior**: Recorded in `unresolved` (`kind: "outbound_call"`) when no static base/URL can be resolved in scope.
+`codefacts` records an `unresolved` entry with `kind: "outbound_call"` instead of guessing a base or path.
 
-## 3. Dynamic Django Model Reflection / Untyped Model Parameters
+## Dynamic Django model parameters
 
-- **Example**:
+When a helper accepts an untyped model class parameter:
 
-  ```python
-  def count_rows(model_cls):
-      return model_cls.objects.count()
-  ```
+```python
+def count_rows(model_cls):
+    return model_cls.objects.count()
+```
 
-- **Behavior**: Recorded in `unresolved` (`kind: "db_access"`, reason: `"Dynamic Django model 'model_cls' cannot be statically resolved"`) instead of inventing a false table name.
+`codefacts` records an `unresolved` entry with `kind: "db_access"` and reason `"Dynamic Django model 'model_cls' cannot be statically resolved"`.
 
-## 4. Standalone Manual CLI Client Scripts
+## Standalone manual CLI scripts
 
-- **Example (`microservices-demo/src/emailservice/email_client.py`, `src/recommendationservice/client.py`)**:
-  These scripts create gRPC stubs targeting `localhost:8080` / `[::]:8080` for manual local testing and are excluded from `truth/microservices-demo.json`, whereas `codefacts` reports them as valid `grpc` `outbound_calls`.
+Manual test scripts such as `microservices-demo/src/emailservice/email_client.py` and `src/recommendationservice/client.py` open gRPC channels to `localhost:8080` or `[::]:8080`. `codefacts` reports them as `grpc` `outbound_calls`, even though they are excluded from `truth/microservices-demo.json`.
 
-## 5. Deferred to M2 & M3
+## Not implemented yet
 
-- `--llm` resolution step for `db_accesses` and `log_writes` (M2).
-- `--previous` incremental file-hash caching (M2).
-- Go and Java language analyzers (M3).
+- `--llm` resolution for `db_accesses` and `log_writes`
+- `--previous` incremental file-hash caching
+- Go and Java language analyzers

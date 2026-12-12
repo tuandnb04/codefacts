@@ -41,7 +41,7 @@ codefacts extract ../demorepos/saleor --tables tables.txt --out saleor.facts.jso
 ## Documentation
 
 - [Extending codefacts (Languages & Client SDKs)](docs/EXTENDING.md)
-- [Known Limitations (M1)](docs/KNOWN_LIMITATIONS.md)
+- [Known Limitations](docs/KNOWN_LIMITATIONS.md)
 
 ## Development
 

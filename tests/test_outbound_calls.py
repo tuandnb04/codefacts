@@ -1,4 +1,4 @@
-"""Offline unit tests for M1 outbound_calls and microservices graph edge cases."""
+"""Tests for outbound_calls extraction and microservices service graph."""
 
 from __future__ import annotations
 
@@ -8,9 +8,10 @@ from pathlib import Path
 from scripts.demo_microservices import build_service_graph
 
 from codefacts.cli import main
+from codefacts.registry import SdkSpec, register_sdk_spec
 
 
-def test_local_http_clients_and_url_expressions(tmp_path: Path) -> None:
+def test_http_clients_and_url_expressions(tmp_path: Path) -> None:
     app = tmp_path / "svc"
     app.mkdir()
     (app / "clients.py").write_text(
@@ -48,8 +49,7 @@ async def call_all() -> None:
     )
     out = tmp_path / "facts.json"
     assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
-    calls = data["outbound_calls"]
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
     paths = {(c["method"], c["base"], c["path"]) for c in calls}
     assert ("GET", "PAYMENTS_URL", "/v1/charges") in paths
     assert ("POST", "API_BASE", "/v1/orders") in paths
@@ -59,7 +59,7 @@ async def call_all() -> None:
     assert ("POST", "API_BASE", "/v1/events") in paths
 
 
-def test_class_http_wrapper_messaging_and_inline_grpc(tmp_path: Path) -> None:
+def test_class_http_wrapper_and_messaging(tmp_path: Path) -> None:
     (tmp_path / "net.py").write_text(
         """import os
 import requests
@@ -134,52 +134,79 @@ def grpc_inline() -> None:
     )
 
 
-def test_demo_microservices_graph_offline(tmp_path: Path) -> None:
-    k8s = tmp_path / "kubernetes-manifests"
-    k8s.mkdir()
-    (k8s / "recommendationservice.yaml").write_text(
-        """apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: recommendationservice
-spec:
-  template:
-    spec:
-      containers:
-      - name: server
-        env:
-        - name: PRODUCT_CATALOG_SERVICE_ADDR
-          value: "productcatalogservice:3550"
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: productcatalogservice
+def test_grpc_kafka_redis_and_custom_sdk(tmp_path: Path) -> None:
+    register_sdk_spec(
+        SdkSpec(
+            name="mycustomsdk",
+            imports=("mycustomsdk",),
+            client_classes=("CustomClient",),
+        )
+    )
+    app = tmp_path / "net"
+    app.mkdir()
+    (app / "client.py").write_text(
+        """import os
+import grpc
+import redis
+from kafka import KafkaProducer
+import mycustomsdk
+
+CATALOG_ADDR = os.getenv("CATALOG_ADDR", "localhost:50051")
+channel = grpc.insecure_channel(CATALOG_ADDR)
+stub = ProductCatalogServiceStub(channel)
+
+def call_all() -> None:
+    stub.ListProducts(None)
+    r = redis.Redis(host="localhost")
+    r.get("session:1")
+    p = KafkaProducer(bootstrap_servers="localhost:9092")
+    p.send("orders.created", b"1")
+    c = mycustomsdk.CustomClient()
+    c.send_event(id=1)
 """,
         encoding="utf-8",
     )
-    facts = {
-        "config_reads": [
-            {
-                "file": "src/recommendationservice/recommendation_server.py",
-                "name": "catalog_addr",
-                "variable": "PRODUCT_CATALOG_SERVICE_ADDR",
-            }
-        ],
-        "outbound_calls": [
-            {
-                "file": "src/recommendationservice/recommendation_server.py",
-                "protocol": "grpc",
-                "base": "catalog_addr",
-                "path": "ProductCatalogService/ListProducts",
-            }
-        ],
-    }
-    edges = build_service_graph(facts, k8s, languages="python")
-    assert ("recommendationservice", "productcatalogservice") in edges
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
+    assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
+    assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
+    assert by_proto["redis"]["method"] == "GET"
+    assert by_proto["kafka"]["path"] == "orders.created"
+    assert any(c["path"] == "mycustomsdk/send_event" for c in data["outbound_calls"])
 
 
-def test_tuple_return_sdk_factory_and_keyword_request_method(tmp_path: Path) -> None:
+def test_grpc_literal_host_and_chained_http(tmp_path: Path) -> None:
+    app = tmp_path / "svc"
+    app.mkdir()
+    (app / "client.py").write_text(
+        """import grpc
+import requests
+from google.cloud import secretmanager_v1
+
+ch = grpc.insecure_channel("localhost:50051")
+stub = PingServiceStub(ch)
+sm = secretmanager_v1.SecretManagerServiceClient()
+
+def run() -> None:
+    stub.Ping(None)
+    requests.get("https://example.com/jwks").json()["keys"]
+    sm.access_secret_version(request={"name": "x"})
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    grpc_calls = [c for c in data["outbound_calls"] if c["protocol"] == "grpc"]
+    assert len(grpc_calls) == 1
+    assert grpc_calls[0]["base"] == ""
+    assert any(c["path"] == "https://example.com/jwks" for c in data["outbound_calls"])
+    assert any("access_secret_version" in c["path"] for c in data["outbound_calls"])
+
+
+def test_sdk_tuple_factory_and_keyword_request(tmp_path: Path) -> None:
     (tmp_path / "pub.py").write_text(
         """import requests
 from google.cloud import pubsub_v1
@@ -235,3 +262,48 @@ def call_ctx() -> None:
         and c["path"] == "PaymentService/Charge"
         for c in calls
     )
+
+
+def test_microservices_service_graph(tmp_path: Path) -> None:
+    k8s = tmp_path / "kubernetes-manifests"
+    k8s.mkdir()
+    (k8s / "recommendationservice.yaml").write_text(
+        """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendationservice
+spec:
+  template:
+    spec:
+      containers:
+      - name: server
+        env:
+        - name: PRODUCT_CATALOG_SERVICE_ADDR
+          value: "productcatalogservice:3550"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: productcatalogservice
+""",
+        encoding="utf-8",
+    )
+    facts = {
+        "config_reads": [
+            {
+                "file": "src/recommendationservice/recommendation_server.py",
+                "name": "catalog_addr",
+                "variable": "PRODUCT_CATALOG_SERVICE_ADDR",
+            }
+        ],
+        "outbound_calls": [
+            {
+                "file": "src/recommendationservice/recommendation_server.py",
+                "protocol": "grpc",
+                "base": "catalog_addr",
+                "path": "ProductCatalogService/ListProducts",
+            }
+        ],
+    }
+    edges = build_service_graph(facts, k8s, languages="python")
+    assert ("recommendationservice", "productcatalogservice") in edges

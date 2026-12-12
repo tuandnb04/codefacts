@@ -64,14 +64,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "extract":
         if args.llm:
             print(
-                "Error: --llm mode is scheduled for M2 and not available in M1 deterministic mode.",
+                "Error: --llm is not implemented yet.",
                 file=sys.stderr,
             )
             return 2
         if args.previous is not None:
             print(
-                "Error: --previous incremental caching is scheduled for M2 "
-                "and not available in M1.",
+                "Error: --previous is not implemented yet.",
                 file=sys.stderr,
             )
             return 2

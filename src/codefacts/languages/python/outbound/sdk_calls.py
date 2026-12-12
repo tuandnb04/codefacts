@@ -1,4 +1,4 @@
-"""SDK client calls, module-style SDKs, and dispatch wrapper extraction."""
+"""SDK client calls, module-style SDKs, and method-dispatch wrapper extraction."""
 
 from __future__ import annotations
 
