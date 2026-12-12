@@ -153,10 +153,14 @@ def extract_outbound_calls(
                 hw = index.http_wrappers[fn_short]
                 pos, kw = call_args(node)
                 method = hw.method
-                if hw.method_param_idx is not None and hw.method_param_idx < len(pos):
-                    method = (
-                        strip_quotes(node_text(pos[hw.method_param_idx], src)).upper() or method
+                if hw.method_param_idx is not None:
+                    m_node = (
+                        pos[hw.method_param_idx]
+                        if hw.method_param_idx < len(pos)
+                        else kw.get("method")
                     )
+                    if m_node is not None and m_node.type == "string":
+                        method = strip_quotes(node_text(m_node, src)).upper() or method
                 url_node = pos[hw.url_param_idx] if hw.url_param_idx < len(pos) else kw.get("url")
                 cands = resolve_url_candidates(
                     url_node,
@@ -274,9 +278,14 @@ def extract_outbound_calls(
             hw = index.class_http_wrappers[(cls_name, steps[0][0])]
             _, _, hpos, hkw = steps[0]
             method = hw.method
-            if hw.method_param_idx is not None and hw.method_param_idx < len(hpos):
-                if hpos[hw.method_param_idx].type == "string":
-                    raw_m = strip_quotes(node_text(hpos[hw.method_param_idx], src)).upper()
+            if hw.method_param_idx is not None:
+                m_node = (
+                    hpos[hw.method_param_idx]
+                    if hw.method_param_idx < len(hpos)
+                    else hkw.get("method")
+                )
+                if m_node is not None and m_node.type == "string":
+                    raw_m = strip_quotes(node_text(m_node, src)).upper()
                     method = raw_m or method
             url_node = hpos[hw.url_param_idx] if hw.url_param_idx < len(hpos) else hkw.get("url")
             cands = resolve_url_candidates(
@@ -335,10 +344,11 @@ def extract_outbound_calls(
             h_attr, _, h_pos, h_kw = http_step
             method = h_attr.upper()
             url_node = h_pos[0] if h_pos else h_kw.get("url")
-            if method in ("REQUEST", "SEND_REQUEST") and len(h_pos) >= 2:
-                if h_pos[0].type == "string":
-                    method = strip_quotes(node_text(h_pos[0], src)).upper() or "GET"
-                url_node = h_pos[1]
+            if method in ("REQUEST", "SEND_REQUEST"):
+                method_node = h_pos[0] if h_pos else h_kw.get("method")
+                if method_node is not None and method_node.type == "string":
+                    method = strip_quotes(node_text(method_node, src)).upper() or "GET"
+                url_node = h_pos[1] if len(h_pos) >= 2 else h_kw.get("url")
             cands = resolve_url_candidates(
                 url_node,
                 src,

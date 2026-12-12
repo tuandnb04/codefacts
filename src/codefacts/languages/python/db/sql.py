@@ -45,11 +45,21 @@ def resolve_sql_expr(
         return None
     if node.type == "string" and any(c.type == "interpolation" for c in node.children):
         parts: list[str] = []
+        lookup = {**consts, **scope.var_strings}
         for ch in node.children:
             if ch.type == "string_content":
                 parts.append(node_text(ch, src))
             elif ch.type == "interpolation":
-                parts.append("'__param__'")
+                preceding = "".join(parts)
+                if preceding.endswith(("'", '"')):
+                    parts.append("__param__")
+                    continue
+                expr = ch.child_by_field_name("expression")
+                static_val = eval_string_expr(expr, src, lookup)
+                if static_val and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", static_val):
+                    parts.append(static_val)
+                else:
+                    parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":
         fn_name = node_text(node.child_by_field_name("function"), src).split(".")[-1]
@@ -98,12 +108,14 @@ def extract_sql(
     )
     cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
 
+    raw_tables: list[str] = []
     tables_in_query: list[tuple[str, str]] = []
     alias_to_table: dict[str, str] = {}
     for tbl in parsed.find_all(sql_exp.Table):
         if not tbl.name or tbl.name in cte_names:
             continue
         raw = f"{tbl.db}.{tbl.name}" if tbl.db else tbl.name
+        raw_tables.append(raw)
         t_name = index.resolve_table(raw, ctx)
         if t_name:
             tables_in_query.append((tbl.name, t_name))
@@ -112,6 +124,17 @@ def extract_sql(
                 alias_to_table[tbl.alias] = t_name
 
     if not tables_in_query:
+        if raw_tables:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason=(
+                        f"Table(s) {', '.join(sorted(set(raw_tables)))} not in --tables whitelist"
+                    ),
+                )
+            )
         return
 
     single_tbl = tables_in_query[0][1] if len(tables_in_query) == 1 else ""
@@ -119,20 +142,57 @@ def extract_sql(
     per_tbl_jc: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
     per_tbl_cond: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
 
-    where = parsed.find(sql_exp.Where)
-    if where is not None:
+    for where in parsed.find_all(sql_exp.Where):
+        scope_single_tbl = single_tbl
+        parent = where.parent
+        if isinstance(parent, (sql_exp.Select, sql_exp.Update, sql_exp.Delete)):
+            local_tbls: list[str] = []
+            for key_arg in ("from", "this"):
+                arg_node = parent.args.get(key_arg)
+                if isinstance(arg_node, sql_exp.From):
+                    arg_node = arg_node.this
+                if isinstance(arg_node, sql_exp.Table) and arg_node.name not in cte_names:
+                    resolved = alias_to_table.get(arg_node.alias_or_name) or alias_to_table.get(
+                        arg_node.name
+                    )
+                    if resolved:
+                        local_tbls.append(resolved)
+            for jn in parent.args.get("joins") or []:
+                if isinstance(jn.this, sql_exp.Table) and jn.this.name not in cte_names:
+                    resolved = alias_to_table.get(jn.this.alias_or_name) or alias_to_table.get(
+                        jn.this.name
+                    )
+                    if resolved:
+                        local_tbls.append(resolved)
+            unique_local = list(dict.fromkeys(local_tbls))
+            if len(unique_local) == 1:
+                scope_single_tbl = unique_local[0]
+
         for col in where.find_all(sql_exp.Column):
             if col.name:
-                target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
+                target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
                 if target_t in per_tbl_fc:
                     per_tbl_fc[target_t].append(col.name)
         for eq in where.find_all(sql_exp.EQ):
+            col_exp: sql_exp.Column | None = None
+            lit_exp: sql_exp.Expression | None = None
             if isinstance(eq.left, sql_exp.Column) and isinstance(
                 eq.right, (sql_exp.Literal, sql_exp.Boolean)
             ):
-                target_t = alias_to_table.get(eq.left.table, "") if eq.left.table else single_tbl
+                col_exp, lit_exp = eq.left, eq.right
+            elif isinstance(eq.right, sql_exp.Column) and isinstance(
+                eq.left, (sql_exp.Literal, sql_exp.Boolean)
+            ):
+                col_exp, lit_exp = eq.right, eq.left
+            if col_exp is not None and lit_exp is not None:
+                lit_sql = lit_exp.sql()
+                if "__param__" in lit_sql:
+                    continue
+                target_t = (
+                    alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
+                )
                 if target_t in per_tbl_cond:
-                    per_tbl_cond[target_t].append(f"{eq.left.name} = {eq.right.sql()}")
+                    per_tbl_cond[target_t].append(f"{col_exp.name} = {lit_sql}")
 
     for jn in parsed.find_all(sql_exp.Join):
         on_expr = jn.args.get("on")
@@ -142,6 +202,20 @@ def extract_sql(
                     target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
                     if target_t in per_tbl_jc:
                         per_tbl_jc[target_t].append(col.name)
+        using_exprs = jn.args.get("using")
+        if isinstance(using_exprs, list):
+            jn_tbl = ""
+            if isinstance(jn.this, sql_exp.Table) and jn.this.name not in cte_names:
+                jn_tbl = alias_to_table.get(jn.this.alias_or_name) or alias_to_table.get(
+                    jn.this.name, ""
+                )
+            for u_exp in using_exprs:
+                u_name = u_exp.name
+                if u_name:
+                    if jn_tbl and jn_tbl in per_tbl_jc:
+                        per_tbl_jc[jn_tbl].append(u_name)
+                    if single_tbl and single_tbl in per_tbl_jc:
+                        per_tbl_jc[single_tbl].append(u_name)
 
     seen_tbls: set[str] = set()
     for _, t_name in tables_in_query:

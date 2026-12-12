@@ -413,7 +413,10 @@ def collect_scope(
                             if ch.type == "string_content":
                                 parts.append(node_text(ch, src))
                             elif ch.type == "interpolation":
-                                parts.append("'__param__'")
+                                if "".join(parts).endswith(("'", '"')):
+                                    parts.append("__param__")
+                                else:
+                                    parts.append(":__param__")
                         fs.var_strings[vname] = fs.var_strings[vname] + "".join(parts)
                 lst = _extract_str_list(right, src, lookup)
                 if lst:

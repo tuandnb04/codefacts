@@ -156,6 +156,43 @@ def _extract_sa_filter(
                     filter_cols.append(col)
 
 
+def _collect_sa2_chain(
+    expr_node: Node,
+    src: bytes,
+    scope: FunctionScope,
+    depth: int = 0,
+    var_idx: int | None = None,
+) -> tuple[Node, list[tuple[str, Node, list[Node], dict[str, Node]]]] | None:
+    """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
+    if depth > 6:
+        return None
+    if expr_node.type == "identifier":
+        vname = node_text(expr_node, src)
+        rhs_list = scope.var_exprs.get(vname, [])
+        if not rhs_list:
+            return None
+        pos_idx = (len(rhs_list) - 1) if var_idx is None else var_idx
+        if pos_idx < 0:
+            return None
+        prev_idx = pos_idx - 1 if pos_idx > 0 else None
+        return _collect_sa2_chain(rhs_list[pos_idx], src, scope, depth + 1, var_idx=prev_idx)
+    if expr_node.type != "call":
+        return None
+    root, steps = unwind_call_chain(expr_node, src)
+    if root.type == "identifier":
+        vname = node_text(root, src)
+        if vname in scope.var_exprs:
+            base = _collect_sa2_chain(root, src, scope, depth + 1, var_idx=var_idx)
+            if base is not None:
+                base_root, base_steps = base
+                return base_root, base_steps + steps
+    root_call = root if root.type == "call" else expr_node
+    root_fn = node_text(root_call.child_by_field_name("function"), src).split(".")[-1]
+    if root_fn in ("select", "update", "delete", "insert"):
+        return root_call, steps
+    return None
+
+
 def try_sqlalchemy_v2(
     expr_node: Node,
     rel_path: str,
@@ -166,21 +203,14 @@ def try_sqlalchemy_v2(
     index: RepoIndex,
     ctx: AnalyzerContext,
     accesses: list[DbAccess],
+    unresolved: list[UnresolvedItem] | None = None,
 ) -> bool:
     """Handle SQLAlchemy 2.0 select(Model)/update(Model)/delete(Model)/insert(Model)."""
-    target_node = expr_node
-    if expr_node.type == "identifier":
-        rhs_list = scope.var_exprs.get(node_text(expr_node, src), [])
-        if not rhs_list:
-            return False
-        target_node = rhs_list[-1]
-    if target_node.type != "call":
+    collected = _collect_sa2_chain(expr_node, src, scope)
+    if collected is None:
         return False
-    root, steps = unwind_call_chain(target_node, src)
-    root_call = root if root.type == "call" else target_node
+    root_call, steps = collected
     root_fn = node_text(root_call.child_by_field_name("function"), src).split(".")[-1]
-    if root_fn not in ("select", "update", "delete", "insert"):
-        return False
     rpos, _ = call_args(root_call)
     if not rpos:
         return False
@@ -241,13 +271,25 @@ def try_sqlalchemy_v2(
                 conditions=conds,
             )
         )
+    elif unresolved is not None:
+        unresolved.append(
+            UnresolvedItem(
+                file=rel_path,
+                line=line,
+                kind="db_access",
+                reason=f"Table '{primary.table}' not in --tables whitelist",
+            )
+        )
     for jm in joined_models:
         j_fc: list[str] = []
+        j_jc: list[str] = []
         j_conds: list[str] = []
         for m_step, _, pos, _ in steps:
             if m_step in ("where", "filter"):
                 for p_arg in pos:
                     _extract_sa_filter(p_arg, src, jm, j_fc, j_conds)
+            elif m_step in ("join", "outerjoin") and len(pos) >= 2:
+                _extract_sa_join_cols(pos[1], src, jm, j_jc)
         j_tbl = index.resolve_table(jm.table, ctx)
         if j_tbl:
             accesses.append(
@@ -258,6 +300,7 @@ def try_sqlalchemy_v2(
                     op="read",
                     table=j_tbl,
                     filter_columns=j_fc,
+                    join_columns=j_jc,
                     conditions=j_conds,
                 )
             )
@@ -370,13 +413,25 @@ def try_sqlalchemy_chain(
                         conditions=sa_conds,
                     )
                 )
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        file=rel_path,
+                        line=line,
+                        kind="db_access",
+                        reason=f"Table '{primary.table}' not in --tables whitelist",
+                    )
+                )
             for jm in joined_models:
                 j_fc: list[str] = []
+                j_jc: list[str] = []
                 j_conds: list[str] = []
                 for mname, _, pos, _ in steps[1:]:
                     if mname == "filter":
                         for p_arg in pos:
                             _extract_sa_filter(p_arg, src, jm, j_fc, j_conds)
+                    elif mname in ("join", "outerjoin") and len(pos) >= 2:
+                        _extract_sa_join_cols(pos[1], src, jm, j_jc)
                 j_tbl = index.resolve_table(jm.table, ctx)
                 if j_tbl:
                     accesses.append(
@@ -387,9 +442,22 @@ def try_sqlalchemy_chain(
                             op="read",
                             table=j_tbl,
                             filter_columns=j_fc,
+                            join_columns=j_jc,
                             conditions=j_conds,
                         )
                     )
+        else:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason=(
+                        f"Dynamic SQLAlchemy model '{node_text(first_pos[0], src)}' "
+                        "could not be statically resolved"
+                    ),
+                )
+            )
         return True
 
     if first_m in ("add", "merge", "delete") and first_pos:
@@ -399,6 +467,15 @@ def try_sqlalchemy_chain(
             if tbl:
                 accesses.append(
                     DbAccess(file=rel_path, line=line, function=fn, op="write", table=tbl)
+                )
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        file=rel_path,
+                        line=line,
+                        kind="db_access",
+                        reason=f"Table '{m_info.table}' not in --tables whitelist",
+                    )
                 )
         else:
             unresolved.append(
@@ -430,6 +507,31 @@ def try_sqlalchemy_chain(
                         filter_columns=[m_info.pk_column],
                     )
                 )
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        file=rel_path,
+                        line=line,
+                        kind="db_access",
+                        reason=f"Table '{m_info.table}' not in --tables whitelist",
+                    )
+                )
+        elif (
+            len(first_pos) >= 2
+            and imap.has_package("sqlalchemy")
+            and first_pos[0].type in ("identifier", "attribute")
+        ):
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason=(
+                        f"Dynamic SQLAlchemy model '{mname}' "
+                        "could not be statically resolved"
+                    ),
+                )
+            )
         return True
 
     if first_m in ("bulk_save_objects", "add_all") and first_pos:
@@ -440,24 +542,54 @@ def try_sqlalchemy_chain(
                 accesses.append(
                     DbAccess(file=rel_path, line=line, function=fn, op="write", table=tbl)
                 )
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        file=rel_path,
+                        line=line,
+                        kind="db_access",
+                        reason=f"Table '{m_info.table}' not in --tables whitelist",
+                    )
+                )
         return True
 
     if first_m in ("bulk_insert_mappings", "bulk_update_mappings") and first_pos:
         mname = node_text(first_pos[0], src).split(".")[-1]
         if mname in index.sa_models:
-            tbl = index.resolve_table(index.sa_models[mname].table, ctx)
+            raw_tbl = index.sa_models[mname].table
+            tbl = index.resolve_table(raw_tbl, ctx)
             if tbl:
                 accesses.append(
                     DbAccess(file=rel_path, line=line, function=fn, op="write", table=tbl)
                 )
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        file=rel_path,
+                        line=line,
+                        kind="db_access",
+                        reason=f"Table '{raw_tbl}' not in --tables whitelist",
+                    )
+                )
         return True
 
-    if first_m in ("execute", "scalars", "scalar") and first_pos:
-        if try_sqlalchemy_v2(first_pos[0], rel_path, line, fn, src, scope, index, ctx, accesses):
+    if first_m in ("execute", "scalars", "scalar", "exec") and first_pos:
+        if try_sqlalchemy_v2(
+            first_pos[0], rel_path, line, fn, src, scope, index, ctx, accesses, unresolved
+        ):
             return True
         sql_str = resolve_sql_expr(first_pos[0], src, scope, consts, index)
         if sql_str and SQL_KEYWORDS.search(sql_str):
             extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
+        elif sql_str is None:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason="Dynamic SQL or SQLAlchemy statement could not be resolved statically",
+                )
+            )
         return True
 
     return False

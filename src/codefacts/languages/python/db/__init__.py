@@ -27,7 +27,7 @@ from codefacts.languages.python.db.django import (
     resolve_relation_path_models,
 )
 from codefacts.languages.python.db.sql import SQL_KEYWORDS, extract_sql, resolve_sql_expr
-from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain, try_sqlalchemy_v2
+from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
@@ -87,8 +87,6 @@ def extract_db_accesses(
                                             table=rtbl,
                                         )
                                     )
-            elif fn_short in ("select", "update", "delete", "insert"):
-                try_sqlalchemy_v2(node, rel_path, line, fn, src, scope, index, ctx, accesses)
             continue
 
         root_text = node_text(root, src)
@@ -149,15 +147,25 @@ def extract_db_accesses(
         ):
             continue
 
-        if len(steps) == 1 and step_names[0] in ("execute", "executemany"):
+        if len(steps) == 1 and step_names[0] in (
+            "execute",
+            "executemany",
+            "executescript",
+            "fetch",
+            "fetchrow",
+            "fetchval",
+            "fetchmany",
+        ):
             pos = steps[0][2]
             if pos and any(
-                tok in root_text.lower() for tok in ("cursor", "cur", "conn", "connection", "db")
+                tok in root_text.lower()
+                for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
             ):
                 sql_str = resolve_sql_expr(pos[0], src, scope, consts, index)
+                is_fetch = step_names[0].startswith("fetch")
                 if sql_str and SQL_KEYWORDS.search(sql_str):
                     extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
-                elif sql_str is None:
+                elif sql_str is None and (not is_fetch or imap.has_package("asyncpg")):
                     unresolved.append(
                         UnresolvedItem(
                             file=rel_path,

@@ -11,6 +11,7 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
     collect_scope,
+    enclosing_class_name,
     eval_string_expr,
     node_text,
     parse_imports,
@@ -133,12 +134,17 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                                     idx.dispatch_wrapper_names.add(fn_name)
 
             ret_type_n = node.child_by_field_name("return_type")
+            is_method = bool(pnames and pnames[0] in ("self", "cls"))
+            cls_scope_name = enclosing_class_name(node, src) if is_method else ""
             if ret_type_n is not None:
                 rt_str = node_text(ret_type_n, src)
                 if "QuerySet" in rt_str:
                     m_qs = re.search(r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", rt_str)
                     if m_qs and m_qs.group(1) in idx.django_models:
-                        idx.qs_factories[fn_name] = m_qs.group(1)
+                        if is_method and cls_scope_name:
+                            idx.class_qs_factories[(cls_scope_name, fn_name)] = m_qs.group(1)
+                        else:
+                            idx.qs_factories[fn_name] = m_qs.group(1)
 
             for ret in walk(body):
                 if ret.type != "return_statement" or not ret.named_children:
@@ -151,7 +157,12 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                         if not any(f".{op}(" in f".{after_obj}" for op in _DJANGO_TERMINAL_OPS):
                             m_name = rtext.split(".objects.", 1)[0].split(".")[-1].strip()
                             if m_name in idx.django_models:
-                                idx.qs_factories.setdefault(fn_name, m_name)
+                                if is_method and cls_scope_name:
+                                    idx.class_qs_factories.setdefault(
+                                        (cls_scope_name, fn_name), m_name
+                                    )
+                                else:
+                                    idx.qs_factories.setdefault(fn_name, m_name)
                 fn_scope = collect_scope(node, src, idx.global_constants)
                 sval = eval_string_expr(
                     rval, src, ChainMap(fn_scope.var_strings, idx.global_constants)
@@ -192,7 +203,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                                             )
                                             break
                     continue
-                if rval.type == "tuple" and active_specs:
+                if rval.type in ("tuple", "expression_list") and active_specs:
                     for elem in rval.named_children:
                         if elem.type != "identifier":
                             continue
@@ -224,7 +235,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                     else [
                         ch
                         for ch in rval.named_children
-                        if ch.type == "call" and rval.type == "tuple"
+                        if ch.type == "call" and rval.type in ("tuple", "expression_list")
                     ]
                 )
                 for rc in ret_calls:
@@ -411,12 +422,17 @@ def index_class_http_wrappers(
                 url_node = cpos[0] if cpos else ckw.get("url")
                 m_str = attr_t.upper()
                 c_m_param_idx: int | None = None
-                if attr_t == "request" and len(cpos) >= 2:
-                    if cpos[0].type == "identifier" and node_text(cpos[0], src) in call_pnames:
-                        c_m_param_idx = call_pnames.index(node_text(cpos[0], src))
-                    else:
-                        m_str = strip_quotes(node_text(cpos[0], src)).upper() or "GET"
-                    url_node = cpos[1]
+                if attr_t == "request":
+                    m_node = cpos[0] if cpos else ckw.get("method")
+                    if m_node is not None:
+                        if m_node.type == "identifier" and node_text(m_node, src) in call_pnames:
+                            c_m_param_idx = call_pnames.index(node_text(m_node, src))
+                        elif m_node.type == "string":
+                            m_str = strip_quotes(node_text(m_node, src)).upper() or "GET"
+                    if len(cpos) >= 2:
+                        url_node = cpos[1]
+                    elif "url" in ckw:
+                        url_node = ckw["url"]
                 if url_node is None:
                     continue
                 url_txt = node_text(url_node, src)
@@ -538,12 +554,17 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                     url_node = cpos[0] if cpos else ckw.get("url")
                     m_str = attr_t.upper()
                     m_param_idx: int | None = None
-                    if attr_t == "request" and len(cpos) >= 2:
-                        if cpos[0].type == "identifier" and node_text(cpos[0], src) in pnames:
-                            m_param_idx = pnames.index(node_text(cpos[0], src))
-                        else:
-                            m_str = strip_quotes(node_text(cpos[0], src)).upper() or "GET"
-                        url_node = cpos[1]
+                    if attr_t == "request":
+                        m_node = cpos[0] if cpos else ckw.get("method")
+                        if m_node is not None:
+                            if m_node.type == "identifier" and node_text(m_node, src) in pnames:
+                                m_param_idx = pnames.index(node_text(m_node, src))
+                            elif m_node.type == "string":
+                                m_str = strip_quotes(node_text(m_node, src)).upper() or "GET"
+                        if len(cpos) >= 2:
+                            url_node = cpos[1]
+                        elif "url" in ckw:
+                            url_node = ckw["url"]
                     if url_node is None:
                         continue
                     url_txt = node_text(url_node, src)

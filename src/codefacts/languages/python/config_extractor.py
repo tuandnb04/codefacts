@@ -42,7 +42,14 @@ _ENVIRONS_METHODS = frozenset(
         "raw",
     }
 )
-_MOUNTED_PATH_PREFIXES = ("/etc/", "/run/secrets/", "/var/run/secrets/", "/config/")
+_MOUNTED_PATH_PREFIXES = (
+    "/etc/",
+    "/run/secrets/",
+    "/var/run/secrets/",
+    "/secrets/",
+    "/var/secrets/",
+    "/config/",
+)
 
 
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
@@ -78,6 +85,8 @@ def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = No
             "parenthesized_expression",
             "conditional_expression",
             "boolean_operator",
+            "comparison_operator",
+            "not_operator",
             "type",
         ):
             cur = parent

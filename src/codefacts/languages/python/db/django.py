@@ -45,7 +45,6 @@ _DJANGO_READ_OPS = frozenset(
         "order_by",
         "distinct",
         "using",
-        "none",
         "iterator",
         "earliest",
         "latest",
@@ -222,7 +221,45 @@ def resolve_expr_model(
             cls_name = enclosing_class_name(expr_node, src)
             if cls_name in index.django_models:
                 return index.django_models[cls_name]
-        if fn_short in index.qs_factories:
+        if (
+            not for_queryset
+            and fn_short in index.django_models
+            and fn_n is not None
+            and (
+                fn_n.type == "identifier"
+                or (
+                    fn_n.type == "attribute"
+                    and node_text(fn_n.child_by_field_name("object"), src) not in ("self", "cls")
+                )
+            )
+        ):
+            return index.django_models[fn_short]
+        if fn_n is not None and fn_n.type == "attribute":
+            fn_obj = fn_n.child_by_field_name("object")
+            fn_obj_txt = node_text(fn_obj, src)
+            if fn_obj_txt in ("self", "cls"):
+                cls_name = enclosing_class_name(expr_node, src)
+                mname = index.class_qs_factories.get((cls_name, fn_short), "")
+                if mname in index.django_models:
+                    return index.django_models[mname]
+            else:
+                obj_model = resolve_expr_model(
+                    fn_obj, src, scope, index, allow_guess=False, depth=depth + 1, ctx=ctx
+                )
+                cls_t = (
+                    obj_model.name
+                    if obj_model is not None
+                    else scope.param_types.get(fn_obj_txt, "")
+                )
+                if cls_t and (cls_t, fn_short) in index.class_qs_factories:
+                    mname = index.class_qs_factories[(cls_t, fn_short)]
+                    if mname in index.django_models:
+                        return index.django_models[mname]
+                elif fn_short in index.qs_factories:
+                    mname = index.qs_factories[fn_short]
+                    if mname in index.django_models:
+                        return index.django_models[mname]
+        elif fn_short in index.qs_factories:
             mname = index.qs_factories[fn_short]
             if mname in index.django_models:
                 return index.django_models[mname]
@@ -371,7 +408,8 @@ def _map_django_field(
     filter_cols: list[str],
     join_cols: list[str],
     conditions: list[str],
-    extra_accesses: list[tuple[str, list[str], list[str]]],
+    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    annotated_aliases: set[str] | None = None,
 ) -> None:
     if raw_key in ("defaults", "create_defaults"):
         return
@@ -382,6 +420,13 @@ def _map_django_field(
 
     if len(segs) == 1:
         f = segs[0]
+        if (
+            annotated_aliases
+            and f in annotated_aliases
+            and f not in model.fields
+            and f != model.pk_column
+        ):
+            return
         if f in model.m2m_targets or (model.name, f) in index.reverse_relations:
             if (model.name, f) in index.reverse_relations and (
                 lookup == "isnull" or (rhs_node is not None and node_text(rhs_node, src) == "None")
@@ -389,7 +434,7 @@ def _map_django_field(
                 tname = index.reverse_relations.get((model.name, f))
                 t_m = index.django_models.get(tname) if tname else None
                 if t_m is not None and not t_m.abstract:
-                    extra_accesses.append((t_m.table, [], []))
+                    extra_accesses.append((t_m.table, [], [], []))
             return
         if f == "pk":
             real_col = model.pk_column
@@ -427,7 +472,7 @@ def _map_django_field(
         )
         cur_model = index.django_models.get(target_name) if target_name else None
         if cur_model is not None and not cur_model.abstract and rel_seg != segs[-2]:
-            extra_accesses.append((cur_model.table, [], []))
+            extra_accesses.append((cur_model.table, [], [], []))
 
     if cur_model is not None and not cur_model.abstract:
         leaf = segs[-1]
@@ -437,7 +482,8 @@ def _map_django_field(
             lit = literal_str(rhs_node, src)
             if lit is not None:
                 t_conds.append(f"{t_col} = {lit}")
-        extra_accesses.append((cur_model.table, [t_col], t_conds))
+        t_jc = [cur_model.pk_column] if seg0 in model.fk_columns else []
+        extra_accesses.append((cur_model.table, [t_col], t_jc, t_conds))
 
 
 def _extract_q_filters(
@@ -448,7 +494,8 @@ def _extract_q_filters(
     filter_cols: list[str],
     join_cols: list[str],
     conditions: list[str],
-    extra_accesses: list[tuple[str, list[str], list[str]]],
+    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    annotated_aliases: set[str] | None = None,
 ) -> None:
     for node in walk(q_node):
         if (
@@ -458,7 +505,16 @@ def _extract_q_filters(
             _, qkw = call_args(node)
             for k, v in qkw.items():
                 _map_django_field(
-                    model, k, v, src, index, filter_cols, join_cols, conditions, extra_accesses
+                    model,
+                    k,
+                    v,
+                    src,
+                    index,
+                    filter_cols,
+                    join_cols,
+                    conditions,
+                    extra_accesses,
+                    annotated_aliases=annotated_aliases,
                 )
 
 
@@ -609,12 +665,28 @@ def resolve_django_target(
         else:
             base_m = resolve_expr_model(r_obj, src, scope, index, ctx=ctx)
             if base_m is not None:
-                target_name = index.reverse_relations.get(
-                    (base_m.name, r_attr)
-                ) or base_m.m2m_targets.get(r_attr)
-                if target_name and target_name in index.django_models:
-                    dj_models.append(index.django_models[target_name])
+                if (
+                    r_attr in base_m.m2m_targets
+                    and step_names
+                    and all(s in ("add", "remove", "set", "clear") for s in step_names)
+                ):
+                    raw_m2m = f"{base_m.table}_{r_attr}"
+                    m2m_tbl = index.resolve_table(raw_m2m, ctx, strict_whitelist=False) or raw_m2m
+                    dj_models.append(
+                        DjangoModelInfo(
+                            name=f"{base_m.name}_{r_attr}",
+                            app_label=base_m.app_label,
+                            table=m2m_tbl,
+                        )
+                    )
                     is_dj_chain = True
+                else:
+                    target_name = index.reverse_relations.get(
+                        (base_m.name, r_attr)
+                    ) or base_m.m2m_targets.get(r_attr)
+                    if target_name and target_name in index.django_models:
+                        dj_models.append(index.django_models[target_name])
+                        is_dj_chain = True
 
     if not is_dj_chain and len(steps) == 1:
         inst_m = resolve_expr_model(root, src, scope, index, ctx=ctx)
@@ -630,11 +702,30 @@ def resolve_django_target(
                     accesses.append(
                         DbAccess(file=rel_path, line=line, function=fn, op=op, table=tbl)
                     )
+                else:
+                    unresolved.append(
+                        UnresolvedItem(
+                            file=rel_path,
+                            line=line,
+                            kind="db_access",
+                            reason=f"Table '{inst_m.table}' not in --tables whitelist",
+                        )
+                    )
                 return [], True
 
     if not is_dj_chain and root.type == "call":
-        r_fn = node_text(root.child_by_field_name("function"), src).split(".")[-1]
-        if r_fn in index.qs_factories:
+        r_fn_node = root.child_by_field_name("function")
+        r_fn = node_text(r_fn_node, src).split(".")[-1]
+        if (
+            r_fn_node is not None
+            and r_fn_node.type == "attribute"
+            and node_text(r_fn_node.child_by_field_name("object"), src) in ("self", "cls")
+        ):
+            cls_name = enclosing_class_name(node, src)
+            mname = index.class_qs_factories.get((cls_name, r_fn), "")
+            if mname in index.django_models:
+                return [index.django_models[mname]], False
+        elif r_fn in index.qs_factories:
             mname = index.qs_factories[r_fn]
             if mname in index.django_models:
                 return [index.django_models[mname]], False
@@ -680,7 +771,7 @@ def extract_django_chain(
     unresolved: list[UnresolvedItem],
 ) -> None:
     """Emit DbAccess facts for a resolved Django ORM call chain."""
-    if dj_model.abstract:
+    if dj_model.abstract or step_names == ["none"]:
         return
     if "raw" in step_names:
         for mname, _, pos, _ in steps:
@@ -688,6 +779,15 @@ def extract_django_chain(
                 sql_str = resolve_sql_expr(pos[0], src, scope, consts, index)
                 if sql_str:
                     extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
+                elif sql_str is None:
+                    unresolved.append(
+                        UnresolvedItem(
+                            file=rel_path,
+                            line=line,
+                            kind="db_access",
+                            reason="Dynamic raw SQL expression could not be resolved statically",
+                        )
+                    )
         return
 
     has_both = any(m in _DJANGO_BOTH_OPS for m in step_names)
@@ -703,22 +803,42 @@ def extract_django_chain(
     filter_cols: list[str] = []
     join_cols: list[str] = []
     conditions: list[str] = []
-    extra_accesses: list[tuple[str, list[str], list[str]]] = []
+    extra_accesses: list[tuple[str, list[str], list[str], list[str]]] = []
+    annotated_aliases: set[str] = {
+        k for mname, _, _, kw in steps if mname == "annotate" for k in kw
+    }
 
     for mname, _, pos, kw in steps:
         if mname in ("filter", "exclude", "get", "get_or_create", "update_or_create"):
             for k, v in kw.items():
                 _map_django_field(
-                    dj_model, k, v, src, index, filter_cols, join_cols, conditions, extra_accesses
+                    dj_model,
+                    k,
+                    v,
+                    src,
+                    index,
+                    filter_cols,
+                    join_cols,
+                    conditions,
+                    extra_accesses,
+                    annotated_aliases=annotated_aliases,
                 )
             for p_arg in pos:
                 _extract_q_filters(
-                    p_arg, src, dj_model, index, filter_cols, join_cols, conditions, extra_accesses
+                    p_arg,
+                    src,
+                    dj_model,
+                    index,
+                    filter_cols,
+                    join_cols,
+                    conditions,
+                    extra_accesses,
+                    annotated_aliases=annotated_aliases,
                 )
         elif mname in ("select_related", "prefetch_related"):
             for lpath in extract_lookup_strings(pos, src, scope, consts):
                 for rm in resolve_relation_path_models(dj_model, lpath, index):
-                    extra_accesses.append((rm.table, [], []))
+                    extra_accesses.append((rm.table, [], [], []))
         elif mname in ("values", "values_list", "annotate"):
             for arg_n in list(pos) + list(kw.values()):
                 for sub_c in walk(arg_n):
@@ -734,7 +854,7 @@ def extract_django_chain(
                                 for rm in resolve_relation_path_models(
                                     dj_model, "__".join(fpath.split("__")[:-1]), index
                                 ):
-                                    extra_accesses.append((rm.table, [], []))
+                                    extra_accesses.append((rm.table, [], [], []))
 
     tbl = index.resolve_table(dj_model.table, ctx)
     if tbl is None:
@@ -776,14 +896,15 @@ def extract_django_chain(
             )
         )
 
-    merged_extra: dict[str, tuple[list[str], list[str]]] = {}
-    for ex_tbl, ex_fc, ex_conds in extra_accesses:
+    merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
+    for ex_tbl, ex_fc, ex_jc, ex_conds in extra_accesses:
         rtbl = index.resolve_table(ex_tbl, ctx)
         if rtbl:
-            fc_acc, cond_acc = merged_extra.setdefault(rtbl, ([], []))
+            fc_acc, jc_acc, cond_acc = merged_extra.setdefault(rtbl, ([], [], []))
             fc_acc.extend(ex_fc)
+            jc_acc.extend(ex_jc)
             cond_acc.extend(ex_conds)
-    for rtbl, (fc_acc, cond_acc) in merged_extra.items():
+    for rtbl, (fc_acc, jc_acc, cond_acc) in merged_extra.items():
         accesses.append(
             DbAccess(
                 file=rel_path,
@@ -792,6 +913,7 @@ def extract_django_chain(
                 op="read",
                 table=rtbl,
                 filter_columns=fc_acc,
+                join_columns=jc_acc,
                 conditions=cond_acc,
             )
         )

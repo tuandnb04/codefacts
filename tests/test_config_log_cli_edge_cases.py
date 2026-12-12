@@ -167,3 +167,26 @@ def test_cli_m2_flags_rejected_clearly(tmp_path: Path) -> None:
     prev.write_text("{}", encoding="utf-8")
     assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
     assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 2
+
+
+def test_m1_audit_config_and_yaml_regressions(tmp_path: Path) -> None:
+    (tmp_path / "cfg.py").write_text(
+        """import os
+from pathlib import Path
+
+IS_PROD = os.getenv("ENV") == "prod"
+API_KEY = Path("/secrets/api_key").read_text()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "logging.yaml").write_text(
+        "logging:\n  formatters:\n    json:\n      format: '%(levelname)s %(message)s'\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["ENV"]["name"] == "IS_PROD"
+    assert by_var["/secrets/api_key"]["name"] == "API_KEY"
+    assert any(f["format"] == "%(levelname)s %(message)s" for f in data["log_formats"])

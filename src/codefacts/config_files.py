@@ -35,6 +35,8 @@ class ConfigFileAnalyzer:
         if not isinstance(data, dict):
             return
         formatters = data.get("formatters")
+        if not isinstance(formatters, dict) and isinstance(data.get("logging"), dict):
+            formatters = data["logging"].get("formatters")
         if not isinstance(formatters, dict):
             return
         lines = text.splitlines()

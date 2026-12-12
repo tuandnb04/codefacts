@@ -177,3 +177,29 @@ metadata:
     }
     edges = build_service_graph(facts, k8s, languages="python")
     assert ("recommendationservice", "productcatalogservice") in edges
+
+
+def test_m1_audit_outbound_regressions(tmp_path: Path) -> None:
+    (tmp_path / "pub.py").write_text(
+        """import requests
+from google.cloud import pubsub_v1
+
+def get_client():
+    client = pubsub_v1.PublisherClient()
+    retry_cfg = object()
+    return client, retry_cfg
+
+def publish_msg() -> None:
+    client, _ = get_client()
+    client.publish("projects/p/topics/t", b"hello")
+    requests.request(method="POST", url="https://api.example.com/v1/req")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    assert any(c["path"] == "google.cloud.pubsub_v1/publish" for c in calls)
+    assert any(
+        c["method"] == "POST" and c["path"] == "https://api.example.com/v1/req" for c in calls
+    )

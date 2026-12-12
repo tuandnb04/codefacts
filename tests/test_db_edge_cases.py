@@ -187,3 +187,115 @@ def run(db: Session, cur) -> None:
         and "email = 'x@y.com'" in d["conditions"]
         for d in dbs
     )
+
+
+def test_m1_audit_db_regressions(tmp_path: Path) -> None:
+    app = tmp_path / "audit_db"
+    app.mkdir()
+    (app / "models.py").write_text(
+        """from django.db import models
+
+class SortableModel(models.Model):
+    sort_order = models.IntegerField(null=True)
+    class Meta:
+        abstract = True
+    def get_ordering_queryset(self):
+        raise NotImplementedError()
+    def delete(self):
+        qs = self.get_ordering_queryset()
+        qs.filter(sort_order__gt=self.sort_order).update(sort_order=0)
+
+class Tag(models.Model):
+    name = models.CharField(max_length=20)
+
+class Alpha(SortableModel):
+    tags = models.ManyToManyField(Tag)
+    status = models.CharField(max_length=20)
+    def get_ordering_queryset(self):
+        return Alpha.objects.all()
+
+class Beta(SortableModel):
+    def get_ordering_queryset(self):
+        return Beta.objects.all()
+""",
+        encoding="utf-8",
+    )
+    (app / "sa_models.py").write_text(
+        """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class Account(Base):
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column()
+""",
+        encoding="utf-8",
+    )
+    (app / "ops.py").write_text(
+        """import asyncpg
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from audit_db.models import Alpha, Tag
+from audit_db.sa_models import Account
+
+TBL = "accounts"
+
+async def run(
+    session: Session, cursor, conn, uid: int, dyn_sql: str, unknown_cls, alpha: Alpha, tag: Tag
+) -> None:
+    cursor.execute(f"SELECT id FROM {TBL} WHERE id = {uid}")
+    cursor.execute(
+        "WITH recent AS (SELECT id FROM accounts WHERE status = 'open') "
+        "SELECT id FROM recent WHERE id = 1"
+    )
+    stmt = select(Account)
+    stmt = stmt.where(Account.status == "active")
+    session.execute(stmt)
+    session.execute(dyn_sql)
+    session.query(unknown_cls).all()
+    await conn.fetch("SELECT id FROM accounts WHERE status = $1", "open")
+
+    Alpha(status="new").save()
+    Alpha.objects.annotate(computed=1).filter(computed__isnull=True, status="ok").first()
+    Alpha.objects.none()
+    Alpha.objects.raw(dyn_sql)
+    alpha.tags.add(tag)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    dbs = data["db_accesses"]
+
+    # 1. No bogus '__param__' conditions from f-string SQL
+    assert all("__param__" not in c for d in dbs for c in d["conditions"])
+    # 2. CTE/subquery WHERE extracted & asyncpg fetch extracted
+    assert any(d["table"] == "accounts" and "status = 'open'" in d["conditions"] for d in dbs)
+    assert any(d["table"] == "accounts" and d["filter_columns"] == ["status"] for d in dbs)
+    # 3. Multi-step SA2 emits one access with filter_columns & conditions
+    sa_active = [
+        d for d in dbs if d["table"] == "accounts" and "status = 'active'" in d["conditions"]
+    ]
+    assert len(sa_active) == 1
+    assert sa_active[0]["filter_columns"] == ["status"]
+    # 4. Direct Model(...).save()
+    assert any(d["table"] == "public.audit_db_alpha" and d["op"] == "write" for d in dbs)
+    # 5. Annotated alias does not leak into filter_columns
+    alpha_reads = [
+        d for d in dbs if d["table"] == "public.audit_db_alpha" and "status" in d["filter_columns"]
+    ]
+    assert alpha_reads and "computed" not in alpha_reads[0]["filter_columns"]
+    # 6. M2M .add() writes to join table, not tag table
+    assert any(d["table"] == "public.audit_db_alpha_tags" and d["op"] == "write" for d in dbs)
+    assert not any(d["table"] == "public.audit_db_tag" for d in dbs)
+    # 7. Abstract SortableModel.delete does not get hijacked by Beta
+    assert not any(
+        d["function"] == "SortableModel.delete" and d["table"] == "public.audit_db_beta"
+        for d in dbs
+    )
+    # 8. Dynamic session.execute, session.query, Model.objects.raw recorded in unresolved
+    unres_reasons = [u["reason"] for u in data["unresolved"] if u["kind"] == "db_access"]
+    assert len(unres_reasons) >= 3

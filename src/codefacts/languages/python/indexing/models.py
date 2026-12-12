@@ -101,6 +101,7 @@ class RepoIndex:
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     sql_builders: dict[str, str] = field(default_factory=dict)
     qs_factories: dict[str, str] = field(default_factory=dict)
+    class_qs_factories: dict[tuple[str, str], str] = field(default_factory=dict)
     class_model_bindings: dict[str, list[str]] = field(default_factory=dict)
     formatter_classes: set[str] = field(default_factory=set)
     module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
