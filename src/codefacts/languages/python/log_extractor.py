@@ -18,7 +18,7 @@ from codefacts.languages.python.ast_utils import (
     strip_quotes,
     walk,
 )
-from codefacts.languages.python.index import RepoIndex
+from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import LogField, LogFormat, LogWrite
 
 _LOG_LEVELS = frozenset(
@@ -37,30 +37,78 @@ def _resolve_column_lineage(
         return ""
     model_name = scope.param_types.get(obj_hint, "")
     if not model_name:
-        low = obj_hint.replace("_", "").lower()
-        for mname in index.django_models:
-            if mname.lower() == low:
-                model_name = mname
+        normalized_hint = obj_hint.replace("_", "").lower()
+        for candidate_model in index.django_models:
+            if candidate_model.lower() == normalized_hint:
+                model_name = candidate_model
                 break
     if not model_name:
-        low = obj_hint.replace("_", "").lower()
-        for mname in index.sa_models:
-            if mname.lower() == low:
-                model_name = mname
+        normalized_hint = obj_hint.replace("_", "").lower()
+        for candidate_model in index.sa_models:
+            if candidate_model.lower() == normalized_hint:
+                model_name = candidate_model
                 break
 
     if model_name in index.django_models:
-        dm = index.django_models[model_name]
-        if dm.abstract:
+        django_model = index.django_models[model_name]
+        if django_model.abstract:
             return ""
-        col = dm.pk_column if attr_name == "pk" else dm.fk_columns.get(attr_name, attr_name)
-        if col in dm.fields or col == dm.pk_column or attr_name in dm.fields:
-            return f"{dm.table}.{col}"
+        column = (
+            django_model.pk_column
+            if attr_name == "pk"
+            else django_model.fk_columns.get(attr_name, attr_name)
+        )
+        if (
+            column in django_model.fields
+            or column == django_model.pk_column
+            or attr_name in django_model.fields
+        ):
+            return f"{django_model.table}.{column}"
     elif model_name in index.sa_models:
-        sm = index.sa_models[model_name]
-        if attr_name in sm.columns or attr_name == sm.pk_column:
-            return f"{sm.table}.{attr_name}"
+        sa_model = index.sa_models[model_name]
+        if attr_name in sa_model.columns or attr_name == sa_model.pk_column:
+            return f"{sa_model.table}.{attr_name}"
     return ""
+
+
+def _resolve_value_lineage(
+    value_node: Node, src: bytes, scope: FunctionScope, index: RepoIndex
+) -> str:
+    if value_node.type == "attribute":
+        obj_hint = node_text(value_node.child_by_field_name("object"), src).split(".")[-1]
+        attr_name = node_text(value_node.child_by_field_name("attribute"), src)
+        return _resolve_column_lineage(obj_hint, attr_name, scope, index)
+    if value_node.type == "identifier":
+        var_name = node_text(value_node, src)
+        for rhs in reversed(scope.var_exprs.get(var_name, [])):
+            if rhs.type == "attribute":
+                obj_hint = node_text(rhs.child_by_field_name("object"), src).split(".")[-1]
+                attr_name = node_text(rhs.child_by_field_name("attribute"), src)
+                lineage = _resolve_column_lineage(obj_hint, attr_name, scope, index)
+                if lineage:
+                    return lineage
+    return ""
+
+
+def _get_bound_log_fields(
+    obj_text: str, scope: FunctionScope, src: bytes, index: RepoIndex
+) -> tuple[bool, list[LogField]]:
+    bound_fields: list[LogField] = []
+    is_bound = False
+    for rhs in scope.var_exprs.get(obj_text, []):
+        if rhs.type == "call":
+            callee = rhs.child_by_field_name("function")
+            if (
+                callee is not None
+                and callee.type == "attribute"
+                and node_text(callee.child_by_field_name("attribute"), src) == "bind"
+            ):
+                is_bound = True
+                _, bind_kwargs = call_args(rhs)
+                for field_name, field_value in bind_kwargs.items():
+                    lineage = _resolve_value_lineage(field_value, src, scope, index)
+                    bound_fields.append(LogField(name=field_name, from_=lineage))
+    return is_bound, bound_fields
 
 
 def _extract_dict_fields(
@@ -75,28 +123,28 @@ def _extract_dict_fields(
     fields: list[LogField] = []
     for pair in dict_node.named_children:
         if pair.type == "dictionary_splat" and splat_vars is not None:
-            for ch in pair.named_children:
-                if ch.type == "identifier":
-                    splat_vars.append(node_text(ch, src))
+            for child in pair.named_children:
+                if child.type == "identifier":
+                    splat_vars.append(node_text(child, src))
             continue
         if pair.type != "pair":
             continue
-        k = strip_quotes(node_text(pair.child_by_field_name("key"), src))
-        v = pair.child_by_field_name("value")
-        if not k or v is None:
+        key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
+        value_node = pair.child_by_field_name("value")
+        if not key or value_node is None:
             continue
-        full_k = f"{prefix}.{k}" if prefix else k
-        if v.type == "dictionary":
+        full_key = f"{prefix}.{key}" if prefix else key
+        if value_node.type == "dictionary":
             fields.extend(
-                _extract_dict_fields(v, src, scope, index, prefix=full_k, splat_vars=splat_vars)
+                _extract_dict_fields(
+                    value_node, src, scope, index, prefix=full_key, splat_vars=splat_vars
+                )
             )
-        elif v.type == "attribute":
-            obj_h = node_text(v.child_by_field_name("object"), src).split(".")[-1]
-            attr_h = node_text(v.child_by_field_name("attribute"), src)
-            lineage = _resolve_column_lineage(obj_h, attr_h, scope, index)
-            fields.append(LogField(name=full_k, from_=lineage))
+        elif value_node.type in ("attribute", "identifier"):
+            lineage = _resolve_value_lineage(value_node, src, scope, index)
+            fields.append(LogField(name=full_key, from_=lineage))
         else:
-            fields.append(LogField(name=full_k))
+            fields.append(LogField(name=full_key))
     return fields
 
 
@@ -106,31 +154,33 @@ def _extract_dict_config_formats(
     for node in walk(tree.root_node):
         if node.type != "pair":
             continue
-        k = strip_quotes(node_text(node.child_by_field_name("key"), src))
-        v = node.child_by_field_name("value")
-        if k != "formatters" or v is None or v.type != "dictionary":
+        key = strip_quotes(node_text(node.child_by_field_name("key"), src))
+        value_node = node.child_by_field_name("value")
+        if key != "formatters" or value_node is None or value_node.type != "dictionary":
             continue
-        for fpair in v.named_children:
-            if fpair.type != "pair":
+        for formatter_pair in value_node.named_children:
+            if formatter_pair.type != "pair":
                 continue
-            fdict = fpair.child_by_field_name("value")
-            if fdict is None or fdict.type != "dictionary":
+            formatter_dict = formatter_pair.child_by_field_name("value")
+            if formatter_dict is None or formatter_dict.type != "dictionary":
                 continue
-            for subp in fdict.named_children:
-                if subp.type != "pair":
+            for sub_pair in formatter_dict.named_children:
+                if sub_pair.type != "pair":
                     continue
-                sk = strip_quotes(node_text(subp.child_by_field_name("key"), src))
-                sv = subp.child_by_field_name("value")
-                if sk == "format" and sv is not None:
-                    fmt_str = eval_string_expr(sv, src, consts)
+                sub_key = strip_quotes(node_text(sub_pair.child_by_field_name("key"), src))
+                sub_value = sub_pair.child_by_field_name("value")
+                if sub_key == "format" and sub_value is not None:
+                    fmt_str = eval_string_expr(sub_value, src, consts)
                     if fmt_str:
                         log_formats.append(
-                            LogFormat(file=rel_path, line=subp.start_point[0] + 1, format=fmt_str)
+                            LogFormat(
+                                file=rel_path, line=sub_pair.start_point[0] + 1, format=fmt_str
+                            )
                         )
 
 
 def _extract_extra_var_fields(
-    vname: str,
+    var_name: str,
     node: Node,
     tree: Tree,
     src: bytes,
@@ -138,25 +188,31 @@ def _extract_extra_var_fields(
     index: RepoIndex,
     fields: list[LogField],
 ) -> None:
-    for rhs in scope.var_exprs.get(vname, []):
+    for rhs in scope.var_exprs.get(var_name, []):
         if rhs.type == "dictionary":
             fields.extend(_extract_dict_fields(rhs, src, scope, index))
         elif rhs.type == "call":
-            h_name = node_text(rhs.child_by_field_name("function"), src).split(".")[-1]
-            for tmpl in index.log_helpers.get(h_name, []):
-                lin = _resolve_column_lineage(tmpl.obj_hint, tmpl.attr_name, scope, index)
-                fields.append(LogField(name=tmpl.name, from_=lin))
-    snode = enclosing_scope_node(node) or tree.root_node
-    for sub in walk(snode):
-        if sub.type == "assignment":
-            sl = sub.child_by_field_name("left")
-            if sl is not None and sl.type == "subscript":
-                sub_val = node_text(sl.child_by_field_name("value"), src)
-                ss = sl.child_by_field_name("subscript")
-                if sub_val == vname and ss is not None and ss.type == "string":
-                    kname = strip_quotes(node_text(ss, src))
-                    if kname and not any(f.name == kname for f in fields):
-                        fields.append(LogField(name=kname))
+            helper_name = node_text(rhs.child_by_field_name("function"), src).split(".")[-1]
+            for field_template in index.log_helpers.get(helper_name, []):
+                lineage = _resolve_column_lineage(
+                    field_template.obj_hint, field_template.attr_name, scope, index
+                )
+                fields.append(LogField(name=field_template.name, from_=lineage))
+    scope_node = enclosing_scope_node(node) or tree.root_node
+    for sub_node in walk(scope_node):
+        if sub_node.type == "assignment":
+            left_node = sub_node.child_by_field_name("left")
+            if left_node is not None and left_node.type == "subscript":
+                sub_val = node_text(left_node.child_by_field_name("value"), src)
+                subscript_node = left_node.child_by_field_name("subscript")
+                if (
+                    sub_val == var_name
+                    and subscript_node is not None
+                    and subscript_node.type == "string"
+                ):
+                    key_name = strip_quotes(node_text(subscript_node, src))
+                    if key_name and not any(f.name == key_name for f in fields):
+                        fields.append(LogField(name=key_name))
 
 
 def extract_logs(
@@ -174,11 +230,11 @@ def extract_logs(
     scope_cache: dict[int, FunctionScope] = {}
 
     def get_scope(node: Node) -> FunctionScope:
-        snode = enclosing_scope_node(node) or tree.root_node
-        sid = snode.start_byte
-        if sid not in scope_cache:
-            scope_cache[sid] = collect_scope(snode, src, consts)
-        return scope_cache[sid]
+        scope_node = enclosing_scope_node(node) or tree.root_node
+        scope_id = scope_node.start_byte
+        if scope_id not in scope_cache:
+            scope_cache[scope_id] = collect_scope(scope_node, src, consts)
+        return scope_cache[scope_id]
 
     _extract_dict_config_formats(rel_path, tree, src, consts, log_formats)
 
@@ -189,7 +245,7 @@ def extract_logs(
         func_node = node.child_by_field_name("function")
         func_text = node_text(func_node, src)
         short_fn = func_text.split(".")[-1]
-        pos, kw = call_args(node)
+        pos_args, kw_args = call_args(node)
         scope = get_scope(node)
 
         if (
@@ -197,15 +253,15 @@ def extract_logs(
             or short_fn in index.formatter_classes
             or short_fn.endswith("Formatter")
         ):
-            fmt_node = pos[0] if pos else kw.get("fmt")
+            fmt_node = pos_args[0] if pos_args else kw_args.get("fmt")
             if fmt_node is not None:
                 fmt_str = eval_string_expr(fmt_node, src, ChainMap(scope.var_strings, consts))
                 if fmt_str:
                     log_formats.append(LogFormat(file=rel_path, line=line, format=fmt_str))
             continue
 
-        if func_text == "logging.basicConfig" and "format" in kw:
-            fmt_str = eval_string_expr(kw["format"], src, ChainMap(scope.var_strings, consts))
+        if func_text == "logging.basicConfig" and "format" in kw_args:
+            fmt_str = eval_string_expr(kw_args["format"], src, ChainMap(scope.var_strings, consts))
             if fmt_str:
                 log_formats.append(LogFormat(file=rel_path, line=line, format=fmt_str))
             continue
@@ -214,87 +270,69 @@ def extract_logs(
             continue
         attr = node_text(func_node.child_by_field_name("attribute"), src)
         obj_text = node_text(func_node.child_by_field_name("object"), src)
-        if attr not in _LOG_LEVELS or ("log" not in obj_text.lower() and obj_text != "logging"):
+        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, scope, src, index)
+        if attr not in _LOG_LEVELS or (
+            not is_bound_logger and "log" not in obj_text.lower() and obj_text != "logging"
+        ):
             continue
 
-        fields: list[LogField] = []
-        if "extra" in kw:
-            ex_node = kw["extra"]
-            if ex_node.type == "dictionary":
+        fields: list[LogField] = list(bound_fields)
+        if "extra" in kw_args:
+            extra_node = kw_args["extra"]
+            if extra_node.type == "dictionary":
                 splat_vars: list[str] = []
                 fields.extend(
-                    _extract_dict_fields(ex_node, src, scope, index, splat_vars=splat_vars)
+                    _extract_dict_fields(extra_node, src, scope, index, splat_vars=splat_vars)
                 )
-                for sv in splat_vars:
-                    _extract_extra_var_fields(sv, node, tree, src, scope, index, fields)
-            elif ex_node.type == "identifier":
+                for splat_var in splat_vars:
+                    _extract_extra_var_fields(splat_var, node, tree, src, scope, index, fields)
+            elif extra_node.type == "identifier":
                 _extract_extra_var_fields(
-                    node_text(ex_node, src), node, tree, src, scope, index, fields
+                    node_text(extra_node, src), node, tree, src, scope, index, fields
                 )
-            elif ex_node.type == "attribute":
-                ex_obj = node_text(ex_node.child_by_field_name("object"), src).split(".")[-1]
-                ex_cls = scope.except_types.get(ex_obj) or scope.param_types.get(ex_obj, "")
-                if ex_cls and ex_cls in index.class_extra_fields:
-                    for tmpl in index.class_extra_fields[ex_cls]:
-                        lin = _resolve_column_lineage(tmpl.obj_hint, tmpl.attr_name, scope, index)
-                        fields.append(LogField(name=tmpl.name, from_=lin))
-            elif ex_node.type == "call":
-                h_name = node_text(ex_node.child_by_field_name("function"), src).split(".")[-1]
-                for tmpl in index.log_helpers.get(h_name, []):
-                    lin = _resolve_column_lineage(tmpl.obj_hint, tmpl.attr_name, scope, index)
-                    fields.append(LogField(name=tmpl.name, from_=lin))
+            elif extra_node.type == "attribute":
+                extra_obj = node_text(extra_node.child_by_field_name("object"), src).split(".")[-1]
+                extra_cls = (
+                    scope.except_types.get(extra_obj) or scope.param_types.get(extra_obj, "")
+                )
+                if extra_cls and extra_cls in index.class_extra_fields:
+                    for field_template in index.class_extra_fields[extra_cls]:
+                        lineage = _resolve_column_lineage(
+                            field_template.obj_hint, field_template.attr_name, scope, index
+                        )
+                        fields.append(LogField(name=field_template.name, from_=lineage))
+            elif extra_node.type == "call":
+                helper_name = node_text(extra_node.child_by_field_name("function"), src).split(
+                    "."
+                )[-1]
+                for field_template in index.log_helpers.get(helper_name, []):
+                    lineage = _resolve_column_lineage(
+                        field_template.obj_hint, field_template.attr_name, scope, index
+                    )
+                    fields.append(LogField(name=field_template.name, from_=lineage))
 
         # Support JSON log lines: logger.info(json.dumps({...}))
-        if not fields and pos:
-            p0 = pos[0]
-            if p0.type == "call" and node_text(p0.child_by_field_name("function"), src).endswith(
-                "dumps"
-            ):
-                jpos, _ = call_args(p0)
-                if jpos:
-                    jarg = jpos[0]
-                    if jarg.type == "dictionary":
-                        fields.extend(_extract_dict_fields(jarg, src, scope, index))
-                    elif jarg.type == "identifier":
+        if not fields and pos_args:
+            first_arg = pos_args[0]
+            if first_arg.type == "call" and node_text(
+                first_arg.child_by_field_name("function"), src
+            ).endswith("dumps"):
+                json_pos_args, _ = call_args(first_arg)
+                if json_pos_args:
+                    json_arg = json_pos_args[0]
+                    if json_arg.type == "dictionary":
+                        fields.extend(_extract_dict_fields(json_arg, src, scope, index))
+                    elif json_arg.type == "identifier":
                         _extract_extra_var_fields(
-                            node_text(jarg, src), node, tree, src, scope, index, fields
+                            node_text(json_arg, src), node, tree, src, scope, index, fields
                         )
 
-        # Support structlog bound logger: bound = logger.bind(k=v)
-        if obj_text in scope.var_exprs:
-            for rhs in scope.var_exprs[obj_text]:
-                if rhs.type == "call":
-                    rfn = rhs.child_by_field_name("function")
-                    if (
-                        rfn is not None
-                        and rfn.type == "attribute"
-                        and node_text(rfn.child_by_field_name("attribute"), src) == "bind"
-                    ):
-                        _, bkw = call_args(rhs)
-                        for bk, bv in bkw.items():
-                            lin = ""
-                            if bv.type == "attribute":
-                                lin = _resolve_column_lineage(
-                                    node_text(bv.child_by_field_name("object"), src).split(".")[-1],
-                                    node_text(bv.child_by_field_name("attribute"), src),
-                                    scope,
-                                    index,
-                                )
-                            fields.append(LogField(name=bk, from_=lin))
-
-        for k_name, k_val in kw.items():
-            if k_name not in ("extra", "exc_info", "stack_info", "stacklevel", "msg", "args"):
-                lin = ""
-                if k_val.type == "attribute":
-                    lin = _resolve_column_lineage(
-                        node_text(k_val.child_by_field_name("object"), src).split(".")[-1],
-                        node_text(k_val.child_by_field_name("attribute"), src),
-                        scope,
-                        index,
-                    )
-                fields.append(LogField(name=k_name, from_=lin))
+        for kw_name, kw_val in kw_args.items():
+            if kw_name not in ("extra", "exc_info", "stack_info", "stacklevel", "msg", "args"):
+                lineage = _resolve_value_lineage(kw_val, src, scope, index)
+                fields.append(LogField(name=kw_name, from_=lineage))
         if fields:
-            fn = enclosing_function(node, src)
-            log_writes.append(LogWrite(file=rel_path, line=line, function=fn, fields=fields))
+            func_name = enclosing_function(node, src)
+            log_writes.append(LogWrite(file=rel_path, line=line, function=func_name, fields=fields))
 
     return log_writes, log_formats

@@ -397,8 +397,24 @@ def collect_scope(
         elif cur.type == "augmented_assignment":
             left = cur.child_by_field_name("left")
             right = cur.child_by_field_name("right")
+            op_n = cur.child_by_field_name("operator")
+            op_txt = node_text(op_n, src) if op_n is not None else "+="
             if left is not None and left.type == "identifier" and right is not None:
                 vname = node_text(left, src)
+                if op_txt == "+=" and vname in fs.var_strings:
+                    s_add = eval_string_expr(right, src, lookup)
+                    if s_add is not None:
+                        fs.var_strings[vname] = fs.var_strings[vname] + s_add
+                    elif right.type == "string" and any(
+                        c.type == "interpolation" for c in right.children
+                    ):
+                        parts: list[str] = []
+                        for ch in right.children:
+                            if ch.type == "string_content":
+                                parts.append(node_text(ch, src))
+                            elif ch.type == "interpolation":
+                                parts.append("'__param__'")
+                        fs.var_strings[vname] = fs.var_strings[vname] + "".join(parts)
                 lst = _extract_str_list(right, src, lookup)
                 if lst:
                     fs.list_strings.setdefault(vname, []).extend(lst)

@@ -89,6 +89,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
     SdkSpec(
         name="googleapiclient",
         imports=("googleapiclient",),
+        client_classes=("Resource",),
         factory_funcs=("build", "googleapiclient.discovery.build"),
         chained_resource_style=True,
     ),

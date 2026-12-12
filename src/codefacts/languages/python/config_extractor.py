@@ -17,7 +17,7 @@ from codefacts.languages.python.ast_utils import (
     strip_quotes,
     walk,
 )
-from codefacts.languages.python.index import RepoIndex
+from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import ConfigRead
 
 _ENVIRONS_METHODS = frozenset(
@@ -48,7 +48,7 @@ _MOUNTED_PATH_PREFIXES = ("/etc/", "/run/secrets/", "/var/run/secrets/", "/confi
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
     cur: Node | None = node
-    for _ in range(7):
+    for _ in range(10):
         parent = cur.parent if cur is not None else None
         if parent is None:
             break
@@ -74,6 +74,7 @@ def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = No
         if parent.type in (
             "argument_list",
             "call",
+            "attribute",
             "parenthesized_expression",
             "conditional_expression",
             "boolean_operator",
@@ -94,6 +95,10 @@ def _is_env_write(subscript_node: Node) -> bool:
     return parent.type == "delete_statement"
 
 
+def _is_os_environ(text: str, imap: ImportMap) -> bool:
+    return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
+
+
 def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes) -> bool:
     """Return True if an `if 'VAR' in os.environ:` immediately reads os.environ['VAR']."""
     cur: Node | None = cmp_node.parent
@@ -109,7 +114,12 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes) -> bool:
     if conseq is None:
         return False
     body_text = node_text(conseq, src)
-    return f'os.environ["{var_name}"]' in body_text or f"os.environ['{var_name}']" in body_text
+    return (
+        f'os.environ["{var_name}"]' in body_text
+        or f"os.environ['{var_name}']" in body_text
+        or f'environ["{var_name}"]' in body_text
+        or f"environ['{var_name}']" in body_text
+    )
 
 
 def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[set[str], set[str]]:
@@ -131,8 +141,9 @@ def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[se
             starlette_vars.add(lname)
         elif fn_t in ("Env", "environs.Env") or imap.symbols.get(fn_t, ("", ""))[1] == "Env":
             environs_vars.add(lname)
-    if imap.symbols.get("config", ("", ""))[0] in ("decouple", "starlette.config"):
-        starlette_vars.add("config")
+    for local_name, (mod, orig) in imap.symbols.items():
+        if mod in ("decouple", "starlette.config") and orig == "config":
+            starlette_vars.add(local_name)
     return starlette_vars, environs_vars
 
 
@@ -153,7 +164,22 @@ def _extract_pydantic_settings(
             continue
         env_prefix = ""
         for stmt in body.named_children:
-            if stmt.type == "expression_statement" and stmt.named_children:
+            if stmt.type == "class_definition" and node_text(
+                stmt.child_by_field_name("name"), src
+            ) == "Config":
+                cbody = stmt.child_by_field_name("body")
+                if cbody is not None:
+                    for cstmt in cbody.named_children:
+                        if cstmt.type == "expression_statement" and cstmt.named_children:
+                            cex = cstmt.named_children[0]
+                            if (
+                                cex.type == "assignment"
+                                and node_text(cex.child_by_field_name("left"), src) == "env_prefix"
+                            ):
+                                env_prefix = strip_quotes(
+                                    node_text(cex.child_by_field_name("right"), src)
+                                )
+            elif stmt.type == "expression_statement" and stmt.named_children:
                 ex = stmt.named_children[0]
                 if (
                     ex.type == "assignment"
@@ -221,10 +247,13 @@ def _extract_subscript_config(
     rel_path: str,
     line: int,
     src: bytes,
+    imap: ImportMap,
     out: list[ConfigRead],
     local_config_names: set[str],
 ) -> None:
-    if node_text(node.child_by_field_name("value"), src) != "os.environ" or _is_env_write(node):
+    if not _is_os_environ(node_text(node.child_by_field_name("value"), src), imap) or _is_env_write(
+        node
+    ):
         return
     sl = node.child_by_field_name("subscript")
     if sl is None or sl.type != "string" or any(c.type == "interpolation" for c in sl.children):
@@ -241,13 +270,14 @@ def _extract_membership_config(
     rel_path: str,
     line: int,
     src: bytes,
+    imap: ImportMap,
     out: list[ConfigRead],
     local_config_names: set[str],
 ) -> None:
     if len(node.named_children) < 2:
         return
     lhs, rhs = node.named_children[0], node.named_children[-1]
-    if node_text(rhs, src) != "os.environ" or lhs.type != "string":
+    if not _is_os_environ(node_text(rhs, src), imap) or lhs.type != "string":
         return
     var = strip_quotes(node_text(lhs, src))
     if var and not _if_body_reads_var(node, var, src):
@@ -261,6 +291,7 @@ def _extract_call_config(
     rel_path: str,
     line: int,
     src: bytes,
+    imap: ImportMap,
     index: RepoIndex,
     consts: Mapping[str, str],
     starlette_vars: set[str],
@@ -272,14 +303,25 @@ def _extract_call_config(
     func_text = node_text(func_node, src)
     pos, kw = call_args(node)
 
-    if (
+    is_os_getenv = (
         func_text in ("os.getenv", "os.environ.get", "os.environ.setdefault")
-        or func_text in starlette_vars
-    ):
+        or imap.symbols.get(func_text) == ("os", "getenv")
+        or (
+            func_node is not None
+            and func_node.type == "attribute"
+            and _is_os_environ(node_text(func_node.child_by_field_name("object"), src), imap)
+            and node_text(func_node.child_by_field_name("attribute"), src) in ("get", "setdefault")
+        )
+    )
+    is_starlette_or_decouple = func_text in starlette_vars or (
+        func_text == "decouple.config" and imap.has_package("decouple")
+    )
+
+    if is_os_getenv or is_starlette_or_decouple:
         if pos and pos[0].type == "string":
             var = strip_quotes(node_text(pos[0], src))
             default = ""
-            required = True
+            required = is_starlette_or_decouple
             if len(pos) > 1:
                 default = strip_quotes(node_text(pos[1], src))
                 required = False
@@ -376,9 +418,16 @@ def _extract_call_config(
                 )
             )
             local_config_names.add(name)
-        return
+            return
 
-    if func_text in ("open", "Path") and pos and pos[0].type == "string":
+    if (
+        (
+            func_text in ("open", "Path", "pathlib.Path")
+            or imap.symbols.get(func_text) == ("pathlib", "Path")
+        )
+        and pos
+        and pos[0].type == "string"
+    ):
         fpath = strip_quotes(node_text(pos[0], src))
         if fpath.startswith(_MOUNTED_PATH_PREFIXES):
             name = _assigned_name(node, src, consts) or Path(fpath).name
@@ -407,15 +456,16 @@ def extract_config_reads(
     for node in walk(tree.root_node):
         line = node.start_point[0] + 1
         if node.type == "subscript":
-            _extract_subscript_config(node, rel_path, line, src, out, local_config_names)
+            _extract_subscript_config(node, rel_path, line, src, imap, out, local_config_names)
         elif node.type == "comparison_operator":
-            _extract_membership_config(node, rel_path, line, src, out, local_config_names)
+            _extract_membership_config(node, rel_path, line, src, imap, out, local_config_names)
         elif node.type == "call":
             _extract_call_config(
                 node,
                 rel_path,
                 line,
                 src,
+                imap,
                 index,
                 consts,
                 starlette_vars,

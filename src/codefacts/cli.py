@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -45,8 +46,11 @@ def _load_rules_blob() -> bytes:
     pkg_dir = Path(__file__).parent
     parts: list[bytes] = []
     for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
+        if py_file.name == "scorer.py":
+            continue
         rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
-        parts.append(rel + b"\0" + py_file.read_bytes() + b"\0")
+        content = py_file.read_bytes().replace(b"\r\n", b"\n")
+        parts.append(rel + b"\0" + content + b"\0")
     return b"".join(parts) if parts else b"m1-init"
 
 
@@ -58,6 +62,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "extract":
+        if args.llm:
+            print(
+                "Error: --llm mode is scheduled for M2 and not available in M1 deterministic mode.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.previous is not None:
+            print(
+                "Error: --previous incremental caching is scheduled for M2 "
+                "and not available in M1.",
+                file=sys.stderr,
+            )
+            return 2
         files = collect_files(args.dir)
         ctx = AnalyzerContext(root=args.dir, tables=load_tables(args.tables))
         analyzers = get_analyzers()

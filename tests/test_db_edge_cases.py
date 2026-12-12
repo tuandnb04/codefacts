@@ -1,0 +1,189 @@
+"""Offline unit tests for M1 DB edge cases (Django, SQLAlchemy, raw SQL)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from codefacts.cli import main
+
+
+def test_sqlalchemy_v2_and_multitable_sql(tmp_path: Path) -> None:
+    app = tmp_path / "sa2"
+    app.mkdir()
+    (app / "models.py").write_text(
+        """class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    email = Column(String)
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    status = Column(String)
+    user = relationship("User")
+""",
+        encoding="utf-8",
+    )
+    (app / "repo.py").write_text(
+        """from sqlalchemy import select, update, delete, insert
+from sqlalchemy.orm import Session
+from sa2.models import Order, User
+
+def run_v2(session: Session, cursor) -> None:
+    stmt = select(Order).join(Order.user).where(Order.status == "paid")
+    session.scalars(stmt)
+    session.execute(update(Order).where(Order.id == 1).values(status="done"))
+    session.execute(delete(Order).where(Order.id == 2))
+    session.execute(insert(User).values(email="a@b.com"))
+    session.bulk_save_objects([User(email="x@y.com")])
+    cursor.execute(
+        "SELECT o.id FROM orders o JOIN users u ON o.user_id = u.id "
+        "WHERE o.status = 'open' AND u.email = 'a@b.com'"
+    )
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    dbs = data["db_accesses"]
+    assert any(
+        d["table"] == "orders" and d["op"] == "read" and "user_id" in d["join_columns"] for d in dbs
+    )
+    assert any(
+        d["table"] == "orders" and d["op"] == "write" and "id" in d["filter_columns"] for d in dbs
+    )
+    assert any(d["table"] == "users" and d["op"] == "write" for d in dbs)
+    sql_orders = [
+        d
+        for d in dbs
+        if d["table"] == "orders"
+        and "status" in d["filter_columns"]
+        and "status = 'open'" in d["conditions"]
+    ]
+    sql_users = [d for d in dbs if d["table"] == "users" and "email" in d["filter_columns"]]
+    assert sql_orders and "email" not in sql_orders[0]["filter_columns"]
+    assert sql_users and "status" not in sql_users[0]["filter_columns"]
+
+
+def test_django_in_bulk_dict_get_and_through_table(tmp_path: Path) -> None:
+    app = tmp_path / "shop"
+    app.mkdir()
+    (app / "models.py").write_text(
+        """from django.db import models
+
+class GiftCard(models.Model):
+    code = models.CharField(max_length=20)
+
+class Order(models.Model):
+    gift_cards = models.ManyToManyField(GiftCard)
+""",
+        encoding="utf-8",
+    )
+    (app / "views.py").write_text(
+        """from shop.models import Order
+
+def run(keys: list[int], order: dict) -> None:
+    orders = Order.objects.in_bulk(keys)
+    _ = orders.get(1)
+    _ = list(orders.values())
+    _ = order.get("notes")
+    qs = Order.gift_cards.through.objects.all()
+    qs.delete()
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    dbs = json.loads(out.read_text(encoding="utf-8"))["db_accesses"]
+    tables = [d["table"] for d in dbs]
+    assert "public.shop_order" in tables
+    assert "public.shop_order_gift_cards" in tables
+    assert len([d for d in dbs if d["table"] == "public.shop_order"]) == 1
+
+
+def test_sqlalchemy_session_context_manager_no_http_conflict(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text(
+        """from sqlalchemy.orm import Session, DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+def load_user(engine, uid: int) -> None:
+    with Session(engine) as s:
+        u = s.get(User, uid)
+        s.delete(u)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["outbound_calls"] == []
+    assert data["unresolved"] == []
+    assert {(d["op"], d["table"]) for d in data["db_accesses"]} == {
+        ("read", "users"),
+        ("write", "users"),
+    }
+
+
+def test_hidden_repo_sql_and_sa2_patterns(tmp_path: Path) -> None:
+    (tmp_path / "models.py").write_text(
+        """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy import ForeignKey, String
+
+class Base(DeclarativeBase):
+    pass
+
+class Account(Base):
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(200))
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
+    status: Mapped[str] = mapped_column(String(50))
+    account: Mapped["Account"] = relationship("Account")
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "ops.py").write_text(
+        """from sqlalchemy import select
+from sqlalchemy.orm import Session
+from models import Account, Invoice
+
+def build_query() -> str:
+    q = "SELECT i.id FROM invoices i "
+    q += "WHERE i.status = 'paid'"
+    return q
+
+def run(db: Session, cur) -> None:
+    sql = build_query()
+    cur.execute(sql)
+    stmt = select(Invoice).join(Invoice.account).where(
+        Invoice.status == "open", Account.email == "x@y.com"
+    )
+    db.execute(stmt)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    dbs = json.loads(out.read_text(encoding="utf-8"))["db_accesses"]
+    assert any(
+        d["table"] == "invoices" and "status = 'paid'" in d["conditions"] for d in dbs
+    )
+    assert any(
+        d["table"] == "accounts"
+        and "email" in d["filter_columns"]
+        and "email = 'x@y.com'" in d["conditions"]
+        for d in dbs
+    )

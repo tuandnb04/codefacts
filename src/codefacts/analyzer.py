@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,10 @@ from codefacts.schema import (
 # Pluggable LLM callback: complete(system_prompt, user_prompt) -> response_text
 CompleteFn = Callable[[str, str], str]
 
-PKG_VERSION = "0.1.0"
+try:
+    PKG_VERSION = importlib.metadata.version("codefacts")
+except importlib.metadata.PackageNotFoundError:
+    PKG_VERSION = "0.1.0"
 
 
 def compute_analyzer_version(

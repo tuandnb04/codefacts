@@ -147,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
             f"  outbound_calls        : R={sa_out['recall']:.1%} "
             f"target={sa_tgt['recall']:.1%} P={sa_out['precision']:.1%} (>=85%/60%/90%)"
         )
+        sa_lw = sa_scoped["log_writes"]
+        sa_lf = sa_scoped["log_formats"]
+        print(
+            f"  log_writes / formats  : P={sa_lw['precision']:.1%} R={sa_lw['recall']:.1%} | "
+            f"fmt P={sa_lf['precision']:.1%} R={sa_lf['recall']:.1%}"
+        )
         print(f"  silent_miss (full)    : {sa_full['silent_miss']['rate']:.1%} (<=5%)")
 
         print(f"\ndispatch : time={dp_t:.2f}s | deterministic={dp_det}")
@@ -164,13 +170,25 @@ def main(argv: list[str] | None = None) -> int:
             f"  outbound_calls (plug) : R={dp_out['recall']:.1%} "
             f"target={dp_tgt['recall']:.1%} P={dp_out['precision']:.1%} (>=85%/60%/90%)"
         )
+        dp_lw = dp_scoped["log_writes"]
+        dp_lf = dp_scoped["log_formats"]
+        print(
+            f"  log_writes / formats  : P={dp_lw['precision']:.1%} R={dp_lw['recall']:.1%} | "
+            f"fmt P={dp_lf['precision']:.1%} R={dp_lf['recall']:.1%}"
+        )
         print(f"  silent_miss           : {dp_scoped['silent_miss']['rate']:.1%} (<=5%)")
 
         print(f"\nmicroservices-demo (Python): time={ms_t:.2f}s | deterministic={ms_det}")
         ms_cfg = ms_py["config_reads"]
         print(f"  config_reads          : R={ms_cfg['recall']:.1%} P={ms_cfg['precision']:.1%}")
         ms_out = ms_py["outbound_calls"]
-        print(f"  outbound_calls        : R={ms_out['recall']:.1%} P={ms_out['precision']:.1%}")
+        ms_tgt = ms_py["outbound_target"]
+        ms_lf = ms_py["log_formats"]
+        print(
+            f"  outbound_calls        : R={ms_out['recall']:.1%} "
+            f"target={ms_tgt['recall']:.1%} P={ms_out['precision']:.1%}"
+        )
+        print(f"  log_formats           : P={ms_lf['precision']:.1%} R={ms_lf['recall']:.1%}")
         print(f"  silent_miss           : {ms_py['silent_miss']['rate']:.1%} (<=5%)")
         print(
             f"  service graph edges   : "

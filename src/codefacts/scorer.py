@@ -54,11 +54,23 @@ def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
     return False
 
 
-def _has_unresolved(gold: dict[str, Any], unresolved: list[dict[str, Any]]) -> bool:
+_KIND_TO_UNRESOLVED = {
+    "db_accesses": "db_access",
+    "config_reads": "config_read",
+    "outbound_calls": "outbound_call",
+    "log_writes": "log_write",
+}
+
+
+def _has_unresolved(kind: str, gold: dict[str, Any], unresolved: list[dict[str, Any]]) -> bool:
     g_file = gold.get("file")
     g_line = int(gold.get("line", 0))
+    u_kind = _KIND_TO_UNRESOLVED.get(kind)
     return any(
-        u.get("file") == g_file and abs(int(u.get("line", 0)) - g_line) <= 2 for u in unresolved
+        u.get("file") == g_file
+        and abs(int(u.get("line", 0)) - g_line) <= 2
+        and (u_kind is None or u.get("kind") == u_kind)
+        for u in unresolved
     )
 
 
@@ -151,7 +163,7 @@ def score_reports(
         matched = matched_golds_by_kind.get(kind, set())
         total_gold += len(golds)
         for idx, g in enumerate(golds):
-            if idx not in matched and not _has_unresolved(g, unres):
+            if idx not in matched and not _has_unresolved(kind, g, unres):
                 total_silent += 1
     results["silent_miss"] = {
         "missed": total_silent,

@@ -10,10 +10,10 @@ from codefacts.analyzer import AnalyzerContext, FileFacts
 from codefacts.languages.python.ast_utils import PY_LANGUAGE, parse_imports
 from codefacts.languages.python.client_specs import register_builtin_sdks
 from codefacts.languages.python.config_extractor import extract_config_reads
-from codefacts.languages.python.db_extractor import extract_db_accesses
-from codefacts.languages.python.index import RepoIndex, build_repo_index
+from codefacts.languages.python.db import extract_db_accesses
+from codefacts.languages.python.indexing import RepoIndex, build_repo_index
 from codefacts.languages.python.log_extractor import extract_logs
-from codefacts.languages.python.outbound_extractor import extract_outbound_calls
+from codefacts.languages.python.outbound import extract_outbound_calls
 
 
 class PythonAnalyzer:
