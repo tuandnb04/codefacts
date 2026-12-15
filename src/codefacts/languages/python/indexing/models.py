@@ -17,12 +17,12 @@ class DjangoModelInfo:
     table: str
     abstract: bool = False
     pk_column: str = "id"
-    fields: set[str] = field(default_factory=set)
-    fk_columns: dict[str, str] = field(default_factory=dict)
-    fk_targets: dict[str, str] = field(default_factory=dict)
-    m2m_targets: dict[str, str] = field(default_factory=dict)
-    custom_managers: set[str] = field(default_factory=set)
-    bases: list[str] = field(default_factory=list)
+    fields: set[str] = field(default_factory=lambda: set[str]())
+    fk_columns: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    fk_targets: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    m2m_targets: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    custom_managers: set[str] = field(default_factory=lambda: set[str]())
+    bases: list[str] = field(default_factory=lambda: list[str]())
 
 
 @dataclass
@@ -30,9 +30,9 @@ class SqlAlchemyModelInfo:
     name: str
     table: str
     pk_column: str = "id"
-    columns: set[str] = field(default_factory=set)
-    relationships: dict[str, str] = field(default_factory=dict)
-    fk_columns: dict[str, str] = field(default_factory=dict)
+    columns: set[str] = field(default_factory=lambda: set[str]())
+    relationships: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    fk_columns: dict[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 @dataclass(frozen=True)
@@ -79,34 +79,70 @@ class LogFieldTemplate:
 class RepoIndex:
     """Repository-wide index built in Pass 1 without executing repo code."""
 
-    django_models: dict[str, DjangoModelInfo] = field(default_factory=dict)
-    sa_models: dict[str, SqlAlchemyModelInfo] = field(default_factory=dict)
-    reverse_relations: dict[tuple[str, str], str] = field(default_factory=dict)
-    queryset_models: dict[str, str] = field(default_factory=dict)
-    django_write_methods: dict[str, set[str]] = field(default_factory=dict)
-    config_names: set[str] = field(default_factory=set)
-    env_wrappers: dict[str, EnvWrapperSpec] = field(default_factory=dict)
-    http_client_symbols: set[str] = field(default_factory=set)
-    sdk_factories: dict[str, SdkFactorySpec] = field(default_factory=dict)
-    dispatch_wrappers: dict[str, DispatchWrapperSpec] = field(default_factory=dict)
-    dispatch_wrapper_names: set[str] = field(default_factory=set)
-    http_wrappers: dict[str, HttpWrapperSpec] = field(default_factory=dict)
-    class_http_wrappers: dict[tuple[str, str], HttpWrapperSpec] = field(default_factory=dict)
-    class_http_clients: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
-    enum_values: dict[tuple[str, str], str] = field(default_factory=dict)
-    log_helpers: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
-    class_extra_fields: dict[str, list[LogFieldTemplate]] = field(default_factory=dict)
-    class_attr_types: dict[tuple[str, str], str] = field(default_factory=dict)
-    class_string_attrs: dict[tuple[str, str], str] = field(default_factory=dict)
-    fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
-    sql_builders: dict[str, str] = field(default_factory=dict)
-    qs_factories: dict[str, str] = field(default_factory=dict)
-    class_qs_factories: dict[tuple[str, str], str] = field(default_factory=dict)
-    class_model_bindings: dict[str, list[str]] = field(default_factory=dict)
-    formatter_classes: set[str] = field(default_factory=set)
-    module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
-    global_constants: dict[str, str] = field(default_factory=dict)
-    imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
+    django_models: dict[str, DjangoModelInfo] = field(
+        default_factory=lambda: dict[str, DjangoModelInfo]()
+    )
+    sa_models: dict[str, SqlAlchemyModelInfo] = field(
+        default_factory=lambda: dict[str, SqlAlchemyModelInfo]()
+    )
+    reverse_relations: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    queryset_models: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    django_write_methods: dict[str, set[str]] = field(default_factory=lambda: dict[str, set[str]]())
+    config_names: set[str] = field(default_factory=lambda: set[str]())
+    env_wrappers: dict[str, EnvWrapperSpec] = field(
+        default_factory=lambda: dict[str, EnvWrapperSpec]()
+    )
+    http_client_symbols: set[str] = field(default_factory=lambda: set[str]())
+    sdk_factories: dict[str, SdkFactorySpec] = field(
+        default_factory=lambda: dict[str, SdkFactorySpec]()
+    )
+    dispatch_wrappers: dict[str, DispatchWrapperSpec] = field(
+        default_factory=lambda: dict[str, DispatchWrapperSpec]()
+    )
+    dispatch_wrapper_names: set[str] = field(default_factory=lambda: set[str]())
+    http_wrappers: dict[str, HttpWrapperSpec] = field(
+        default_factory=lambda: dict[str, HttpWrapperSpec]()
+    )
+    class_http_wrappers: dict[tuple[str, str], HttpWrapperSpec] = field(
+        default_factory=lambda: dict[tuple[str, str], HttpWrapperSpec]()
+    )
+    class_http_clients: dict[tuple[str, str], tuple[str, str]] = field(
+        default_factory=lambda: dict[tuple[str, str], tuple[str, str]]()
+    )
+    enum_values: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    log_helpers: dict[str, list[LogFieldTemplate]] = field(
+        default_factory=lambda: dict[str, list[LogFieldTemplate]]()
+    )
+    class_extra_fields: dict[str, list[LogFieldTemplate]] = field(
+        default_factory=lambda: dict[str, list[LogFieldTemplate]]()
+    )
+    class_attr_types: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    class_string_attrs: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=lambda: dict[tuple[str, str, str], tuple[str, str]]()
+    )
+    sql_builders: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    qs_factories: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    class_qs_factories: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    class_model_bindings: dict[str, list[str]] = field(
+        default_factory=lambda: dict[str, list[str]]()
+    )
+    formatter_classes: set[str] = field(default_factory=lambda: set[str]())
+    module_constants: dict[tuple[str, str], str] = field(
+        default_factory=lambda: dict[tuple[str, str], str]()
+    )
+    global_constants: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    imports_by_file: dict[str, ImportMap] = field(default_factory=lambda: dict[str, ImportMap]())
     sa_default_schema: str = ""
 
     def resolve_table(

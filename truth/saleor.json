@@ -748,7 +748,7 @@
     "saleor/graphql/payment/mutations/payment/payment_void.py": "sha256:ff459b236d075c00ce64ccdac589f168f5409b10737314f819e9c652a100ee17",
     "saleor/graphql/payment/mutations/stored_payment_methods/__init__.py": "sha256:7b75fbe27b29eac98521347b82f307e0a9234186e46a4274b536723dc5f6978b",
     "saleor/graphql/payment/mutations/stored_payment_methods/payment_gateway_initialize_tokenization.py": "sha256:75f342bd8f1cf362629967dcd9b7c46a0dea934b84daea8c4a4f3cbf4e6da235",
-    "saleor/graphql/payment/mutations/stored_payment_methods/payment_method_intialize_tokenization.py": "sha256:9ee81f9cc6ecf93840f6be4355a547e858c285ebc4918bfd1ec2740aaf3896a7",
+    "saleor/graphql/payment/mutations/stored_payment_methods/payment_method_initialize_tokenization.py": "sha256:9ee81f9cc6ecf93840f6be4355a547e858c285ebc4918bfd1ec2740aaf3896a7",
     "saleor/graphql/payment/mutations/stored_payment_methods/payment_method_process_tokenization.py": "sha256:b62d95e8c4fc3b6eb2369a68e5dab5717d1b60207a97ffb63433ec7ac3e944e8",
     "saleor/graphql/payment/mutations/stored_payment_methods/payment_method_request_delete.py": "sha256:ae609b90e3dfa0086dc421c4270cee4e4bb6fff32aeb9ef9891ce03a96be42d0",
     "saleor/graphql/payment/mutations/stored_payment_methods/utils.py": "sha256:2899869e64f0dbc58ca64f29fec0f4f98d356614a8574cc5dde6ffa8d6f8d332",

@@ -8,18 +8,13 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import codefacts.languages  # noqa: F401  # registers built-in language analyzers
-from codefacts.analyzer import (
-    AnalyzerContext,
-    compute_analyzer_version,
-    merge_into_report,
-)
+from codefacts.analyzer import AnalyzerContext, compute_analyzer_version, merge_into_report
 from codefacts.registry import get_analyzers
 from codefacts.scanner import collect_files, load_tables
 from codefacts.schema import CodeFactsReport
-from codefacts.scorer import _match_fact, score_reports
+from codefacts.scorer import score_reports
 
-__all__ = ["_match_fact", "build_parser", "main", "score_reports"]
+__all__ = ["build_parser", "main", "score_reports"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,7 +72,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         files = collect_files(args.dir)
         ctx = AnalyzerContext(root=args.dir, tables=load_tables(args.tables))
         analyzers = get_analyzers()
-        active_suffixes = frozenset().union(*(a.suffixes for a in analyzers))
+        active_suffixes: frozenset[str] = frozenset(
+            suffix for analyzer in analyzers for suffix in analyzer.suffixes
+        )
         report = CodeFactsReport(
             analyzer_version=compute_analyzer_version(rules_blob=_load_rules_blob()),
             complete=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import yaml
 
@@ -34,16 +35,17 @@ class ConfigFileAnalyzer:
             return
         if not isinstance(data, dict):
             return
-        formatters = data.get("formatters")
+        data = cast(dict[str, object], data)
+        formatters: object = data.get("formatters")
         if not isinstance(formatters, dict) and isinstance(data.get("logging"), dict):
-            formatters = data["logging"].get("formatters")
+            formatters = cast(dict[str, object], data["logging"]).get("formatters")
         if not isinstance(formatters, dict):
             return
         lines = text.splitlines()
-        for fmt_cfg in formatters.values():
+        for fmt_cfg in cast(dict[str, object], formatters).values():
             if not isinstance(fmt_cfg, dict):
                 continue
-            fmt = fmt_cfg.get("format")
+            fmt = cast(dict[str, object], fmt_cfg).get("format")
             if isinstance(fmt, str) and fmt.strip():
                 line_no = self._find_line(lines, fmt)
                 facts.log_formats.append(LogFormat(file=rel_path, line=line_no, format=fmt))

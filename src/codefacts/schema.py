@@ -14,9 +14,9 @@ class DbAccess:
     function: str
     op: str  # "read" | "write"
     table: str
-    filter_columns: list[str] = field(default_factory=list)
-    join_columns: list[str] = field(default_factory=list)
-    conditions: list[str] = field(default_factory=list)
+    filter_columns: list[str] = field(default_factory=lambda: list[str]())
+    join_columns: list[str] = field(default_factory=lambda: list[str]())
+    conditions: list[str] = field(default_factory=lambda: list[str]())
     found_by: str = "rule"
 
     def __post_init__(self) -> None:
@@ -40,7 +40,7 @@ class LogWrite:
     file: str
     line: int
     function: str
-    fields: list[LogField] = field(default_factory=list)
+    fields: list[LogField] = field(default_factory=lambda: list[LogField]())
     found_by: str = "rule"
 
     def to_dict(self) -> dict[str, Any]:
@@ -116,13 +116,13 @@ def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class CodeFactsReport:
     analyzer_version: str
     complete: bool = True
-    files: dict[str, str] = field(default_factory=dict)
-    db_accesses: list[DbAccess] = field(default_factory=list)
-    log_writes: list[LogWrite] = field(default_factory=list)
-    log_formats: list[LogFormat] = field(default_factory=list)
-    config_reads: list[ConfigRead] = field(default_factory=list)
-    outbound_calls: list[OutboundCall] = field(default_factory=list)
-    unresolved: list[UnresolvedItem] = field(default_factory=list)
+    files: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    db_accesses: list[DbAccess] = field(default_factory=lambda: list[DbAccess]())
+    log_writes: list[LogWrite] = field(default_factory=lambda: list[LogWrite]())
+    log_formats: list[LogFormat] = field(default_factory=lambda: list[LogFormat]())
+    config_reads: list[ConfigRead] = field(default_factory=lambda: list[ConfigRead]())
+    outbound_calls: list[OutboundCall] = field(default_factory=lambda: list[OutboundCall]())
+    unresolved: list[UnresolvedItem] = field(default_factory=lambda: list[UnresolvedItem]())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,3 +139,108 @@ class CodeFactsReport:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: object) -> CodeFactsReport:
+        """Rebuild a CodeFactsReport from a saved facts.json dict (reverse of to_dict)."""
+        # Python does not enforce type hints at runtime: fail fast with TypeError on bad JSON
+        # (e.g. "[]" or {"analyzer_version": 123}) so load_previous_cache() can discard it.
+        if not isinstance(data, dict):
+            raise TypeError("Report data must be a mapping")
+        from typing import cast
+
+        # Narrow the runtime mapping so comprehensions below have known item types.
+        data = cast(dict[str, Any], data)
+        analyzer_version = cast(object, data["analyzer_version"])
+        if not isinstance(analyzer_version, str):
+            raise TypeError("analyzer_version must be a string")
+        complete = cast(dict[str, object], data).get("complete", True)
+        if not isinstance(complete, bool):
+            raise TypeError("complete must be a boolean")
+        raw_files = cast(dict[str, object], data).get("files", {})
+        if not isinstance(raw_files, dict) or not all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in cast(dict[object, object], raw_files).items()
+        ):
+            raise TypeError("files must be a mapping of str to str")
+        validated_files = cast(dict[str, str], raw_files)
+        # Required fields use x["..."] (raises KeyError on corrupt cache); optional ones use .get().
+        # dict()/list() make defensive copies; DbAccess.__post_init__ re-sorts/dedups columns.
+        return cls(
+            analyzer_version=analyzer_version,
+            complete=complete,
+            files=dict(validated_files),
+            db_accesses=[
+                DbAccess(
+                    file=x["file"],
+                    line=x["line"],
+                    function=x["function"],
+                    op=x["op"],
+                    table=x["table"],
+                    filter_columns=list(x.get("filter_columns", [])),
+                    join_columns=list(x.get("join_columns", [])),
+                    conditions=list(x.get("conditions", [])),
+                    found_by=x.get("found_by", "rule"),
+                )
+                for x in data.get("db_accesses", [])
+            ],
+            log_writes=[
+                LogWrite(
+                    file=x["file"],
+                    line=x["line"],
+                    function=x["function"],
+                    fields=[
+                        LogField(
+                            name=f["name"],
+                            # JSON uses "from", which is a Python keyword (mapped to from_).
+                            from_=f.get("from", f.get("from_", "")),
+                        )
+                        for f in x.get("fields", [])
+                    ],
+                    found_by=x.get("found_by", "rule"),
+                )
+                for x in data.get("log_writes", [])
+            ],
+            log_formats=[
+                LogFormat(
+                    file=x["file"],
+                    line=x["line"],
+                    format=x["format"],
+                )
+                for x in data.get("log_formats", [])
+            ],
+            config_reads=[
+                ConfigRead(
+                    file=x["file"],
+                    line=x["line"],
+                    name=x["name"],
+                    variable=x["variable"],
+                    required=x["required"],
+                    default=x.get("default", ""),
+                    found_by=x.get("found_by", "rule"),
+                )
+                for x in data.get("config_reads", [])
+            ],
+            outbound_calls=[
+                OutboundCall(
+                    file=x["file"],
+                    line=x["line"],
+                    function=x["function"],
+                    protocol=x["protocol"],
+                    method=x["method"],
+                    base=x["base"],
+                    path=x["path"],
+                    found_by=x.get("found_by", "rule"),
+                )
+                for x in data.get("outbound_calls", [])
+            ],
+            unresolved=[
+                UnresolvedItem(
+                    file=x["file"],
+                    line=x["line"],
+                    kind=x["kind"],
+                    reason=x["reason"],
+                )
+                for x in data.get("unresolved", [])
+            ],
+        )

@@ -100,8 +100,6 @@ def extract_sql(
                 )
             )
             return
-    if parsed is None:
-        return
 
     op = (
         "read"
@@ -159,10 +157,11 @@ def extract_sql(
                     )
                     if resolved:
                         local_tbls.append(resolved)
-            for jn in parent.args.get("joins") or []:
-                if isinstance(jn.this, sql_exp.Table) and jn.this.name not in cte_names:
-                    resolved = alias_to_table.get(jn.this.alias_or_name) or alias_to_table.get(
-                        jn.this.name
+            for jn in parent.args.get("joins") or []:  # pyright: ignore[reportUnknownVariableType]
+                join_this: object = jn.args.get("this", None)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+                if isinstance(join_this, sql_exp.Table) and join_this.name not in cte_names:
+                    resolved = alias_to_table.get(join_this.alias_or_name) or alias_to_table.get(
+                        join_this.name
                     )
                     if resolved:
                         local_tbls.append(resolved)
@@ -177,7 +176,7 @@ def extract_sql(
                     per_tbl_fc[target_t].append(col.name)
         for eq in where.find_all(sql_exp.EQ):
             col_exp: sql_exp.Column | None = None
-            lit_exp: sql_exp.Expression | None = None
+            lit_exp: sql_exp.Literal | sql_exp.Boolean | None = None
             if isinstance(eq.left, sql_exp.Column) and isinstance(
                 eq.right, (sql_exp.Literal, sql_exp.Boolean)
             ):
@@ -207,9 +206,10 @@ def extract_sql(
         using_exprs = jn.args.get("using")
         if isinstance(using_exprs, list):
             jn_tbl = ""
-            if isinstance(jn.this, sql_exp.Table) and jn.this.name not in cte_names:
-                jn_tbl = alias_to_table.get(jn.this.alias_or_name) or alias_to_table.get(
-                    jn.this.name, ""
+            join_this: object = jn.args.get("this", None)
+            if isinstance(join_this, sql_exp.Table) and join_this.name not in cte_names:
+                jn_tbl = alias_to_table.get(join_this.alias_or_name) or alias_to_table.get(
+                    join_this.name, ""
                 )
             from_tbl = single_tbl
             if not from_tbl and isinstance(jn.parent, sql_exp.Select):
@@ -220,7 +220,9 @@ def extract_sql(
                     from_tbl = alias_to_table.get(from_arg.alias_or_name) or alias_to_table.get(
                         from_arg.name, ""
                     )
-            for u_exp in using_exprs:
+            for u_exp in using_exprs:  # pyright: ignore[reportUnknownVariableType]
+                if not isinstance(u_exp, sql_exp.Identifier):
+                    continue
                 u_name = u_exp.name
                 if u_name:
                     if jn_tbl and jn_tbl in per_tbl_jc:

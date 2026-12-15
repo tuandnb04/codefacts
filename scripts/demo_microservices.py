@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -65,22 +65,28 @@ def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]]
         for doc in yaml.safe_load_all(text):
             if not isinstance(doc, dict):
                 continue
-            kind = doc.get("kind")
-            meta = doc.get("metadata") or {}
-            name = str(meta.get("name", ""))
+            kind = str(doc.get("kind", ""))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            meta = doc.get("metadata") or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            name = str(meta.get("name", ""))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
             if kind == "Service" and name:
                 k8s_services.add(name)
             elif kind == "Deployment" and name:
                 env_map: dict[str, str] = {}
-                containers = (
-                    ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
-                ).get("containers") or []
+                spec: Any = doc.get("spec")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                template: Any = spec.get("template") if isinstance(spec, dict) else {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                pod_spec: Any = template.get("spec") if isinstance(template, dict) else {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                containers: list[Any] = []
+                if isinstance(pod_spec, dict):
+                    raw_containers: Any = pod_spec.get("containers")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                    if isinstance(raw_containers, list):
+                        containers = cast(list[Any], raw_containers)
                 for c in containers:
                     if not isinstance(c, dict):
                         continue
-                    for item in c.get("env") or []:
+                    env_items = cast(list[Any], cast(dict[str, Any], c).get("env") or [])
+                    for item in env_items:
                         if isinstance(item, dict) and "name" in item and "value" in item:
-                            env_map[str(item["name"])] = str(item["value"])
+                            env_map[str(item["name"])] = str(item["value"])  # pyright: ignore[reportUnknownArgumentType]
                 dep_env[name] = env_map
     return dep_env, k8s_services
 

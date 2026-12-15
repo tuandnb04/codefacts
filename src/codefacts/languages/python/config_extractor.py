@@ -54,9 +54,9 @@ _MOUNTED_PATH_PREFIXES = (
 
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
-    cur: Node | None = node
+    cur = node
     for _ in range(10):
-        parent = cur.parent if cur is not None else None
+        parent = cur.parent
         if parent is None:
             break
         if parent.type == "assignment":
@@ -178,9 +178,10 @@ def _extract_pydantic_settings(
             continue
         env_prefix = ""
         for stmt in body.named_children:
-            if stmt.type == "class_definition" and node_text(
-                stmt.child_by_field_name("name"), src
-            ) == "Config":
+            if (
+                stmt.type == "class_definition"
+                and node_text(stmt.child_by_field_name("name"), src) == "Config"
+            ):
                 config_body = stmt.child_by_field_name("body")
                 if config_body is not None:
                     for config_stmt in config_body.named_children:

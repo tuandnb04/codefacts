@@ -20,7 +20,8 @@ TRUTH_DIR = ROOT / "truth"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.demo_microservices import PYTHON_EXPECTED_EDGES, build_service_graph  # noqa: E402
+from scripts.demo_microservices import PYTHON_EXPECTED_EDGES  # noqa: E402
+from scripts.demo_microservices import build_service_graph
 
 
 def _filter_report(data: dict[str, Any], pred: Any) -> dict[str, Any]:
@@ -91,23 +92,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         dp_facts = json.loads((out_dir / "dispatch.1.json").read_text(encoding="utf-8"))
         dp_truth = json.loads((TRUTH_DIR / "dispatch.json").read_text(encoding="utf-8"))
+
+        def _dp_scope(k: str, x: dict[str, Any]) -> bool:
+            return k != "outbound_calls" or str(x.get("file", "")).startswith(
+                "src/dispatch/plugins/"
+            )
+
         dp_scoped = score_reports(
-            _filter_report(
-                dp_facts,
-                lambda k, x: (
-                    True
-                    if k != "outbound_calls"
-                    else str(x.get("file", "")).startswith("src/dispatch/plugins/")
-                ),
-            ),
-            _filter_report(
-                dp_truth,
-                lambda k, x: (
-                    True
-                    if k != "outbound_calls"
-                    else str(x.get("file", "")).startswith("src/dispatch/plugins/")
-                ),
-            ),
+            _filter_report(dp_facts, _dp_scope),
+            _filter_report(dp_truth, _dp_scope),
         )
 
         # 3. microservices-demo (Python services)
@@ -121,9 +114,14 @@ def main(argv: list[str] | None = None) -> int:
             "src/shoppingassistantservice/",
             "src/loadgenerator/",
         )
+
+        def _is_python_fact(k: str, x: dict[str, Any]) -> bool:
+            del k
+            return str(x.get("file", "")).startswith(py_dirs)
+
         ms_py = score_reports(
-            _filter_report(ms_facts, lambda _k, x: str(x.get("file", "")).startswith(py_dirs)),
-            _filter_report(ms_truth, lambda _k, x: str(x.get("file", "")).startswith(py_dirs)),
+            _filter_report(ms_facts, _is_python_fact),
+            _filter_report(ms_truth, _is_python_fact),
         )
         ms_edges = build_service_graph(
             ms_facts, ms_dir / "kubernetes-manifests", languages="python"

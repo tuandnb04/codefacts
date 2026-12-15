@@ -22,10 +22,15 @@ from codefacts.schema import (
 # Pluggable LLM callback: complete(system_prompt, user_prompt) -> response_text
 CompleteFn = Callable[[str, str], str]
 
-try:
-    PKG_VERSION = importlib.metadata.version("codefacts")
-except importlib.metadata.PackageNotFoundError:
-    PKG_VERSION = "0.1.0"
+
+def _get_pkg_version() -> str:
+    try:
+        return importlib.metadata.version("codefacts")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
+PKG_VERSION = _get_pkg_version()
 
 
 def compute_analyzer_version(
@@ -43,18 +48,18 @@ def compute_analyzer_version(
 @dataclass
 class AnalyzerContext:
     root: Path
-    tables: list[str] = field(default_factory=list)
+    tables: list[str] = field(default_factory=lambda: list[str]())
     llm_complete: CompleteFn | None = None
 
 
 @dataclass
 class FileFacts:
-    db_accesses: list[DbAccess] = field(default_factory=list)
-    log_writes: list[LogWrite] = field(default_factory=list)
-    log_formats: list[LogFormat] = field(default_factory=list)
-    config_reads: list[ConfigRead] = field(default_factory=list)
-    outbound_calls: list[OutboundCall] = field(default_factory=list)
-    unresolved: list[UnresolvedItem] = field(default_factory=list)
+    db_accesses: list[DbAccess] = field(default_factory=lambda: list[DbAccess]())
+    log_writes: list[LogWrite] = field(default_factory=lambda: list[LogWrite]())
+    log_formats: list[LogFormat] = field(default_factory=lambda: list[LogFormat]())
+    config_reads: list[ConfigRead] = field(default_factory=lambda: list[ConfigRead]())
+    outbound_calls: list[OutboundCall] = field(default_factory=lambda: list[OutboundCall]())
+    unresolved: list[UnresolvedItem] = field(default_factory=lambda: list[UnresolvedItem]())
 
 
 class LanguageAnalyzer(Protocol):

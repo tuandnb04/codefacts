@@ -24,7 +24,7 @@ class SdkSpec:
     )
     class_suffixes: tuple[str, ...] = ()
     url_constants: tuple[tuple[str, str], ...] = ()
-    allow_methods: frozenset[str] = field(default_factory=frozenset)
+    allow_methods: frozenset[str] = field(default_factory=lambda: frozenset[str]())
     deny_methods: frozenset[str] = field(
         default_factory=lambda: frozenset(
             {

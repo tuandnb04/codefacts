@@ -23,12 +23,18 @@ from codefacts.registry import SdkSpec
 
 @dataclass
 class ScopeBindings:
-    sdk_vars: dict[str, tuple[str, str]] = field(default_factory=dict)
-    grpc_stubs: dict[str, tuple[str, str]] = field(default_factory=dict)
-    local_http_clients: dict[str, tuple[str, str]] = field(default_factory=dict)
-    redis_vars: dict[str, str] = field(default_factory=dict)
-    kafka_vars: dict[str, str] = field(default_factory=dict)
-    amqp_vars: dict[str, str] = field(default_factory=dict)
+    sdk_vars: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: dict[str, tuple[str, str]]()
+    )
+    grpc_stubs: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: dict[str, tuple[str, str]]()
+    )
+    local_http_clients: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: dict[str, tuple[str, str]]()
+    )
+    redis_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    kafka_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    amqp_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
@@ -163,8 +169,7 @@ def bind_scope_vars(
                             if (
                                 (tname == "Session" and imap.has_package("requests"))
                                 or (
-                                    tname in ("Client", "AsyncClient")
-                                    and imap.has_package("httpx")
+                                    tname in ("Client", "AsyncClient") and imap.has_package("httpx")
                                 )
                                 or (tname == "ClientSession" and imap.has_package("aiohttp"))
                                 or (tname == "PoolManager" and imap.has_package("urllib3"))
@@ -262,9 +267,7 @@ def bind_scope_vars(
             or callee_short in ("Redis", "StrictRedis")
         ):
             base_node = (
-                pos_args[0]
-                if pos_args
-                else (right_kwargs.get("url") or right_kwargs.get("host"))
+                pos_args[0] if pos_args else (right_kwargs.get("url") or right_kwargs.get("host"))
             )
             redis_vars[target_name] = _extract_config_base_from_node(
                 base_node, src, config_names, consts, sdk_url_consts
@@ -276,9 +279,7 @@ def bind_scope_vars(
             or imap.has_package("confluent_kafka")
             or imap.has_package("aiokafka")
         ) and callee_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
-            base_node = right_kwargs.get("bootstrap_servers") or (
-                pos_args[0] if pos_args else None
-            )
+            base_node = right_kwargs.get("bootstrap_servers") or (pos_args[0] if pos_args else None)
             kafka_vars[target_name] = _extract_config_base_from_node(
                 base_node, src, config_names, consts, sdk_url_consts
             )
@@ -341,9 +342,9 @@ def bind_scope_vars(
         if fn_call is not None and fn_call.type == "attribute":
             root_expr, root_steps = unwind_call_chain(right, src)
             if root_expr.type == "call":
-                root_fn_name = node_text(
-                    root_expr.child_by_field_name("function"), src
-                ).split(".")[-1]
+                root_fn_name = node_text(root_expr.child_by_field_name("function"), src).split(".")[
+                    -1
+                ]
                 if root_fn_name in index.sdk_factories:
                     factory_spec = index.sdk_factories[root_fn_name]
                     root_pos_args, _ = call_args(root_expr)

@@ -29,11 +29,11 @@ def test_unimplemented_cli_flags_return_exit_2(tmp_path: Path) -> None:
 
 
 def test_scorer_checks_unresolved_kind() -> None:
-    pred = {"unresolved": [{"file": "a.py", "line": 10, "kind": "db_access", "reason": "x"}]}
-    gold = {
-        "outbound_calls": [
-            {"file": "a.py", "line": 10, "function": "f", "protocol": "http"}
-        ]
+    pred: dict[str, list[dict[str, object]]] = {
+        "unresolved": [{"file": "a.py", "line": 10, "kind": "db_access", "reason": "x"}]
+    }
+    gold: dict[str, list[dict[str, object]]] = {
+        "outbound_calls": [{"file": "a.py", "line": 10, "function": "f", "protocol": "http"}]
     }
     sc = score_reports(pred, gold)
     assert sc["silent_miss"]["missed"] == 1

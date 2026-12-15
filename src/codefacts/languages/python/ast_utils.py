@@ -194,10 +194,10 @@ def eval_string_expr(
 @dataclass
 class ImportMap:
     symbols: dict[str, tuple[str, str]] = field(
-        default_factory=dict
+        default_factory=lambda: {}
     )  # local -> (module, orig_name)
-    all_modules: set[str] = field(default_factory=set)
-    _pkg_prefixes: set[str] = field(default_factory=set)
+    all_modules: set[str] = field(default_factory=set[str])
+    _pkg_prefixes: set[str] = field(default_factory=set[str])
 
     def _add_pkg(self, pkg: str) -> None:
         if not pkg:
@@ -319,13 +319,13 @@ def clean_type_annotation(text: str) -> str:
 class FunctionScope:
     """Per-function (or module) local variable, parameter type, and constant tracking."""
 
-    param_types: dict[str, str] = field(default_factory=dict)
-    var_exprs: dict[str, list[Node]] = field(default_factory=dict)
-    var_strings: dict[str, str] = field(default_factory=dict)
-    for_iterables: dict[str, Node] = field(default_factory=dict)
-    with_exprs: dict[str, Node] = field(default_factory=dict)
-    list_strings: dict[str, list[str]] = field(default_factory=dict)
-    except_types: dict[str, str] = field(default_factory=dict)
+    param_types: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    var_exprs: dict[str, list[Node]] = field(default_factory=lambda: dict[str, list[Node]]())
+    var_strings: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    for_iterables: dict[str, Node] = field(default_factory=lambda: dict[str, Node]())
+    with_exprs: dict[str, Node] = field(default_factory=lambda: dict[str, Node]())
+    list_strings: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
+    except_types: dict[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 def _extract_str_list(node: Node, src: bytes, lookup: Mapping[str, str]) -> list[str]:

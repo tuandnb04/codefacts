@@ -48,7 +48,7 @@ def process_order(order_id: int, dynamic_url: str) -> None:
 
 
 def test_score_reports_self_match() -> None:
-    sample = {
+    sample: dict[str, list[dict[str, object]]] = {
         "db_accesses": [{"file": "a.py", "line": 10, "function": "f", "table": "t", "op": "read"}],
         "config_reads": [{"file": "a.py", "line": 5, "variable": "V"}],
         "outbound_calls": [
