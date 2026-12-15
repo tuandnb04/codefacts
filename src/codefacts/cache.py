@@ -23,16 +23,13 @@ def load_previous_cache(
     expected_version: str,
 ) -> CodeFactsReport | None:
     """Load previous facts.json; return None if missing, corrupt, incomplete, or stale."""
-    # First run or missing file: skip cache and run a full analysis.
     if previous_path is None or not previous_path.is_file():
         return None
-    # Broken JSON or wrong schema must not crash the CLI; fall back to a fresh run.
     try:
         raw = json.loads(previous_path.read_text(encoding="utf-8"))
         report = CodeFactsReport.from_dict(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
-    # Invalidate the entire cache if the old run was incomplete or rules/prompt changed.
     if not report.complete or report.analyzer_version != expected_version:
         return None
     return report
@@ -46,15 +43,12 @@ def partition_files(
     if previous is None:
         return list(files), set()
     changed: list[FileEntry] = []
-    # Stored as a set for O(1) lookup when filtering thousands of facts in reuse_cached_facts().
     unchanged: set[str] = set()
     # Iterating over current `files` naturally drops deleted files from both outputs.
     for rel, abs_path, digest in files:
         if previous.files.get(rel) == digest:
-            # Same sha256 -> skip re-extraction and reuse old facts.
             unchanged.add(rel)
         else:
-            # Different sha256 (edited) or missing from previous.files (new) -> re-analyze.
             changed.append((rel, abs_path, digest))
     return changed, unchanged
 
@@ -66,8 +60,6 @@ def reuse_cached_facts(
     """Extract facts belonging to unchanged_files from a previous report."""
     if not unchanged_files:
         return FileFacts()
-    # Keeping only x.file in unchanged_files discards stale facts from edited/deleted files.
-    # Returning FileFacts lets the pipeline pass it straight into merge_into_report().
     return FileFacts(
         db_accesses=[x for x in previous.db_accesses if x.file in unchanged_files],
         log_writes=[x for x in previous.log_writes if x.file in unchanged_files],

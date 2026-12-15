@@ -4,7 +4,7 @@ Adding a new programming language or outbound client SDK does not require editin
 
 ## Pipeline overview
 
-`scanner.py` walks the repository deterministically, skips test, vendor, build, and generated directories, and hashes each file with `sha256`. Language and config analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
+`scanner.py` walks the repository deterministically, skips test, vendor, build, and generated directories, and hashes each file with `sha256`. `pipeline.py` orchestrates Pass 1 (`index_repo`), incremental cache reuse (`cache.py`), Pass 2 (`extract_file`), and optional `--llm` resolution (`llm/resolver.py`). Language and config analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
 
 - `suffixes: frozenset[str]`
 - `index_repo(files, ctx) -> None` for repository-wide symbol, model, and wrapper indexing
@@ -40,7 +40,27 @@ class GoAnalyzer:
 from codefacts.languages.go import GoAnalyzer
 from codefacts.registry import register_analyzer
 
-register_analyzer(GoAnalyzer)
+
+def register_builtin_analyzers() -> None:
+    register_analyzer(PythonAnalyzer)
+    register_analyzer(ConfigFileAnalyzer)
+    register_analyzer(GoAnalyzer)
+```
+
+## Plugging in an LLM provider
+
+`codefacts` never hard-codes an LLM provider or makes direct network calls. Supply a `CompleteFn` (`Callable[[str, str], str]`) either via Python or via `CODEFACTS_LLM_HOOK`:
+
+```python
+from codefacts import extract_repo
+
+report = extract_repo(repo_path, llm_complete=my_complete_fn)
+```
+
+Or from the CLI:
+
+```bash
+CODEFACTS_LLM_HOOK=my_pkg.llm:complete codefacts extract ./repo --out facts.json --llm
 ```
 
 ## Adding an outbound client SDK

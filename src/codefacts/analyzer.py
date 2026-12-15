@@ -49,6 +49,7 @@ def compute_analyzer_version(
 class AnalyzerContext:
     root: Path
     tables: list[str] = field(default_factory=lambda: list[str]())
+    table_schemas: dict[str, set[str]] = field(default_factory=lambda: dict[str, set[str]]())
     llm_complete: CompleteFn | None = None
 
 

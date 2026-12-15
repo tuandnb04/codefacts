@@ -1,6 +1,6 @@
 # Known Limitations
 
-`codefacts` runs static analysis on source files without executing target code, importing project modules, or calling an LLM. The patterns below cannot be resolved statically and are recorded in `unresolved` or noted as known gaps.
+`codefacts` runs static analysis on source files without executing target code or importing project modules (with an optional `--llm` resolution step). The patterns below cannot be resolved statically and are recorded in `unresolved` or noted as known gaps.
 
 ## Dynamic table names from configuration
 
@@ -43,8 +43,14 @@ def count_rows(model_cls):
 
 Manual test scripts such as `microservices-demo/src/emailservice/email_client.py` and `src/recommendationservice/client.py` open gRPC channels to `localhost:8080` or `[::]:8080`. `codefacts` reports them as `grpc` `outbound_calls`, even though they are excluded from `truth/microservices-demo.json`.
 
+## Incremental cache (`--previous`)
+
+`--previous` skips Pass 2 extraction for files whose `sha256` digest is unchanged. If a callee or model definition changes in one file while an unchanged caller relies on it, run without `--previous` for a full re-extraction.
+
+## Optional `--llm` resolution
+
+`--llm` only resolves `unresolved` items with `kind` `"db_access"` or `"log_write"` and enriches missing `from` lineage on `log_writes`. Any table or column not present in `--tables` or indexed ORM schemas is discarded to prevent hallucinations.
+
 ## Not implemented yet
 
-- `--llm` resolution for `db_accesses` and `log_writes`
-- `--previous` incremental file-hash caching
-- Go and Java language analyzers
+- Go and Java language analyzers (M3)

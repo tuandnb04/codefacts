@@ -138,3 +138,27 @@ def test_yaml_and_dict_log_formats(tmp_path: Path) -> None:
     assert "%(levelname)s %(message)s" in fmts
     assert "%(levelname)s %(name)s %(message)s" in fmts
     assert "%(asctime)s %(message)s" in fmts
+
+
+def test_dynamic_extra_and_json_dumps_unresolved_and_plain_ignored(tmp_path: Path) -> None:
+    (tmp_path / "svc.py").write_text(
+        """import json
+import logging
+
+logger = logging.getLogger(__name__)
+
+def emit(dynamic_var: dict, payload: dict) -> None:
+    logger.info("plain")
+    logger.info("empty", extra={})
+    logger.info("none", extra=None)
+    logger.info("dyn_extra", extra=dynamic_var)
+    logger.info(json.dumps(payload))
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["log_writes"] == []
+    assert [u["kind"] for u in data["unresolved"]] == ["log_write", "log_write"]
+    assert [u["line"] for u in data["unresolved"]] == [10, 11]

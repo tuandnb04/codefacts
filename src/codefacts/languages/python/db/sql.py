@@ -206,7 +206,7 @@ def extract_sql(
         using_exprs = jn.args.get("using")
         if isinstance(using_exprs, list):
             jn_tbl = ""
-            join_this: object = jn.args.get("this", None)
+            join_this = jn.args.get("this", None)
             if isinstance(join_this, sql_exp.Table) and join_this.name not in cte_names:
                 jn_tbl = alias_to_table.get(join_this.alias_or_name) or alias_to_table.get(
                     join_this.name, ""

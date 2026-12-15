@@ -8,10 +8,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from codefacts.analyzer import AnalyzerContext, compute_analyzer_version, merge_into_report
-from codefacts.registry import get_analyzers
-from codefacts.scanner import collect_files, load_tables
-from codefacts.schema import CodeFactsReport
+from codefacts.analyzer import CompleteFn
+from codefacts.llm import load_complete_fn_hook
+from codefacts.pipeline import extract_repo, get_analyzer_version
 from codefacts.scorer import score_reports
 
 __all__ = ["build_parser", "main", "score_reports"]
@@ -37,55 +36,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_rules_blob() -> bytes:
-    pkg_dir = Path(__file__).parent
-    parts: list[bytes] = []
-    for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
-        if py_file.name == "scorer.py":
-            continue
-        rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
-        content = py_file.read_bytes().replace(b"\r\n", b"\n")
-        parts.append(rel + b"\0" + content + b"\0")
-    return b"".join(parts) if parts else b"m1-init"
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "version":
-        print(compute_analyzer_version(rules_blob=_load_rules_blob()))
+        print(get_analyzer_version())
         return 0
 
     if args.command == "extract":
+        llm_complete: CompleteFn | None = None
         if args.llm:
-            print(
-                "Error: --llm is not implemented yet.",
-                file=sys.stderr,
-            )
-            return 2
-        if args.previous is not None:
-            print(
-                "Error: --previous is not implemented yet.",
-                file=sys.stderr,
-            )
-            return 2
-        files = collect_files(args.dir)
-        ctx = AnalyzerContext(root=args.dir, tables=load_tables(args.tables))
-        analyzers = get_analyzers()
-        active_suffixes: frozenset[str] = frozenset(
-            suffix for analyzer in analyzers for suffix in analyzer.suffixes
+            try:
+                llm_complete = load_complete_fn_hook()
+            except (ImportError, AttributeError, TypeError, ValueError) as exc:
+                print(f"Error: failed to load CODEFACTS_LLM_HOOK: {exc}", file=sys.stderr)
+                return 2
+            if llm_complete is None:
+                print(
+                    "Error: --llm requires CODEFACTS_LLM_HOOK=module:callable.",
+                    file=sys.stderr,
+                )
+                return 2
+        report = extract_repo(
+            args.dir,
+            tables_path=args.tables,
+            previous_path=args.previous,
+            llm_complete=llm_complete,
         )
-        report = CodeFactsReport(
-            analyzer_version=compute_analyzer_version(rules_blob=_load_rules_blob()),
-            complete=True,
-            files={rel: digest for rel, p, digest in files if p.suffix in active_suffixes},
-        )
-        for analyzer in analyzers:
-            matched = [f for f in files if f[1].suffix in analyzer.suffixes]
-            analyzer.index_repo(matched, ctx)
-            for rel, abs_path, _ in matched:
-                facts = analyzer.extract_file(rel, abs_path, ctx)
-                merge_into_report(report, facts)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(report.to_json(), encoding="utf-8", newline="\n")
         return 0

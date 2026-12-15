@@ -31,6 +31,20 @@ class PythonAnalyzer:
         """Pass 1: index ORM models, schemas, wrappers, constants, and helpers."""
         self._trees.clear()
         self._index = build_repo_index(files, ctx, self._trees)
+        for dj in self._index.django_models.values():
+            if dj.abstract or not dj.table:
+                continue
+            cols = ctx.table_schemas.setdefault(dj.table, set())
+            cols.update(dj.fields)
+            if dj.pk_column:
+                cols.add(dj.pk_column)
+        for sa in self._index.sa_models.values():
+            if not sa.table:
+                continue
+            cols = ctx.table_schemas.setdefault(sa.table, set())
+            cols.update(sa.columns)
+            if sa.pk_column:
+                cols.add(sa.pk_column)
 
     def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:
         """Pass 2: extract all four fact types + unresolved items for a Python file."""
@@ -50,7 +64,7 @@ class PythonAnalyzer:
         outbound_calls, out_unres = extract_outbound_calls(
             rel_path, tree, src, imap, self._index, local_config_names
         )
-        log_writes, log_formats = extract_logs(rel_path, tree, src, self._index)
+        log_writes, log_formats, log_unres = extract_logs(rel_path, tree, src, self._index)
 
         return FileFacts(
             db_accesses=db_accesses,
@@ -58,5 +72,5 @@ class PythonAnalyzer:
             log_formats=log_formats,
             config_reads=config_reads,
             outbound_calls=outbound_calls,
-            unresolved=db_unres + out_unres,
+            unresolved=db_unres + out_unres + log_unres,
         )

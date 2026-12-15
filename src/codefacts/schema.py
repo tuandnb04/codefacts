@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 
 @dataclass(frozen=True)
@@ -24,15 +24,36 @@ class DbAccess:
         object.__setattr__(self, "join_columns", sorted(set(self.join_columns)))
         object.__setattr__(self, "conditions", sorted(set(self.conditions)))
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DbAccess:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            function=data["function"],
+            op=data["op"],
+            table=data["table"],
+            filter_columns=list(data.get("filter_columns", [])),
+            join_columns=list(data.get("join_columns", [])),
+            conditions=list(data.get("conditions", [])),
+            found_by=data.get("found_by", "rule"),
+        )
+
 
 @dataclass(frozen=True)
 class LogField:
     name: str
-    # 'from' is a Python keyword; mapped back to "from" in to_dict().
+    # 'from' is a Python keyword; serialized as "from".
     from_: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {"name": self.name, "from": self.from_}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LogField:
+        return cls(
+            name=data["name"],
+            from_=data.get("from", data.get("from_", "")),
+        )
 
 
 @dataclass(frozen=True)
@@ -52,12 +73,30 @@ class LogWrite:
             "found_by": self.found_by,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LogWrite:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            function=data["function"],
+            fields=[LogField.from_dict(f) for f in data.get("fields", [])],
+            found_by=data.get("found_by", "rule"),
+        )
+
 
 @dataclass(frozen=True)
 class LogFormat:
     file: str
     line: int
     format: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LogFormat:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            format=data["format"],
+        )
 
 
 @dataclass(frozen=True)
@@ -69,6 +108,18 @@ class ConfigRead:
     required: bool
     default: str = ""
     found_by: str = "rule"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ConfigRead:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            name=data["name"],
+            variable=data["variable"],
+            required=data["required"],
+            default=data.get("default", ""),
+            found_by=data.get("found_by", "rule"),
+        )
 
 
 @dataclass(frozen=True)
@@ -82,6 +133,19 @@ class OutboundCall:
     path: str
     found_by: str = "rule"
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> OutboundCall:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            function=data["function"],
+            protocol=data["protocol"],
+            method=data["method"],
+            base=data["base"],
+            path=data["path"],
+            found_by=data.get("found_by", "rule"),
+        )
+
 
 @dataclass(frozen=True)
 class UnresolvedItem:
@@ -90,13 +154,25 @@ class UnresolvedItem:
     kind: str
     reason: str
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> UnresolvedItem:
+        return cls(
+            file=data["file"],
+            line=data["line"],
+            kind=data["kind"],
+            reason=data["reason"],
+        )
+
+
+def _canonical_json(item: dict[str, Any]) -> str:
+    return json.dumps(item, sort_keys=True, ensure_ascii=False)
+
 
 def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
-    # Sort deterministically by (file, line), then serialized JSON to break ties.
     return (
         str(item.get("file", "")),
         int(item.get("line", 0)),
-        json.dumps(item, sort_keys=True, ensure_ascii=False),
+        _canonical_json(item),
     )
 
 
@@ -104,12 +180,23 @@ def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
     for item in items:
-        key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        key = _canonical_json(item)
         if key not in seen:
             seen.add(key)
             unique.append(item)
     unique.sort(key=_sort_key)
     return unique
+
+
+def _validate_files(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise TypeError("files must be a mapping of str to str")
+    out: dict[str, str] = {}
+    for k, v in cast(dict[object, object], raw).items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError("files must be a mapping of str to str")
+        out[k] = v
+    return out
 
 
 @dataclass
@@ -142,105 +229,42 @@ class CodeFactsReport:
 
     @classmethod
     def from_dict(cls, data: object) -> CodeFactsReport:
-        """Rebuild a CodeFactsReport from a saved facts.json dict (reverse of to_dict)."""
-        # Python does not enforce type hints at runtime: fail fast with TypeError on bad JSON
-        # (e.g. "[]" or {"analyzer_version": 123}) so load_previous_cache() can discard it.
+        """Rebuild a CodeFactsReport from a saved facts.json dict."""
         if not isinstance(data, dict):
             raise TypeError("Report data must be a mapping")
-        from typing import cast
 
-        # Narrow the runtime mapping so comprehensions below have known item types.
-        data = cast(dict[str, Any], data)
-        analyzer_version = cast(object, data["analyzer_version"])
+        analyzer_version = cast(dict[str, Any], data)["analyzer_version"]
         if not isinstance(analyzer_version, str):
             raise TypeError("analyzer_version must be a string")
-        complete = cast(dict[str, object], data).get("complete", True)
+
+        complete = cast(dict[str, Any], data).get("complete", True)
         if not isinstance(complete, bool):
             raise TypeError("complete must be a boolean")
-        raw_files = cast(dict[str, object], data).get("files", {})
-        if not isinstance(raw_files, dict) or not all(
-            isinstance(k, str) and isinstance(v, str)
-            for k, v in cast(dict[object, object], raw_files).items()
-        ):
-            raise TypeError("files must be a mapping of str to str")
-        validated_files = cast(dict[str, str], raw_files)
-        # Required fields use x["..."] (raises KeyError on corrupt cache); optional ones use .get().
-        # dict()/list() make defensive copies; DbAccess.__post_init__ re-sorts/dedups columns.
+
+        files = _validate_files(cast(dict[str, Any], data).get("files", {}))
+
         return cls(
             analyzer_version=analyzer_version,
             complete=complete,
-            files=dict(validated_files),
+            files=files,
             db_accesses=[
-                DbAccess(
-                    file=x["file"],
-                    line=x["line"],
-                    function=x["function"],
-                    op=x["op"],
-                    table=x["table"],
-                    filter_columns=list(x.get("filter_columns", [])),
-                    join_columns=list(x.get("join_columns", [])),
-                    conditions=list(x.get("conditions", [])),
-                    found_by=x.get("found_by", "rule"),
-                )
-                for x in data.get("db_accesses", [])
+                DbAccess.from_dict(x) for x in cast(dict[str, Any], data).get("db_accesses", [])
             ],
             log_writes=[
-                LogWrite(
-                    file=x["file"],
-                    line=x["line"],
-                    function=x["function"],
-                    fields=[
-                        LogField(
-                            name=f["name"],
-                            # JSON uses "from", which is a Python keyword (mapped to from_).
-                            from_=f.get("from", f.get("from_", "")),
-                        )
-                        for f in x.get("fields", [])
-                    ],
-                    found_by=x.get("found_by", "rule"),
-                )
-                for x in data.get("log_writes", [])
+                LogWrite.from_dict(x) for x in cast(dict[str, Any], data).get("log_writes", [])
             ],
             log_formats=[
-                LogFormat(
-                    file=x["file"],
-                    line=x["line"],
-                    format=x["format"],
-                )
-                for x in data.get("log_formats", [])
+                LogFormat.from_dict(x) for x in cast(dict[str, Any], data).get("log_formats", [])
             ],
             config_reads=[
-                ConfigRead(
-                    file=x["file"],
-                    line=x["line"],
-                    name=x["name"],
-                    variable=x["variable"],
-                    required=x["required"],
-                    default=x.get("default", ""),
-                    found_by=x.get("found_by", "rule"),
-                )
-                for x in data.get("config_reads", [])
+                ConfigRead.from_dict(x) for x in cast(dict[str, Any], data).get("config_reads", [])
             ],
             outbound_calls=[
-                OutboundCall(
-                    file=x["file"],
-                    line=x["line"],
-                    function=x["function"],
-                    protocol=x["protocol"],
-                    method=x["method"],
-                    base=x["base"],
-                    path=x["path"],
-                    found_by=x.get("found_by", "rule"),
-                )
-                for x in data.get("outbound_calls", [])
+                OutboundCall.from_dict(x)
+                for x in cast(dict[str, Any], data).get("outbound_calls", [])
             ],
             unresolved=[
-                UnresolvedItem(
-                    file=x["file"],
-                    line=x["line"],
-                    kind=x["kind"],
-                    reason=x["reason"],
-                )
-                for x in data.get("unresolved", [])
+                UnresolvedItem.from_dict(x)
+                for x in cast(dict[str, Any], data).get("unresolved", [])
             ],
         )

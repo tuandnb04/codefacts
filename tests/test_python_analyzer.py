@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
+from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main, score_reports
+from codefacts.languages.python import PythonAnalyzer
 
 
 def test_extract_python_all_four_facts_and_determinism(tmp_path: Path) -> None:
@@ -67,3 +69,40 @@ def test_score_reports_self_match() -> None:
     for k in ("db_accesses", "config_reads", "outbound_calls", "outbound_target", "log_writes"):
         assert scores[k]["precision"] == 1.0
         assert scores[k]["recall"] == 1.0
+
+
+def test_index_repo_populates_table_schemas_skipping_abstract(tmp_path: Path) -> None:
+    models_py = tmp_path / "models.py"
+    models_py.write_text(
+        """from django.db import models
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import DeclarativeBase
+
+class AbstractAuditModel(models.Model):
+    created_at = models.DateTimeField()
+    class Meta:
+        abstract = True
+
+class Order(AbstractAuditModel):
+    status = models.CharField(max_length=20)
+    class Meta:
+        db_table = "orders"
+
+class Base(DeclarativeBase):
+    pass
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    id = Column(Integer, primary_key=True)
+    total = Column(String)
+""",
+        encoding="utf-8",
+    )
+    ctx = AnalyzerContext(root=tmp_path)
+    analyzer = PythonAnalyzer()
+    analyzer.index_repo([("models.py", models_py, "sha256:dummy")], ctx)
+
+    assert "public.orders" in ctx.table_schemas
+    assert {"id", "status", "created_at"}.issubset(ctx.table_schemas["public.orders"])
+    assert not any("abstractauditmodel" in tbl for tbl in ctx.table_schemas)
+    assert ctx.table_schemas["invoices"] == {"id", "total"}

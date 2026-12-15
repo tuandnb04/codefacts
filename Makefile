@@ -1,6 +1,6 @@
 PYTHON ?= uv run python
 
-.PHONY: bench test lint typecheck
+.PHONY: bench bench-llm test lint typecheck
 
 test:
 	$(PYTHON) -m pytest -v
@@ -13,3 +13,6 @@ typecheck:
 
 bench:
 	$(PYTHON) scripts/bench.py --repos-dir ../demorepos
+
+bench-llm:
+	$(PYTHON) scripts/bench.py --repos-dir ../demorepos --llm

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from codefacts.cli import main
 from codefacts.scorer import score_reports
 
@@ -22,10 +24,21 @@ def test_scanner_skips_test_files_and_unsupported_langs(tmp_path: Path) -> None:
 
 def test_unimplemented_cli_flags_return_exit_2(tmp_path: Path) -> None:
     out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
+
+
+def test_previous_corrupt_cache_falls_back_and_version_matches_extract(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = tmp_path / "facts.json"
     prev = tmp_path / "prev.json"
     prev.write_text("{}", encoding="utf-8")
-    assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
-    assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 2
+    assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 0
+    assert main(["version"]) == 0
+    version_out = capsys.readouterr().out.strip()
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["analyzer_version"] == version_out
 
 
 def test_scorer_checks_unresolved_kind() -> None:

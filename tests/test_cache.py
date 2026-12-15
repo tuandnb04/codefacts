@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from codefacts.analyzer import AnalyzerContext, FileFacts
 from codefacts.cache import load_previous_cache, partition_files, reuse_cached_facts
+from codefacts.cli import main
+from codefacts.languages.python import PythonAnalyzer
 from codefacts.schema import (
     CodeFactsReport,
     ConfigRead,
@@ -204,3 +209,68 @@ def test_partition_files_and_reuse_cached_facts(tmp_path: Path) -> None:
     assert [x.file for x in reused.outbound_calls] == ["keep.py"]
     assert [x.file for x in reused.unresolved] == ["keep.py"]
     assert json.loads(previous.to_json())["files"]["deleted.py"] == "sha256:deleted"
+
+
+def test_extract_previous_reuses_unchanged_file_and_matches_fresh_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    models_py = repo / "models.py"
+    service_py = repo / "service.py"
+
+    models_py.write_text(
+        "import os\n"
+        "from django.db import models\n"
+        "PAYMENTS_URL = os.getenv('PAYMENTS_URL', 'http://localhost:8080')\n"
+        "class Order(models.Model):\n"
+        "    class Meta:\n"
+        "        db_table = 'orders'\n",
+        encoding="utf-8",
+    )
+    service_py.write_text(
+        "import logging\n"
+        "import requests\n"
+        "from models import Order, PAYMENTS_URL\n"
+        "logger = logging.getLogger(__name__)\n"
+        "def run(order_id: int) -> None:\n"
+        "    Order.objects.filter(id=order_id)\n"
+        "    logger.info('start', extra={'order_id': order_id})\n"
+        "    requests.get(f'{PAYMENTS_URL}/v1/orders')\n",
+        encoding="utf-8",
+    )
+
+    prev_out = tmp_path / "prev.json"
+    assert main(["extract", str(repo), "--out", str(prev_out)]) == 0
+
+    service_py.write_text(
+        "import logging\n"
+        "import requests\n"
+        "from models import Order, PAYMENTS_URL\n"
+        "logger = logging.getLogger(__name__)\n"
+        "def run(order_id: int) -> None:\n"
+        "    Order.objects.filter(id=order_id)\n"
+        "    logger.info('updated', extra={'order_id': order_id})\n"
+        "    requests.post(f'{PAYMENTS_URL}/v2/orders')\n",
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+    orig_extract = PythonAnalyzer.extract_file
+
+    def spy_extract(
+        self: PythonAnalyzer, rel_path: str, abs_path: Path, ctx: AnalyzerContext
+    ) -> FileFacts:
+        called.append(rel_path)
+        return orig_extract(self, rel_path, abs_path, ctx)
+
+    monkeypatch.setattr(PythonAnalyzer, "extract_file", spy_extract)
+
+    cached_out = tmp_path / "cached.json"
+    assert main(["extract", str(repo), "--out", str(cached_out), "--previous", str(prev_out)]) == 0
+    assert called == ["service.py"]
+
+    fresh_out = tmp_path / "fresh.json"
+    assert main(["extract", str(repo), "--out", str(fresh_out)]) == 0
+    assert cached_out.read_bytes() == fresh_out.read_bytes()

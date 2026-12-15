@@ -23,10 +23,13 @@ codefacts version
 codefacts score facts.json --truth truth.json
 ```
 
+For `--llm`, set `CODEFACTS_LLM_HOOK=module:callable` where the callable implements `(system: str, user: str) -> str`, or call `extract_repo(..., llm_complete=fn)` from Python (`from codefacts import CompleteFn, extract_repo`).
+
 ## Benchmarking & Demo
 
 ```bash
 make bench
+make bench-llm   # requires CODEFACTS_LLM_HOOK=module:callable
 python scripts/demo_microservices.py ../demorepos/microservices-demo --languages python
 ```
 

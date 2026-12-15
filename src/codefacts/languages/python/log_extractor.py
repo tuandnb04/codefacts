@@ -19,7 +19,7 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.indexing import RepoIndex
-from codefacts.schema import LogField, LogFormat, LogWrite
+from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem
 
 _LOG_LEVELS = frozenset(
     {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
@@ -248,10 +248,11 @@ def extract_logs(
     tree: Tree,
     src: bytes,
     index: RepoIndex,
-) -> tuple[list[LogWrite], list[LogFormat]]:
-    """Extract log_writes and log_formats from a Python file."""
+) -> tuple[list[LogWrite], list[LogFormat], list[UnresolvedItem]]:
+    """Extract log_writes, log_formats, and log_write unresolved items from a Python file."""
     log_writes: list[LogWrite] = []
     log_formats: list[LogFormat] = []
+    unresolved: list[UnresolvedItem] = []
 
     mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
     consts = ChainMap(mod_consts, index.global_constants)
@@ -311,8 +312,13 @@ def extract_logs(
             continue
 
         fields: list[LogField] = list(bound_fields)
+        has_dynamic_extra = False
         if "extra" in kw_args:
             extra_node = kw_args["extra"]
+            if extra_node.type != "none" and not (
+                extra_node.type == "dictionary" and not extra_node.named_children
+            ):
+                has_dynamic_extra = True
             if extra_node.type == "dictionary":
                 splat_vars: list[str] = []
                 fields.extend(
@@ -346,6 +352,7 @@ def extract_logs(
                     fields.append(LogField(name=field_template.name, from_=lineage))
 
         # Support JSON log lines: logger.info(json.dumps({...}))
+        has_dynamic_json = False
         if not fields and pos_args:
             first_arg = pos_args[0]
             if first_arg.type == "call" and node_text(
@@ -354,6 +361,10 @@ def extract_logs(
                 json_pos_args, _ = call_args(first_arg)
                 if json_pos_args:
                     json_arg = json_pos_args[0]
+                    if json_arg.type != "none" and not (
+                        json_arg.type == "dictionary" and not json_arg.named_children
+                    ):
+                        has_dynamic_json = True
                     if json_arg.type == "dictionary":
                         fields.extend(_extract_dict_fields(json_arg, src, scope, index))
                     elif json_arg.type == "identifier":
@@ -368,5 +379,23 @@ def extract_logs(
         if fields:
             func_name = enclosing_function(node, src)
             log_writes.append(LogWrite(file=rel_path, line=line, function=func_name, fields=fields))
+        elif has_dynamic_extra:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="log_write",
+                    reason="Dynamic log extra argument could not be resolved statically",
+                )
+            )
+        elif has_dynamic_json:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="log_write",
+                    reason="Dynamic json.dumps log payload could not be resolved statically",
+                )
+            )
 
-    return log_writes, log_formats
+    return log_writes, log_formats, unresolved

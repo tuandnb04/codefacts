@@ -79,7 +79,7 @@ def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]]
                 if isinstance(pod_spec, dict):
                     raw_containers: Any = pod_spec.get("containers")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                     if isinstance(raw_containers, list):
-                        containers = cast(list[Any], raw_containers)
+                        containers = raw_containers
                 for c in containers:
                     if not isinstance(c, dict):
                         continue

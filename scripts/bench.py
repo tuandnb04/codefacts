@@ -5,14 +5,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from codefacts.analyzer import AnalyzerContext, FileFacts
 from codefacts.cli import main as codefacts_main
-from codefacts.scorer import score_reports
+from codefacts.languages.python import PythonAnalyzer
+from codefacts.llm import load_complete_fn_hook
+from codefacts.llm.resolver import estimate_tokens
+from codefacts.pipeline import extract_repo
+from codefacts.scanner import collect_files
+from codefacts.scorer import score_reports, score_stability
 
 ROOT = Path(__file__).resolve().parents[1]
 TRUTH_DIR = ROOT / "truth"
@@ -20,8 +27,7 @@ TRUTH_DIR = ROOT / "truth"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.demo_microservices import PYTHON_EXPECTED_EDGES  # noqa: E402
-from scripts.demo_microservices import build_service_graph
+from scripts.demo_microservices import PYTHON_EXPECTED_EDGES, build_service_graph  # noqa: E402
 
 
 def _filter_report(data: dict[str, Any], pred: Any) -> dict[str, Any]:
@@ -50,11 +56,61 @@ def _run_extract_twice(repo_dir: Path, out1: Path, out2: Path) -> tuple[float, b
     return elapsed, h1 == h2
 
 
+def _check_previous_cache(ms_dir: Path, tmp_root: Path) -> tuple[bool, bool]:
+    repo_copy = tmp_root / "ms_prev_repo"
+    for sub in ("src/emailservice", "src/recommendationservice"):
+        src_sub = ms_dir / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, repo_copy / sub)
+    py_entries = collect_files(repo_copy, exts=frozenset({".py"}))
+    if not py_entries:
+        return False, False
+    rel_target, target, _ = py_entries[0]
+
+    prev_out = tmp_root / "prev.json"
+    if codefacts_main(["extract", str(repo_copy), "--out", str(prev_out)]) != 0:
+        return False, False
+
+    target.write_text(target.read_text(encoding="utf-8") + "\n# bench-edit\n", encoding="utf-8")
+
+    called: list[str] = []
+    orig_extract = PythonAnalyzer.extract_file
+
+    def spy_extract(
+        self: PythonAnalyzer, rel_path: str, abs_path: Path, ctx: AnalyzerContext
+    ) -> FileFacts:
+        called.append(rel_path)
+        return orig_extract(self, rel_path, abs_path, ctx)
+
+    PythonAnalyzer.extract_file = spy_extract  # type: ignore[method-assign]
+    try:
+        cached_out = tmp_root / "prev_cached.json"
+        rc = codefacts_main(
+            ["extract", str(repo_copy), "--out", str(cached_out), "--previous", str(prev_out)]
+        )
+    finally:
+        PythonAnalyzer.extract_file = orig_extract  # type: ignore[method-assign]
+
+    fresh_out = tmp_root / "prev_fresh.json"
+    rc_fresh = codefacts_main(["extract", str(repo_copy), "--out", str(fresh_out)])
+    single_ok = rc == 0 and called == [rel_target]
+    bytes_ok = rc_fresh == 0 and cached_out.read_bytes() == fresh_out.read_bytes()
+    return single_ok, bytes_ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run codefacts benchmarks on reference repos")
     parser.add_argument("--repos-dir", type=Path, default=ROOT.parent / "demorepos")
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--llm", action="store_true", help="Also run --llm stability/token checks")
     args = parser.parse_args(argv)
+
+    llm_fn = None
+    if args.llm:
+        llm_fn = load_complete_fn_hook()
+        if llm_fn is None:
+            print("Error: --llm requires CODEFACTS_LLM_HOOK=module:callable.", file=sys.stderr)
+            return 2
 
     with tempfile.TemporaryDirectory() as tmp:
         out_dir = args.out_dir or Path(tmp)
@@ -194,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
             f"(100%={ms_edge_ok})"
         )
 
+        prev_single_ok, prev_bytes_ok = _check_previous_cache(ms_dir, Path(tmp))
+
         agg_out_tp = int(sa_out["tp"]) + int(dp_out["tp"]) + int(ms_out["tp"])
         agg_out_pred = int(sa_out["pred"]) + int(dp_out["pred"]) + int(ms_out["pred"])
         agg_out_prec = agg_out_tp / agg_out_pred if agg_out_pred else 0.0
@@ -230,7 +288,45 @@ def main(argv: list[str] | None = None) -> int:
             ("ms.silent_miss<=5%", float(ms_py["silent_miss"]["rate"]) <= 0.05),
             ("ms.service_graph_100%", ms_edge_ok),
             ("aggregate.outbound_P>=90%", agg_out_prec >= 0.90),
+            ("previous.single_file_reextract", prev_single_ok),
+            ("previous.matches_fresh_run", prev_bytes_ok),
         ]
+
+        if llm_fn is not None:
+            token_counts = [0]
+
+            def counted_llm(system_p: str, user_p: str) -> str:
+                assert llm_fn is not None
+                resp = llm_fn(system_p, user_p)
+                token_counts[0] += (
+                    estimate_tokens(system_p) + estimate_tokens(user_p) + estimate_tokens(resp)
+                )
+                return resp
+
+            sa_llm1 = extract_repo(sa_dir, llm_complete=counted_llm).to_dict()
+            sa_llm_tokens = token_counts[0]
+            sa_llm2 = extract_repo(sa_dir, llm_complete=llm_fn).to_dict()
+            sa_llm_cov = float(score_reports(sa_llm1, sa_truth)["table_coverage"]["coverage"])
+            sa_llm_stab = score_stability(sa_llm1, sa_llm2)
+
+            dp_llm1 = extract_repo(dp_dir, llm_complete=llm_fn).to_dict()
+            dp_llm2 = extract_repo(dp_dir, llm_complete=llm_fn).to_dict()
+            dp_llm_cov = float(score_reports(dp_llm1, dp_truth)["table_coverage"]["coverage"])
+            dp_llm_stab = score_stability(dp_llm1, dp_llm2)
+
+            print(
+                f"\nLLM Checks: saleor cov={sa_llm_cov:.1%} stab={sa_llm_stab:.1%} "
+                f"tokens={sa_llm_tokens} | dispatch cov={dp_llm_cov:.1%} stab={dp_llm_stab:.1%}"
+            )
+            checks.extend(
+                [
+                    ("saleor.llm.table_coverage>=95%", sa_llm_cov >= 0.95),
+                    ("saleor.llm.stability>=95%", sa_llm_stab >= 0.95),
+                    ("saleor.llm.tokens<=2.3M", sa_llm_tokens <= 2_300_000),
+                    ("dispatch.llm.table_coverage>=95%", dp_llm_cov >= 0.95),
+                    ("dispatch.llm.stability>=95%", dp_llm_stab >= 0.95),
+                ]
+            )
 
         print("\n=== Threshold Checks ===")
         failed = [name for name, ok in checks if not ok]

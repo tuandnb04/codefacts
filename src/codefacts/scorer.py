@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from codefacts.schema import CodeFactsReport
+
 _PLACEHOLDER_RE = re.compile(r"\{[^}]+}")
 
 
@@ -172,3 +174,45 @@ def score_reports(
     }
 
     return results
+
+
+def _extract_table_columns(report: dict[str, Any]) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+    for db in report.get("db_accesses", []):
+        if not isinstance(db, dict):
+            continue
+        table = str(db.get("table", ""))
+        if not table:
+            continue
+        for col in db.get("filter_columns", []):
+            if isinstance(col, str) and col:
+                pairs.add((table, col))
+        for col in db.get("join_columns", []):
+            if isinstance(col, str) and col:
+                pairs.add((table, col))
+    for lw in report.get("log_writes", []):
+        if not isinstance(lw, dict):
+            continue
+        for field in lw.get("fields", []):
+            if not isinstance(field, dict):
+                continue
+            from_val = str(field.get("from", "") or field.get("from_", ""))
+            if "." in from_val:
+                tbl, col = from_val.rsplit(".", 1)
+                if tbl and col:
+                    pairs.add((tbl, col))
+    return pairs
+
+
+def score_stability(
+    report1: CodeFactsReport | dict[str, Any],
+    report2: CodeFactsReport | dict[str, Any],
+) -> float:
+    """Compute Jaccard similarity of (table, column) pairs between two reports."""
+    d1 = report1.to_dict() if isinstance(report1, CodeFactsReport) else report1
+    d2 = report2.to_dict() if isinstance(report2, CodeFactsReport) else report2
+    s1 = _extract_table_columns(d1)
+    s2 = _extract_table_columns(d2)
+    if not s1 and not s2:
+        return 1.0
+    return len(s1 & s2) / len(s1 | s2)
