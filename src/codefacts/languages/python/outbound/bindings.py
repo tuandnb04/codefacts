@@ -23,18 +23,12 @@ from codefacts.registry import SdkSpec
 
 @dataclass
 class ScopeBindings:
-    sdk_vars: dict[str, tuple[str, str]] = field(
-        default_factory=lambda: dict[str, tuple[str, str]]()
-    )
-    grpc_stubs: dict[str, tuple[str, str]] = field(
-        default_factory=lambda: dict[str, tuple[str, str]]()
-    )
-    local_http_clients: dict[str, tuple[str, str]] = field(
-        default_factory=lambda: dict[str, tuple[str, str]]()
-    )
-    redis_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
-    kafka_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
-    amqp_vars: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    sdk_vars: dict[str, tuple[str, str]] = field(default_factory=dict)
+    grpc_stubs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    local_http_clients: dict[str, tuple[str, str]] = field(default_factory=dict)
+    redis_vars: dict[str, str] = field(default_factory=dict)
+    kafka_vars: dict[str, str] = field(default_factory=dict)
+    amqp_vars: dict[str, str] = field(default_factory=dict)
 
 
 def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:

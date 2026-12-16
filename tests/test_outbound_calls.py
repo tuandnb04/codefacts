@@ -8,7 +8,7 @@ from pathlib import Path
 from scripts.demo_microservices import build_service_graph
 
 from codefacts.cli import main
-from codefacts.registry import SdkSpec, register_sdk_spec
+from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec
 
 
 def test_http_clients_and_url_expressions(tmp_path: Path) -> None:
@@ -307,3 +307,29 @@ metadata:
     }
     edges = build_service_graph(facts, k8s, languages="python")
     assert ("recommendationservice", "productcatalogservice") in edges
+
+
+def test_custom_sdk_override_is_preserved_across_extract(tmp_path: Path) -> None:
+    orig_stripe = get_sdk_specs()["stripe"]
+    register_sdk_spec(
+        SdkSpec(
+            name="stripe",
+            imports=("stripe",),
+            module_call_style=True,
+            allow_methods=frozenset({"custom_charge"}),
+        )
+    )
+    try:
+        (tmp_path / "pay.py").write_text(
+            "import stripe\n"
+            "def pay() -> None:\n"
+            "    stripe.Charge.custom_charge()\n"
+            "    stripe.Charge.create()\n",
+            encoding="utf-8",
+        )
+        out = tmp_path / "facts.json"
+        assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+        calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+        assert [c["path"] for c in calls] == ["stripe/Charge.custom_charge"]
+    finally:
+        register_sdk_spec(orig_stripe)

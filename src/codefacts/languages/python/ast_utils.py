@@ -53,11 +53,7 @@ def enclosing_function(node: Node, src: bytes) -> str:
     parts: list[str] = []
     cur: Node | None = node.parent
     while cur is not None:
-        if cur.type == "function_definition":
-            name_node = cur.child_by_field_name("name")
-            if name_node is not None:
-                parts.append(node_text(name_node, src))
-        elif cur.type == "class_definition":
+        if cur.type in ("function_definition", "class_definition"):
             name_node = cur.child_by_field_name("name")
             if name_node is not None:
                 parts.append(node_text(name_node, src))
@@ -194,10 +190,10 @@ def eval_string_expr(
 @dataclass
 class ImportMap:
     symbols: dict[str, tuple[str, str]] = field(
-        default_factory=lambda: {}
+        default_factory=dict
     )  # local -> (module, orig_name)
-    all_modules: set[str] = field(default_factory=set[str])
-    _pkg_prefixes: set[str] = field(default_factory=set[str])
+    all_modules: set[str] = field(default_factory=set)
+    _pkg_prefixes: set[str] = field(default_factory=set)
 
     def _add_pkg(self, pkg: str) -> None:
         if not pkg:
@@ -254,49 +250,56 @@ _IMPORT_CONTAINERS = frozenset(
 )
 
 
+def _add_import_statement(node: Node, src: bytes, imports: ImportMap) -> None:
+    for child in node.named_children:
+        if child.type == "dotted_name":
+            imports.all_modules.add(node_text(child, src))
+        elif child.type == "aliased_import":
+            name_node = child.child_by_field_name("name")
+            if name_node is not None:
+                imports.all_modules.add(node_text(name_node, src))
+
+
+def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imports: ImportMap) -> None:
+    mod_node = node.child_by_field_name("module_name")
+    raw_mod = node_text(mod_node, src) if mod_node is not None else ""
+    dots = 0
+    if raw_mod.startswith("."):
+        dots = len(raw_mod) - len(raw_mod.lstrip("."))
+        raw_mod = raw_mod.lstrip(".")
+    full_mod = _resolve_relative_module(rel_path, dots, raw_mod)
+    if full_mod:
+        imports.all_modules.add(full_mod)
+    for child in node.named_children:
+        if child == mod_node:
+            continue
+        if child.type in ("dotted_name", "identifier"):
+            sym = node_text(child, src)
+            imports.symbols[sym] = (full_mod, sym)
+        elif child.type == "aliased_import":
+            name_node = child.child_by_field_name("name")
+            alias_node = child.child_by_field_name("alias")
+            if name_node is not None and alias_node is not None:
+                imports.symbols[node_text(alias_node, src)] = (
+                    full_mod,
+                    node_text(name_node, src),
+                )
+
+
 def parse_imports(tree: Tree, src: bytes, rel_path: str) -> ImportMap:
-    imap = ImportMap()
+    imports = ImportMap()
     stack: list[Node] = [tree.root_node]
     while stack:
         node = stack.pop()
         if node.type == "import_statement":
-            for ch in node.named_children:
-                if ch.type == "dotted_name":
-                    mod = node_text(ch, src)
-                    imap.all_modules.add(mod)
-                elif ch.type == "aliased_import":
-                    name_n = ch.child_by_field_name("name")
-                    if name_n is not None:
-                        mod = node_text(name_n, src)
-                        imap.all_modules.add(mod)
+            _add_import_statement(node, src, imports)
         elif node.type == "import_from_statement":
-            mod_node = node.child_by_field_name("module_name")
-            raw_mod = node_text(mod_node, src) if mod_node is not None else ""
-            dots = 0
-            if raw_mod.startswith("."):
-                dots = len(raw_mod) - len(raw_mod.lstrip("."))
-                raw_mod = raw_mod.lstrip(".")
-            full_mod = _resolve_relative_module(rel_path, dots, raw_mod)
-            if full_mod:
-                imap.all_modules.add(full_mod)
-            for ch in node.named_children:
-                if ch == mod_node:
-                    continue
-                if ch.type in ("dotted_name", "identifier"):
-                    sym = node_text(ch, src)
-                    imap.symbols[sym] = (full_mod, sym)
-                elif ch.type == "aliased_import":
-                    name_n = ch.child_by_field_name("name")
-                    alias_n = ch.child_by_field_name("alias")
-                    if name_n is not None and alias_n is not None:
-                        orig = node_text(name_n, src)
-                        alias = node_text(alias_n, src)
-                        imap.symbols[alias] = (full_mod, orig)
+            _add_import_from_statement(node, src, rel_path, imports)
         elif node.type in _IMPORT_CONTAINERS:
-            for ch in reversed(node.named_children):
-                stack.append(ch)
-    imap.finalize()
-    return imap
+            for child in reversed(node.named_children):
+                stack.append(child)
+    imports.finalize()
+    return imports
 
 
 def clean_type_annotation(text: str) -> str:
@@ -319,13 +322,13 @@ def clean_type_annotation(text: str) -> str:
 class FunctionScope:
     """Per-function (or module) local variable, parameter type, and constant tracking."""
 
-    param_types: dict[str, str] = field(default_factory=lambda: dict[str, str]())
-    var_exprs: dict[str, list[Node]] = field(default_factory=lambda: dict[str, list[Node]]())
-    var_strings: dict[str, str] = field(default_factory=lambda: dict[str, str]())
-    for_iterables: dict[str, Node] = field(default_factory=lambda: dict[str, Node]())
-    with_exprs: dict[str, Node] = field(default_factory=lambda: dict[str, Node]())
-    list_strings: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
-    except_types: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    param_types: dict[str, str] = field(default_factory=dict)
+    var_exprs: dict[str, list[Node]] = field(default_factory=dict)
+    var_strings: dict[str, str] = field(default_factory=dict)
+    for_iterables: dict[str, Node] = field(default_factory=dict)
+    with_exprs: dict[str, Node] = field(default_factory=dict)
+    list_strings: dict[str, list[str]] = field(default_factory=dict)
+    except_types: dict[str, str] = field(default_factory=dict)
 
 
 def _extract_str_list(node: Node, src: bytes, lookup: Mapping[str, str]) -> list[str]:
@@ -338,29 +341,171 @@ def _extract_str_list(node: Node, src: bytes, lookup: Mapping[str, str]) -> list
     return items
 
 
+def _collect_param_types(scope_node: Node, src: bytes, scope: FunctionScope) -> None:
+    if scope_node.type != "function_definition":
+        return
+    params = scope_node.child_by_field_name("parameters")
+    if params is None:
+        return
+    for param in params.named_children:
+        if param.type not in ("typed_parameter", "typed_default_parameter"):
+            continue
+        name_node = param.child_by_field_name("name")
+        if name_node is None:
+            # typed_parameter in tree-sitter-python has identifier as first child
+            name_node = next((c for c in param.named_children if c.type == "identifier"), None)
+        type_node = param.child_by_field_name("type")
+        if name_node is not None and type_node is not None:
+            scope.param_types[node_text(name_node, src)] = clean_type_annotation(
+                node_text(type_node, src)
+            )
+
+
+def _record_assignment(
+    node: Node, src: bytes, scope: FunctionScope, lookup: ChainMap[str, str]
+) -> None:
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    type_node = node.child_by_field_name("type")
+    if left is not None and left.type == "identifier":
+        var_name = node_text(left, src)
+        if type_node is not None:
+            scope.param_types[var_name] = clean_type_annotation(node_text(type_node, src))
+        if right is None:
+            return
+        scope.var_exprs.setdefault(var_name, []).append(right)
+        string_val = eval_string_expr(right, src, lookup)
+        if string_val is not None:
+            scope.var_strings[var_name] = string_val
+        elif right.type in ("list", "tuple"):
+            items = _extract_str_list(right, src, lookup)
+            if items:
+                scope.list_strings[var_name] = items
+        return
+
+    if (
+        left is not None
+        and left.type in ("pattern_list", "tuple_pattern")
+        and left.named_children
+        and right is not None
+    ):
+        first = left.named_children[0]
+        if first.type == "identifier":
+            scope.var_exprs.setdefault(node_text(first, src), []).append(right)
+
+
+def _eval_augmented_fstring(node: Node, src: bytes) -> str:
+    parts: list[str] = []
+    for child in node.children:
+        if child.type == "string_content":
+            parts.append(node_text(child, src))
+        elif child.type == "interpolation":
+            parts.append("__param__" if "".join(parts).endswith(("'", '"')) else ":__param__")
+    return "".join(parts)
+
+
+def _record_augmented_assignment(
+    node: Node, src: bytes, scope: FunctionScope, lookup: ChainMap[str, str]
+) -> None:
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or left.type != "identifier" or right is None:
+        return
+    op_node = node.child_by_field_name("operator")
+    op_text = node_text(op_node, src) if op_node is not None else "+="
+    var_name = node_text(left, src)
+    if op_text == "+=" and var_name in scope.var_strings:
+        added_str = eval_string_expr(right, src, lookup)
+        if added_str is not None:
+            scope.var_strings[var_name] += added_str
+        elif right.type == "string" and any(c.type == "interpolation" for c in right.children):
+            scope.var_strings[var_name] += _eval_augmented_fstring(right, src)
+    items = _extract_str_list(right, src, lookup)
+    if items:
+        scope.list_strings.setdefault(var_name, []).extend(items)
+
+
+def _record_named_expression(
+    node: Node, src: bytes, scope: FunctionScope, lookup: ChainMap[str, str]
+) -> None:
+    name_node = node.child_by_field_name("name")
+    value_node = node.child_by_field_name("value")
+    if name_node is None or name_node.type != "identifier" or value_node is None:
+        return
+    var_name = node_text(name_node, src)
+    scope.var_exprs.setdefault(var_name, []).append(value_node)
+    string_val = eval_string_expr(value_node, src, lookup)
+    if string_val is not None:
+        scope.var_strings[var_name] = string_val
+
+
+def _record_as_pattern(node: Node, src: bytes, scope: FunctionScope) -> None:
+    alias_node = node.child_by_field_name("alias")
+    if alias_node is None or not node.named_children:
+        return
+    expr_node = node.named_children[0]
+    target_node = (
+        alias_node.named_children[0]
+        if alias_node.type == "as_pattern_target" and alias_node.named_children
+        else alias_node
+    )
+    if target_node.type == "identifier":
+        var_name = node_text(target_node, src)
+        scope.with_exprs[var_name] = expr_node
+        scope.var_exprs.setdefault(var_name, []).append(expr_node)
+
+
+def _record_except_clause(node: Node, src: bytes, scope: FunctionScope) -> None:
+    err_type = ""
+    err_var = ""
+    for child in node.named_children:
+        if child.type in ("identifier", "attribute") and not err_type:
+            err_type = node_text(child, src).split(".")[-1]
+        elif child.type == "as_pattern":
+            if child.named_children:
+                err_type = node_text(child.named_children[0], src).split(".")[-1]
+            alias_node = child.child_by_field_name("alias")
+            if alias_node is not None:
+                target_node = (
+                    alias_node.named_children[0] if alias_node.named_children else alias_node
+                )
+                if target_node.type == "identifier":
+                    err_var = node_text(target_node, src)
+    if err_type and err_var:
+        scope.except_types[err_var] = err_type
+
+
+def _record_list_mutation(
+    node: Node, src: bytes, scope: FunctionScope, lookup: ChainMap[str, str]
+) -> None:
+    fn_node = node.child_by_field_name("function")
+    if fn_node is None or fn_node.type != "attribute":
+        return
+    attr = node_text(fn_node.child_by_field_name("attribute"), src)
+    obj_node = fn_node.child_by_field_name("object")
+    if attr not in ("append", "extend") or obj_node is None or obj_node.type != "identifier":
+        return
+    pos_args, _ = call_args(node)
+    if not pos_args:
+        return
+    var_name = node_text(obj_node, src)
+    if attr == "append":
+        item = eval_string_expr(pos_args[0], src, lookup)
+        if item is not None:
+            scope.list_strings.setdefault(var_name, []).append(item)
+        return
+    items = _extract_str_list(pos_args[0], src, lookup)
+    if items:
+        scope.list_strings.setdefault(var_name, []).extend(items)
+
+
 def collect_scope(
     scope_node: Node, src: bytes, module_consts: MutableMapping[str, str]
 ) -> FunctionScope:
     """Collect parameter type annotations and local variable assignments for a function/module."""
-    fs = FunctionScope()
-    lookup: ChainMap[str, str] = ChainMap(fs.var_strings, module_consts)
-    if scope_node.type == "function_definition":
-        params = scope_node.child_by_field_name("parameters")
-        if params is not None:
-            for p in params.named_children:
-                if p.type in ("typed_parameter", "typed_default_parameter"):
-                    name_n = p.child_by_field_name("name")
-                    if name_n is None:
-                        # typed_parameter in tree-sitter-python has identifier as first child
-                        for ch in p.named_children:
-                            if ch.type == "identifier":
-                                name_n = ch
-                                break
-                    type_n = p.child_by_field_name("type")
-                    if name_n is not None and type_n is not None:
-                        fs.param_types[node_text(name_n, src)] = clean_type_annotation(
-                            node_text(type_n, src)
-                        )
+    scope = FunctionScope()
+    lookup: ChainMap[str, str] = ChainMap(scope.var_strings, module_consts)
+    _collect_param_types(scope_node, src, scope)
 
     # Walk direct body (do not descend into nested function_definition bodies)
     stack: list[Node] = list(reversed(scope_node.children))
@@ -369,122 +514,22 @@ def collect_scope(
         if cur != scope_node and cur.type == "function_definition":
             continue
         if cur.type == "assignment":
-            left = cur.child_by_field_name("left")
-            right = cur.child_by_field_name("right")
-            type_n = cur.child_by_field_name("type")
-            if left is not None and left.type == "identifier":
-                vname = node_text(left, src)
-                if type_n is not None:
-                    fs.param_types[vname] = clean_type_annotation(node_text(type_n, src))
-                if right is not None:
-                    fs.var_exprs.setdefault(vname, []).append(right)
-                    s_val = eval_string_expr(right, src, lookup)
-                    if s_val is not None:
-                        fs.var_strings[vname] = s_val
-                    elif right.type in ("list", "tuple"):
-                        lst = _extract_str_list(right, src, lookup)
-                        if lst:
-                            fs.list_strings[vname] = lst
-            elif (
-                left is not None
-                and left.type in ("pattern_list", "tuple_pattern")
-                and left.named_children
-                and right is not None
-            ):
-                first = left.named_children[0]
-                if first.type == "identifier":
-                    fs.var_exprs.setdefault(node_text(first, src), []).append(right)
+            _record_assignment(cur, src, scope, lookup)
         elif cur.type == "augmented_assignment":
-            left = cur.child_by_field_name("left")
-            right = cur.child_by_field_name("right")
-            op_n = cur.child_by_field_name("operator")
-            op_txt = node_text(op_n, src) if op_n is not None else "+="
-            if left is not None and left.type == "identifier" and right is not None:
-                vname = node_text(left, src)
-                if op_txt == "+=" and vname in fs.var_strings:
-                    s_add = eval_string_expr(right, src, lookup)
-                    if s_add is not None:
-                        fs.var_strings[vname] = fs.var_strings[vname] + s_add
-                    elif right.type == "string" and any(
-                        c.type == "interpolation" for c in right.children
-                    ):
-                        parts: list[str] = []
-                        for ch in right.children:
-                            if ch.type == "string_content":
-                                parts.append(node_text(ch, src))
-                            elif ch.type == "interpolation":
-                                if "".join(parts).endswith(("'", '"')):
-                                    parts.append("__param__")
-                                else:
-                                    parts.append(":__param__")
-                        fs.var_strings[vname] = fs.var_strings[vname] + "".join(parts)
-                lst = _extract_str_list(right, src, lookup)
-                if lst:
-                    fs.list_strings.setdefault(vname, []).extend(lst)
+            _record_augmented_assignment(cur, src, scope, lookup)
         elif cur.type == "named_expression":
-            name_n = cur.child_by_field_name("name")
-            val_n = cur.child_by_field_name("value")
-            if name_n is not None and name_n.type == "identifier" and val_n is not None:
-                vname = node_text(name_n, src)
-                fs.var_exprs.setdefault(vname, []).append(val_n)
-                s_val = eval_string_expr(val_n, src, lookup)
-                if s_val is not None:
-                    fs.var_strings[vname] = s_val
+            _record_named_expression(cur, src, scope, lookup)
         elif cur.type == "for_statement":
             left = cur.child_by_field_name("left")
             right = cur.child_by_field_name("right")
             if left is not None and left.type == "identifier" and right is not None:
-                fs.for_iterables[node_text(left, src)] = right
+                scope.for_iterables[node_text(left, src)] = right
         elif cur.type == "as_pattern":
-            alias_n = cur.child_by_field_name("alias")
-            if alias_n is not None and cur.named_children:
-                expr_n = cur.named_children[0]
-                if alias_n.type == "as_pattern_target" and alias_n.named_children:
-                    t_n = alias_n.named_children[0]
-                else:
-                    t_n = alias_n
-                if t_n.type == "identifier":
-                    vname = node_text(t_n, src)
-                    fs.with_exprs[vname] = expr_n
-                    fs.var_exprs.setdefault(vname, []).append(expr_n)
+            _record_as_pattern(cur, src, scope)
         elif cur.type == "except_clause":
-            # `except SomeError as err:`
-            err_type = ""
-            err_var = ""
-            for ch in cur.named_children:
-                if ch.type in ("identifier", "attribute") and not err_type:
-                    err_type = node_text(ch, src).split(".")[-1]
-                elif ch.type == "as_pattern":
-                    if ch.named_children:
-                        err_type = node_text(ch.named_children[0], src).split(".")[-1]
-                    al = ch.child_by_field_name("alias")
-                    if al is not None:
-                        t_n = al.named_children[0] if al.named_children else al
-                        if t_n.type == "identifier":
-                            err_var = node_text(t_n, src)
-            if err_type and err_var:
-                fs.except_types[err_var] = err_type
+            _record_except_clause(cur, src, scope)
         elif cur.type == "call":
-            fn_n = cur.child_by_field_name("function")
-            if fn_n is not None and fn_n.type == "attribute":
-                attr = node_text(fn_n.child_by_field_name("attribute"), src)
-                obj_n = fn_n.child_by_field_name("object")
-                if (
-                    attr in ("append", "extend")
-                    and obj_n is not None
-                    and obj_n.type == "identifier"
-                ):
-                    vname = node_text(obj_n, src)
-                    pos, _ = call_args(cur)
-                    if pos:
-                        if attr == "append":
-                            s = eval_string_expr(pos[0], src, lookup)
-                            if s is not None:
-                                fs.list_strings.setdefault(vname, []).append(s)
-                        else:
-                            lst = _extract_str_list(pos[0], src, lookup)
-                            if lst:
-                                fs.list_strings.setdefault(vname, []).extend(lst)
-        for ch in reversed(cur.children):
-            stack.append(ch)
-    return fs
+            _record_list_mutation(cur, src, scope, lookup)
+        for child in reversed(cur.children):
+            stack.append(child)
+    return scope

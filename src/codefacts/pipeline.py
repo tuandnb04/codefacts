@@ -28,12 +28,14 @@ def extract_repo(
 ) -> CodeFactsReport:
     """Extract code facts from a repository, reusing cached facts when --previous is valid."""
     register_builtin_analyzers()
-    ctx = AnalyzerContext(root=root, tables=load_tables(tables_path), llm_complete=llm_complete)
+    tables = load_tables(tables_path)
+    ctx = AnalyzerContext(root=root, tables=tables, llm_complete=llm_complete)
     analyzers = get_analyzers()
     files = _active_files(collect_files(root), analyzers)
 
     prompt_blob = load_prompt_blob() if llm_complete is not None else None
-    analyzer_version = get_analyzer_version(prompt_blob=prompt_blob)
+    tables_blob = "\n".join(sorted(set(tables))).encode("utf-8") if tables else None
+    analyzer_version = get_analyzer_version(prompt_blob=prompt_blob, tables_blob=tables_blob)
     previous = load_previous_cache(previous_path, analyzer_version)
     changed_files, unchanged_files = partition_files(files, previous)
 
@@ -52,9 +54,13 @@ def extract_repo(
     return report
 
 
-def get_analyzer_version(prompt_blob: bytes | None = None) -> str:
-    """Compute the deterministic analyzer_version string from rules and optional prompt."""
-    return compute_analyzer_version(rules_blob=_load_rules_blob(), prompt_blob=prompt_blob)
+def get_analyzer_version(
+    prompt_blob: bytes | None = None, tables_blob: bytes | None = None
+) -> str:
+    """Compute the deterministic analyzer_version string from rules, prompt, and tables."""
+    return compute_analyzer_version(
+        rules_blob=_load_rules_blob(), prompt_blob=prompt_blob, tables_blob=tables_blob
+    )
 
 
 def _active_files(files: list[FileEntry], analyzers: list[LanguageAnalyzer]) -> list[FileEntry]:

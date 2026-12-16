@@ -24,7 +24,7 @@ class SdkSpec:
     )
     class_suffixes: tuple[str, ...] = ()
     url_constants: tuple[tuple[str, str], ...] = ()
-    allow_methods: frozenset[str] = field(default_factory=lambda: frozenset[str]())
+    allow_methods: frozenset[str] = field(default_factory=frozenset)
     deny_methods: frozenset[str] = field(
         default_factory=lambda: frozenset(
             {
@@ -63,8 +63,10 @@ def get_analyzers() -> list[LanguageAnalyzer]:
     return [factory() for factory in _ANALYZER_FACTORIES]
 
 
-def register_sdk_spec(spec: SdkSpec) -> None:
-    """Register or replace an outbound client SDK specification."""
+def register_sdk_spec(spec: SdkSpec, *, replace: bool = True) -> None:
+    """Register an outbound client SDK specification (optionally preserving existing)."""
+    if not replace and spec.name in _SDK_SPECS:
+        return
     _SDK_SPECS[spec.name] = spec
 
 

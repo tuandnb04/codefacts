@@ -157,8 +157,8 @@ def extract_sql(
                     )
                     if resolved:
                         local_tbls.append(resolved)
-            for jn in parent.args.get("joins") or []:  # pyright: ignore[reportUnknownVariableType]
-                join_this: object = jn.args.get("this", None)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for jn in parent.args.get("joins") or []:
+                join_this = jn.args.get("this", None)
                 if isinstance(join_this, sql_exp.Table) and join_this.name not in cte_names:
                     resolved = alias_to_table.get(join_this.alias_or_name) or alias_to_table.get(
                         join_this.name
@@ -220,7 +220,7 @@ def extract_sql(
                     from_tbl = alias_to_table.get(from_arg.alias_or_name) or alias_to_table.get(
                         from_arg.name, ""
                     )
-            for u_exp in using_exprs:  # pyright: ignore[reportUnknownVariableType]
+            for u_exp in using_exprs:
                 if not isinstance(u_exp, sql_exp.Identifier):
                     continue
                 u_name = u_exp.name

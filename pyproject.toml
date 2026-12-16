@@ -39,6 +39,14 @@ python_version = "3.12"
 strict = true
 mypy_path = "src"
 
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src", "."]
+include = ["src", "tests", "scripts"]
+typeCheckingMode = "standard"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

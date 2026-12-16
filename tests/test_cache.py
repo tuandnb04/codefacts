@@ -274,3 +274,49 @@ def test_extract_previous_reuses_unchanged_file_and_matches_fresh_run(
     fresh_out = tmp_path / "fresh.json"
     assert main(["extract", str(repo), "--out", str(fresh_out)]) == 0
     assert cached_out.read_bytes() == fresh_out.read_bytes()
+
+
+def test_extract_previous_invalidates_when_tables_change(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "models.py").write_text(
+        "from django.db import models\n"
+        "class Order(models.Model):\n"
+        "    class Meta:\n"
+        "        db_table = 'orders'\n",
+        encoding="utf-8",
+    )
+    (repo / "views.py").write_text(
+        "from models import Order\n"
+        "def run() -> None:\n"
+        "    Order.objects.all()\n",
+        encoding="utf-8",
+    )
+
+    prev_out = tmp_path / "prev.json"
+    assert main(["extract", str(repo), "--out", str(prev_out)]) == 0
+    assert json.loads(prev_out.read_text(encoding="utf-8"))["db_accesses"][0]["table"] == (
+        "public.orders"
+    )
+
+    tables_txt = tmp_path / "tables.txt"
+    tables_txt.write_text("billing.orders\n", encoding="utf-8")
+    updated_out = tmp_path / "updated.json"
+    assert (
+        main(
+            [
+                "extract",
+                str(repo),
+                "--tables",
+                str(tables_txt),
+                "--previous",
+                str(prev_out),
+                "--out",
+                str(updated_out),
+            ]
+        )
+        == 0
+    )
+    updated_data = json.loads(updated_out.read_text(encoding="utf-8"))
+    assert updated_data["db_accesses"][0]["table"] == "billing.orders"
+    assert " tables " in updated_data["analyzer_version"]

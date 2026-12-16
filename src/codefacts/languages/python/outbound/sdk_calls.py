@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
@@ -17,6 +19,31 @@ from codefacts.registry import SdkSpec
 from codefacts.schema import OutboundCall
 
 
+@dataclass(frozen=True)
+class SdkCallContext:
+    rel_path: str
+    line: int
+    function: str
+    src: bytes
+    imports: ImportMap
+    index: RepoIndex
+    scope: FunctionScope
+    sdk_vars: dict[str, tuple[str, str]]
+    specs: dict[str, SdkSpec]
+
+
+def _make_sdk_call(call_ctx: SdkCallContext, path: str) -> OutboundCall:
+    return OutboundCall(
+        file=call_ctx.rel_path,
+        line=call_ctx.line,
+        function=call_ctx.function,
+        protocol="http",
+        method="CALL",
+        base="",
+        path=path,
+    )
+
+
 def _resolve_method_arg(arg_node: Node, src: bytes, index: RepoIndex) -> str:
     if arg_node.type == "string":
         return strip_quotes(node_text(arg_node, src))
@@ -27,167 +54,133 @@ def _resolve_method_arg(arg_node: Node, src: bytes, index: RepoIndex) -> str:
     return node_text(arg_node, src)
 
 
-def try_dispatch_wrapper(
-    node: Node,
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    imap: ImportMap,
-    index: RepoIndex,
-    scope: FunctionScope,
-    sdk_vars: dict[str, tuple[str, str]],
-    specs: dict[str, SdkSpec],
+def _dispatch_call_target(
+    obj_arg: Node, method_name: str, call_ctx: SdkCallContext
 ) -> OutboundCall | None:
-    """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
-    fn_text = node_text(node.child_by_field_name("function"), src).split(".")[-1]
-    wspec = index.dispatch_wrappers.get(fn_text)
-    if wspec is None:
+    inner_root, inner_steps = unwind_call_chain(obj_arg, call_ctx.src)
+    if not inner_steps:
         return None
-    pos, _ = call_args(node)
-    if wspec.obj_param_idx >= len(pos) or wspec.method_param_idx >= len(pos):
-        return None
-    obj_arg = pos[wspec.obj_param_idx]
-    meth_str = _resolve_method_arg(pos[wspec.method_param_idx], src, index)
-    if not meth_str:
-        return None
-
-    if obj_arg.type == "call":
-        r0, s0 = unwind_call_chain(obj_arg, src)
-        r0_text = node_text(r0, src)
-        if r0_text in sdk_vars and s0:
-            sname, svc = sdk_vars[r0_text]
-            res = s0[0][0]
-            prefix = f"{svc}.{res}" if svc else res
-            return OutboundCall(
-                file=rel_path,
-                line=line,
-                function=fn,
-                protocol="http",
-                method="CALL",
-                base="",
-                path=f"{sname}/{prefix}.{meth_str}",
-            )
-        if s0 and imap.has_package("googleapiclient"):
-            res = s0[0][0]
-            svc = next((v[1] for v in sdk_vars.values() if v[0] == "googleapiclient" and v[1]), "")
-            prefix = f"{svc}.{res}" if svc else res
-            return OutboundCall(
-                file=rel_path,
-                line=line,
-                function=fn,
-                protocol="http",
-                method="CALL",
-                base="",
-                path=f"googleapiclient/{prefix}.{meth_str}",
-            )
-    else:
-        r0_text = node_text(obj_arg, src).split(".")[0]
-        if r0_text in sdk_vars:
-            sname, _ = sdk_vars[r0_text]
-            return OutboundCall(
-                file=rel_path,
-                line=line,
-                function=fn,
-                protocol="http",
-                method="CALL",
-                base="",
-                path=f"{sname}/{meth_str}",
-            )
-        if obj_arg.type == "attribute":
-            o_base = node_text(obj_arg.child_by_field_name("object"), src)
-            o_attr = node_text(obj_arg.child_by_field_name("attribute"), src)
-            cls_name = scope.param_types.get(o_base, "")
-            attr_type = index.class_attr_types.get((cls_name, o_attr), "")
-            if attr_type:
-                for sname, sp in specs.items():
-                    if attr_type in sp.client_classes:
-                        return OutboundCall(
-                            file=rel_path,
-                            line=line,
-                            function=fn,
-                            protocol="http",
-                            method="CALL",
-                            base="",
-                            path=f"{sname}/{meth_str}",
-                        )
+    inner_root_name = node_text(inner_root, call_ctx.src)
+    resource = inner_steps[0][0]
+    if inner_root_name in call_ctx.sdk_vars:
+        sdk_name, service = call_ctx.sdk_vars[inner_root_name]
+        prefix = f"{service}.{resource}" if service else resource
+        return _make_sdk_call(call_ctx, f"{sdk_name}/{prefix}.{method_name}")
+    if call_ctx.imports.has_package("googleapiclient"):
+        service = next(
+            (
+                val[1]
+                for val in call_ctx.sdk_vars.values()
+                if val[0] == "googleapiclient" and val[1]
+            ),
+            "",
+        )
+        prefix = f"{service}.{resource}" if service else resource
+        return _make_sdk_call(call_ctx, f"googleapiclient/{prefix}.{method_name}")
     return None
+
+
+def _dispatch_ref_target(
+    obj_arg: Node, method_name: str, call_ctx: SdkCallContext
+) -> OutboundCall | None:
+    base_name = node_text(obj_arg, call_ctx.src).split(".")[0]
+    if base_name in call_ctx.sdk_vars:
+        sdk_name, _ = call_ctx.sdk_vars[base_name]
+        return _make_sdk_call(call_ctx, f"{sdk_name}/{method_name}")
+    if obj_arg.type != "attribute":
+        return None
+    obj_name = node_text(obj_arg.child_by_field_name("object"), call_ctx.src)
+    attr_name = node_text(obj_arg.child_by_field_name("attribute"), call_ctx.src)
+    cls_name = call_ctx.scope.param_types.get(obj_name, "")
+    attr_type = call_ctx.index.class_attr_types.get((cls_name, attr_name), "")
+    if not attr_type:
+        return None
+    for sdk_name, spec in call_ctx.specs.items():
+        if attr_type in spec.client_classes:
+            return _make_sdk_call(call_ctx, f"{sdk_name}/{method_name}")
+    return None
+
+
+def try_dispatch_wrapper(node: Node, call_ctx: SdkCallContext) -> OutboundCall | None:
+    """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
+    fn_short = node_text(node.child_by_field_name("function"), call_ctx.src).split(".")[-1]
+    wrapper_spec = call_ctx.index.dispatch_wrappers.get(fn_short)
+    if wrapper_spec is None:
+        return None
+    pos_args, _ = call_args(node)
+    if wrapper_spec.obj_param_idx >= len(pos_args) or wrapper_spec.method_param_idx >= len(
+        pos_args
+    ):
+        return None
+    obj_arg = pos_args[wrapper_spec.obj_param_idx]
+    method_name = _resolve_method_arg(
+        pos_args[wrapper_spec.method_param_idx], call_ctx.src, call_ctx.index
+    )
+    if not method_name:
+        return None
+    if obj_arg.type == "call":
+        return _dispatch_call_target(obj_arg, method_name, call_ctx)
+    return _dispatch_ref_target(obj_arg, method_name, call_ctx)
+
+
+def _resolve_googleapiclient_path(
+    root_attrs: list[str],
+    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    service_hint: str,
+) -> str | None:
+    exec_idx = next((i for i, step in enumerate(steps) if step[0] == "execute"), -1)
+    if exec_idx < 1:
+        return None
+    chain_parts = root_attrs + [step[0] for step in steps[:exec_idx]]
+    joined = ".".join(chain_parts)
+    if service_hint:
+        return f"googleapiclient/{service_hint}.{joined}"
+    return f"googleapiclient/{joined}"
 
 
 def try_sdk_var_call(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     last_attr: str,
-    rel_path: str,
-    line: int,
-    fn: str,
     fn_short_scope: str,
-    index: RepoIndex,
-    sdk_vars: dict[str, tuple[str, str]],
-    specs: dict[str, SdkSpec],
+    call_ctx: SdkCallContext,
     calls: list[OutboundCall],
 ) -> bool:
     """Handle calls on bound SDK client variables (returns True if handled)."""
     root_parts = root_text.split(".")
-    root_base = root_parts[0]
-    root_attrs = root_parts[1:]
-    if root_base not in sdk_vars:
+    root_base, root_attrs = root_parts[0], root_parts[1:]
+    if root_base not in call_ctx.sdk_vars:
         return False
 
-    sname, svc_hint = sdk_vars[root_base]
-    sp = specs[sname]
-    if fn_short_scope in index.dispatch_wrapper_names:
-        return True
-    exec_idx = next((i for i, s in enumerate(steps) if s[0] == "execute"), -1)
-    if sname == "googleapiclient":
-        if exec_idx >= 1:
-            chain_parts = root_attrs + [s[0] for s in steps[:exec_idx]]
-            path = (
-                f"googleapiclient/{svc_hint}.{'.'.join(chain_parts)}"
-                if svc_hint
-                else f"googleapiclient/{'.'.join(chain_parts)}"
-            )
-            calls.append(
-                OutboundCall(
-                    file=rel_path,
-                    line=line,
-                    function=fn,
-                    protocol="http",
-                    method="CALL",
-                    base="",
-                    path=path,
-                )
-            )
+    sdk_name, service_hint = call_ctx.sdk_vars[root_base]
+    spec = call_ctx.specs[sdk_name]
+    if fn_short_scope in call_ctx.index.dispatch_wrapper_names:
         return True
 
-    call_attr = last_attr if sp.chained_resource_style else steps[0][0]
-    if call_attr in sp.deny_methods:
+    if sdk_name == "googleapiclient":
+        path = _resolve_googleapiclient_path(root_attrs, steps, service_hint)
+        if path is not None:
+            calls.append(_make_sdk_call(call_ctx, path))
         return True
-    if sp.allow_methods and call_attr not in sp.allow_methods:
-        if not (sname == "jira" and svc_hint == "issue" and call_attr in ("update", "delete")):
-            return True
-    if sname == "boto3" and svc_hint:
-        path = f"boto3/{svc_hint}.{call_attr}"
-    elif sp.class_suffixes and svc_hint:
-        path = f"{sname}/{svc_hint}.{call_attr}"
-    elif sname == "jira" and svc_hint:
-        path = f"jira/{svc_hint}.{call_attr}"
-    elif sp.chained_resource_style and (root_attrs or len(steps) >= 2):
-        chain_parts = root_attrs + [s[0] for s in steps]
-        path = f"{sname}/{'.'.join(chain_parts)}"
-    else:
-        path = f"{sname}/{call_attr}"
-    calls.append(
-        OutboundCall(
-            file=rel_path,
-            line=line,
-            function=fn,
-            protocol="http",
-            method="CALL",
-            base="",
-            path=path,
-        )
+
+    call_attr = last_attr if spec.chained_resource_style else steps[0][0]
+    if call_attr in spec.deny_methods:
+        return True
+    is_jira_issue_mut = sdk_name == "jira" and service_hint == "issue" and call_attr in (
+        "update",
+        "delete",
     )
+    if spec.allow_methods and call_attr not in spec.allow_methods and not is_jira_issue_mut:
+        return True
+
+    if service_hint and (sdk_name in ("boto3", "jira") or spec.class_suffixes):
+        path = f"{sdk_name}/{service_hint}.{call_attr}"
+    elif spec.chained_resource_style and (root_attrs or len(steps) >= 2):
+        chain_parts = root_attrs + [step[0] for step in steps]
+        path = f"{sdk_name}/{'.'.join(chain_parts)}"
+    else:
+        path = f"{sdk_name}/{call_attr}"
+    calls.append(_make_sdk_call(call_ctx, path))
     return True
 
 
@@ -195,33 +188,21 @@ def try_module_sdk_call(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     last_attr: str,
-    rel_path: str,
-    line: int,
-    fn: str,
+    call_ctx: SdkCallContext,
     active_specs: dict[str, SdkSpec],
     calls: list[OutboundCall],
 ) -> bool:
     """Handle module-style SDK calls like `stripe.Customer.create(...)`."""
     root_parts = root_text.split(".")
-    root_base = root_parts[0]
-    root_attrs = root_parts[1:]
-    for sname, sp in active_specs.items():
-        if sp.module_call_style and root_base in sp.imports:
-            if last_attr in sp.deny_methods or (
-                sp.allow_methods and last_attr not in sp.allow_methods
-            ):
-                return True
-            sub_parts = root_attrs + [s[0] for s in steps]
-            calls.append(
-                OutboundCall(
-                    file=rel_path,
-                    line=line,
-                    function=fn,
-                    protocol="http",
-                    method="CALL",
-                    base="",
-                    path=f"{sname}/{'.'.join(sub_parts)}",
-                )
-            )
+    root_base, root_attrs = root_parts[0], root_parts[1:]
+    for sdk_name, spec in active_specs.items():
+        if not (spec.module_call_style and root_base in spec.imports):
+            continue
+        if last_attr in spec.deny_methods or (
+            spec.allow_methods and last_attr not in spec.allow_methods
+        ):
             return True
+        sub_parts = root_attrs + [step[0] for step in steps]
+        calls.append(_make_sdk_call(call_ctx, f"{sdk_name}/{'.'.join(sub_parts)}"))
+        return True
     return False

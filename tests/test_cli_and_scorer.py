@@ -22,7 +22,7 @@ def test_scanner_skips_test_files_and_unsupported_langs(tmp_path: Path) -> None:
     assert [c["variable"] for c in data["config_reads"]] == ["X"]
 
 
-def test_unimplemented_cli_flags_return_exit_2(tmp_path: Path) -> None:
+def test_llm_flag_without_hook_returns_exit_2(tmp_path: Path) -> None:
     out = tmp_path / "facts.json"
     assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
 
@@ -62,3 +62,39 @@ def test_scanner_handles_uppercase_yaml_suffix(tmp_path: Path) -> None:
     data = json.loads(out.read_text(encoding="utf-8"))
     assert list(data["files"].keys()) == ["LOGGING.YAML"]
     assert len(data["log_formats"]) == 1
+
+
+def test_cli_missing_or_invalid_inputs_return_exit_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path / "missing_dir"), "--out", str(out)]) == 2
+    assert "directory not found" in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                "extract",
+                str(tmp_path),
+                "--tables",
+                str(tmp_path / "missing_tables.txt"),
+                "--out",
+                str(out),
+            ]
+        )
+        == 2
+    )
+    assert "tables file not found" in capsys.readouterr().err
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{", encoding="utf-8")
+    truth = tmp_path / "truth.json"
+    truth.write_text("{}", encoding="utf-8")
+    assert main(["score", str(bad_json), "--truth", str(truth)]) == 2
+    assert "failed to read score inputs" in capsys.readouterr().err
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[]", encoding="utf-8")
+    assert main(["score", str(list_json), "--truth", str(truth)]) == 2
+    assert "JSON objects" in capsys.readouterr().err

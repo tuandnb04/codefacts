@@ -17,8 +17,6 @@ from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, Unre
 DEFAULT_TOKEN_BUDGET = 2_000_000
 MAX_SCHEMA_TABLES = 40
 
-_SnippetCutter = SnippetCutter
-
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -51,7 +49,7 @@ def resolve_with_llm(
     stats = LlmStats()
     scope_files = set(report.files) if changed_files is None else changed_files
     allowed = _build_allowed_schema(ctx)
-    cutter = _SnippetCutter(ctx.root)
+    cutter = SnippetCutter(ctx.root)
 
     existing_db = {(d.file, d.line, d.op, d.table) for d in report.db_accesses}
     existing_log_locs = {(lw.file, lw.line) for lw in report.log_writes}

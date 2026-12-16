@@ -48,6 +48,56 @@ def _is_sql_receiver(root_text: str, scope: FunctionScope, src: bytes) -> bool:
     return False
 
 
+def _extract_prefetch_related_objects(
+    node: Node,
+    rel_path: str,
+    line: int,
+    fn: str,
+    src: bytes,
+    scope: FunctionScope,
+    consts: ChainMap[str, str],
+    index: RepoIndex,
+    ctx: AnalyzerContext,
+    accesses: list[DbAccess],
+) -> None:
+    pos_args, _ = call_args(node)
+    if len(pos_args) < 2:
+        return
+    obj_node = pos_args[0]
+    if obj_node.type == "list" and obj_node.named_children:
+        obj_node = obj_node.named_children[0]
+    base_model = resolve_expr_model(obj_node, src, scope, index, allow_guess=False)
+    if base_model is None:
+        return
+    for lookup_path in extract_lookup_strings(pos_args[1:], src, scope, consts):
+        for rel_model in resolve_relation_path_models(base_model, lookup_path, index):
+            resolved_table = index.resolve_table(rel_model.table, ctx)
+            if resolved_table:
+                accesses.append(
+                    DbAccess(
+                        file=rel_path,
+                        line=line,
+                        function=fn,
+                        op="read",
+                        table=resolved_table,
+                    )
+                )
+
+
+_RAW_SQL_METHODS = frozenset(
+    {"execute", "executemany", "executescript", "fetch", "fetchrow", "fetchval", "fetchmany"}
+)
+_VECTORSTORE_METHODS = frozenset(
+    {
+        "similarity_search",
+        "asimilarity_search",
+        "max_marginal_relevance_search",
+        "add_texts",
+        "add_documents",
+    }
+)
+
+
 def extract_db_accesses(
     rel_path: str,
     tree: Tree,
@@ -81,30 +131,13 @@ def extract_db_accesses(
         if not steps:
             fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
             if fn_short == "prefetch_related_objects":
-                ppos, _ = call_args(node)
-                if len(ppos) >= 2:
-                    obj_n = ppos[0]
-                    if obj_n.type == "list" and obj_n.named_children:
-                        obj_n = obj_n.named_children[0]
-                    base_m = resolve_expr_model(obj_n, src, scope, index, allow_guess=False)
-                    if base_m is not None:
-                        for lpath in extract_lookup_strings(ppos[1:], src, scope, consts):
-                            for rm in resolve_relation_path_models(base_m, lpath, index):
-                                rtbl = index.resolve_table(rm.table, ctx)
-                                if rtbl:
-                                    accesses.append(
-                                        DbAccess(
-                                            file=rel_path,
-                                            line=line,
-                                            function=fn,
-                                            op="read",
-                                            table=rtbl,
-                                        )
-                                    )
+                _extract_prefetch_related_objects(
+                    node, rel_path, line, fn, src, scope, consts, index, ctx, accesses
+                )
             continue
 
         root_text = node_text(root, src)
-        step_names = [s[0] for s in steps]
+        step_names = [step[0] for step in steps]
 
         dj_models, handled = resolve_django_target(
             root,
@@ -161,18 +194,10 @@ def extract_db_accesses(
         ):
             continue
 
-        if len(steps) == 1 and step_names[0] in (
-            "execute",
-            "executemany",
-            "executescript",
-            "fetch",
-            "fetchrow",
-            "fetchval",
-            "fetchmany",
-        ):
-            pos = steps[0][2]
-            if pos and _is_sql_receiver(root_text, scope, src):
-                sql_str = resolve_sql_expr(pos[0], src, scope, consts, index)
+        if len(steps) == 1 and step_names[0] in _RAW_SQL_METHODS:
+            pos_args = steps[0][2]
+            if pos_args and _is_sql_receiver(root_text, scope, src):
+                sql_str = resolve_sql_expr(pos_args[0], src, scope, consts, index)
                 is_fetch = step_names[0].startswith("fetch")
                 if sql_str and SQL_KEYWORDS.search(sql_str):
                     extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
@@ -187,23 +212,21 @@ def extract_db_accesses(
                     )
             continue
 
-        if len(steps) == 1 and step_names[0] in (
-            "similarity_search",
-            "asimilarity_search",
-            "max_marginal_relevance_search",
-            "add_texts",
-            "add_documents",
+        if (
+            len(steps) == 1
+            and step_names[0] in _VECTORSTORE_METHODS
+            and (
+                imap.has_package("langchain_google_alloydb_pg")
+                or imap.has_package("langchain_postgres")
+            )
         ):
-            if imap.has_package("langchain_google_alloydb_pg") or imap.has_package(
-                "langchain_postgres"
-            ):
-                unresolved.append(
-                    UnresolvedItem(
-                        file=rel_path,
-                        line=line,
-                        kind="db_access",
-                        reason="VectorStore table_name comes from configuration variable",
-                    )
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="db_access",
+                    reason="VectorStore table_name comes from configuration variable",
                 )
+            )
 
     return accesses, unresolved

@@ -10,7 +10,7 @@ import pytest
 from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main
 from codefacts.llm import LlmStats, load_complete_fn_hook, load_prompt_blob, resolve_with_llm
-from codefacts.llm.resolver import _SnippetCutter
+from codefacts.llm.snippets import SnippetCutter
 from codefacts.pipeline import _load_rules_blob, extract_repo
 from codefacts.schema import (
     CodeFactsReport,
@@ -61,7 +61,7 @@ def test_snippet_cutter_caps_long_function(tmp_path: Path) -> None:
         f"import os\nfrom pathlib import Path\n\ndef big_fn():\n{body_lines}\n    return x_100\n",
         encoding="utf-8",
     )
-    cutter = _SnippetCutter(tmp_path)
+    cutter = SnippetCutter(tmp_path)
     fn_name, snippet = cutter.cut("big.py", 105)
     assert fn_name == "big_fn"
     assert "import os" in snippet
@@ -442,7 +442,7 @@ def test_snippet_cutter_preserves_full_budget_near_function_end(tmp_path: Path) 
         f"import os\n\ndef big_fn():\n{body_lines}\n    return x_159\n",
         encoding="utf-8",
     )
-    cutter = _SnippetCutter(tmp_path)
+    cutter = SnippetCutter(tmp_path)
     fn_name, snippet = cutter.cut("big.py", 164)
     assert fn_name == "big_fn"
     assert "164:" in snippet

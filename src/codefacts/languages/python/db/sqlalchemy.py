@@ -24,7 +24,7 @@ from codefacts.schema import DbAccess, UnresolvedItem
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class _SaCallCtx:
     rel_path: str
     line: int
@@ -37,32 +37,6 @@ class _SaCallCtx:
     ctx: AnalyzerContext
     accesses: list[DbAccess]
     unresolved: list[UnresolvedItem]
-
-    def __init__(
-        self,
-        rel_path: str,
-        line: int,
-        fn: str,
-        src: bytes,
-        scope: FunctionScope,
-        imap: ImportMap,
-        consts: Mapping[str, str],
-        index: RepoIndex,
-        ctx: AnalyzerContext,
-        accesses: list[DbAccess],
-        unresolved: list[UnresolvedItem],
-    ) -> None:
-        object.__setattr__(self, "rel_path", rel_path)
-        object.__setattr__(self, "line", line)
-        object.__setattr__(self, "fn", fn)
-        object.__setattr__(self, "src", src)
-        object.__setattr__(self, "scope", scope)
-        object.__setattr__(self, "imap", imap)
-        object.__setattr__(self, "consts", consts)
-        object.__setattr__(self, "index", index)
-        object.__setattr__(self, "ctx", ctx)
-        object.__setattr__(self, "accesses", accesses)
-        object.__setattr__(self, "unresolved", unresolved)
 
 
 def is_sqlalchemy_session_var(

@@ -25,6 +25,7 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.outbound.bindings import ScopeBindings, bind_scope_vars
 from codefacts.languages.python.outbound.sdk_calls import (
+    SdkCallContext,
     try_dispatch_wrapper,
     try_module_sdk_call,
     try_sdk_var_call,
@@ -111,15 +112,16 @@ def _emit_resolved_http_calls(
         site.cls_name,
     )
     if candidates:
-        for base, path in candidates:
-            if not base:
+        for cand_base, cand_path in candidates:
+            resolved_base, resolved_path = cand_base, cand_path
+            if not resolved_base:
                 if require_relative_path:
-                    if fallback_base and path.startswith("/"):
-                        base = fallback_base
-                    elif base_prefix and path.startswith("/"):
-                        path = base_prefix.rstrip("/") + path
-                elif fallback_base and not path.startswith(("http://", "https://")):
-                    base = fallback_base
+                    if fallback_base and resolved_path.startswith("/"):
+                        resolved_base = fallback_base
+                    elif base_prefix and resolved_path.startswith("/"):
+                        resolved_path = base_prefix.rstrip("/") + resolved_path
+                elif fallback_base and not resolved_path.startswith(("http://", "https://")):
+                    resolved_base = fallback_base
             file_ctx.calls.append(
                 OutboundCall(
                     file=file_ctx.rel_path,
@@ -127,8 +129,8 @@ def _emit_resolved_http_calls(
                     function=site.fn,
                     protocol="http",
                     method=method,
-                    base=base,
-                    path=path,
+                    base=resolved_base,
+                    path=resolved_path,
                 )
             )
     else:
@@ -142,23 +144,26 @@ def _emit_resolved_http_calls(
         )
 
 
+def _build_sdk_call_ctx(file_ctx: _OutboundFileCtx, site: _CallSite) -> SdkCallContext:
+    return SdkCallContext(
+        rel_path=file_ctx.rel_path,
+        line=site.line,
+        function=site.fn,
+        src=file_ctx.src,
+        imports=file_ctx.imap,
+        index=file_ctx.index,
+        scope=site.scope,
+        sdk_vars=site.bindings.sdk_vars,
+        specs=file_ctx.specs,
+    )
+
+
 def _try_standalone_call(
     node: Node,
     file_ctx: _OutboundFileCtx,
     site: _CallSite,
 ) -> None:
-    wrapped = try_dispatch_wrapper(
-        node,
-        file_ctx.rel_path,
-        site.line,
-        site.fn,
-        file_ctx.src,
-        file_ctx.imap,
-        file_ctx.index,
-        site.scope,
-        site.bindings.sdk_vars,
-        file_ctx.specs,
-    )
+    wrapped = try_dispatch_wrapper(node, _build_sdk_call_ctx(file_ctx, site))
     if wrapped is not None:
         file_ctx.calls.append(wrapped)
         return
@@ -494,23 +499,19 @@ def extract_outbound_calls(
             )
             continue
 
+        sdk_ctx = _build_sdk_call_ctx(file_ctx, site)
         if try_sdk_var_call(
             root_text,
             steps,
             last_attr,
-            rel_path,
-            line,
-            fn,
             fn_short_scope,
-            index,
-            bindings.sdk_vars,
-            specs,
+            sdk_ctx,
             calls,
         ):
             continue
 
         if try_module_sdk_call(
-            root_text, steps, last_attr, rel_path, line, fn, active_specs, calls
+            root_text, steps, last_attr, sdk_ctx, active_specs, calls
         ):
             continue
 

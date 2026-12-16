@@ -165,4 +165,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
 
 def register_builtin_sdks() -> None:
     for spec in _BUILTIN_SPECS:
-        register_sdk_spec(spec)
+        register_sdk_spec(spec, replace=False)
+
+
+register_builtin_sdks()

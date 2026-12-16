@@ -14,9 +14,9 @@ class DbAccess:
     function: str
     op: str  # "read" | "write"
     table: str
-    filter_columns: list[str] = field(default_factory=lambda: list[str]())
-    join_columns: list[str] = field(default_factory=lambda: list[str]())
-    conditions: list[str] = field(default_factory=lambda: list[str]())
+    filter_columns: list[str] = field(default_factory=list)
+    join_columns: list[str] = field(default_factory=list)
+    conditions: list[str] = field(default_factory=list)
     found_by: str = "rule"
 
     def __post_init__(self) -> None:
@@ -61,7 +61,7 @@ class LogWrite:
     file: str
     line: int
     function: str
-    fields: list[LogField] = field(default_factory=lambda: list[LogField]())
+    fields: list[LogField] = field(default_factory=list)
     found_by: str = "rule"
 
     def to_dict(self) -> dict[str, Any]:
@@ -168,13 +168,13 @@ class UnresolvedItem:
 class CodeFactsReport:
     analyzer_version: str
     complete: bool = True
-    files: dict[str, str] = field(default_factory=lambda: dict[str, str]())
-    db_accesses: list[DbAccess] = field(default_factory=lambda: list[DbAccess]())
-    log_writes: list[LogWrite] = field(default_factory=lambda: list[LogWrite]())
-    log_formats: list[LogFormat] = field(default_factory=lambda: list[LogFormat]())
-    config_reads: list[ConfigRead] = field(default_factory=lambda: list[ConfigRead]())
-    outbound_calls: list[OutboundCall] = field(default_factory=lambda: list[OutboundCall]())
-    unresolved: list[UnresolvedItem] = field(default_factory=lambda: list[UnresolvedItem]())
+    files: dict[str, str] = field(default_factory=dict)
+    db_accesses: list[DbAccess] = field(default_factory=list)
+    log_writes: list[LogWrite] = field(default_factory=list)
+    log_formats: list[LogFormat] = field(default_factory=list)
+    config_reads: list[ConfigRead] = field(default_factory=list)
+    outbound_calls: list[OutboundCall] = field(default_factory=list)
+    unresolved: list[UnresolvedItem] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

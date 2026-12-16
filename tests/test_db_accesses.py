@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main
+from codefacts.languages.python.indexing.models import RepoIndex
 
 
 def test_django_orm_and_tables_whitelist(tmp_path: Path) -> None:
@@ -462,3 +464,15 @@ def save_cyclic(session: Session) -> None:
     assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["db_accesses"] == []
+
+
+def test_resolve_table_prefers_public_and_rejects_ambiguous_multi_schema(tmp_path: Path) -> None:
+    idx = RepoIndex()
+    ctx_with_public = AnalyzerContext(root=tmp_path, tables=["audit.users", "public.users"])
+    assert idx.resolve_table("audit.users", ctx_with_public) == "audit.users"
+    assert idx.resolve_table("users", ctx_with_public) == "public.users"
+
+    ctx_ambiguous = AnalyzerContext(root=tmp_path, tables=["tenant_a.users", "tenant_b.users"])
+    assert idx.resolve_table("tenant_b.users", ctx_ambiguous) == "tenant_b.users"
+    assert idx.resolve_table("users", ctx_ambiguous, strict_whitelist=True) is None
+    assert idx.resolve_table("users", ctx_ambiguous, strict_whitelist=False) == "users"

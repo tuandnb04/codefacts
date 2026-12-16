@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
@@ -65,34 +65,35 @@ def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]]
         for doc in yaml.safe_load_all(text):
             if not isinstance(doc, dict):
                 continue
-            kind = str(doc.get("kind", ""))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-            meta = doc.get("metadata") or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            name = str(meta.get("name", ""))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            kind = str(doc.get("kind", ""))
+            meta = doc.get("metadata") or {}
+            name = str(meta.get("name", "")) if isinstance(meta, dict) else ""
             if kind == "Service" and name:
                 k8s_services.add(name)
             elif kind == "Deployment" and name:
                 env_map: dict[str, str] = {}
-                spec: Any = doc.get("spec")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                template: Any = spec.get("template") if isinstance(spec, dict) else {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                pod_spec: Any = template.get("spec") if isinstance(template, dict) else {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                containers: list[Any] = []
-                if isinstance(pod_spec, dict):
-                    raw_containers: Any = pod_spec.get("containers")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                    if isinstance(raw_containers, list):
-                        containers = raw_containers
+                spec = doc.get("spec")
+                template = spec.get("template") if isinstance(spec, dict) else None
+                pod_spec = template.get("spec") if isinstance(template, dict) else None
+                containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+                if not isinstance(containers, list):
+                    containers = []
                 for c in containers:
                     if not isinstance(c, dict):
                         continue
-                    env_items = cast(list[Any], cast(dict[str, Any], c).get("env") or [])
+                    env_items = c.get("env") or []
+                    if not isinstance(env_items, list):
+                        continue
                     for item in env_items:
                         if isinstance(item, dict) and "name" in item and "value" in item:
-                            env_map[str(item["name"])] = str(item["value"])  # pyright: ignore[reportUnknownArgumentType]
+                            env_map[str(item["name"])] = str(item["value"])
                 dep_env[name] = env_map
     return dep_env, k8s_services
 
 
 def _target_service_from_addr(addr: str, k8s_services: set[str]) -> str:
-    host = addr.split("://")[-1].split("/")[0].split(":")[0].strip()
+    host_port = addr.rsplit("://", maxsplit=1)[-1].split("/", maxsplit=1)[0]
+    host = host_port.split(":", maxsplit=1)[0].strip()
     if host in k8s_services:
         return host
     return ""

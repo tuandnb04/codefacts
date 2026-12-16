@@ -73,21 +73,211 @@ _HTTP_CLIENT_TOKENS = (
 )
 
 
+def _collect_django_app_dirs(files: list[tuple[str, Path, str]]) -> set[str]:
+    app_dirs: set[str] = set()
+    for rel_path, abs_path, _ in files:
+        rel_obj = Path(rel_path)
+        if rel_obj.name == "apps.py" or (abs_path.parent / "migrations").is_dir():
+            app_dirs.add(rel_obj.parent.as_posix())
+    return app_dirs
+
+
+def _index_if_branch_constants(
+    stmt: Node, rel_path: str, src: bytes, index: RepoIndex
+) -> None:
+    for branch in stmt.named_children:
+        if branch.type not in ("block", "else_clause"):
+            continue
+        for branch_stmt in walk(branch):
+            if branch_stmt.type != "assignment":
+                continue
+            branch_left = branch_stmt.child_by_field_name("left")
+            branch_right = branch_stmt.child_by_field_name("right")
+            if branch_left is None or branch_left.type != "identifier" or branch_right is None:
+                continue
+            var_name = node_text(branch_left, src)
+            str_val = eval_string_expr(branch_right, src, index.global_constants)
+            if str_val is not None:
+                index.module_constants.setdefault((rel_path, var_name), str_val)
+                index.global_constants.setdefault(var_name, str_val)
+
+
+def _index_sa_core_table(
+    var_name: str, call_node: Node, src: bytes, index: RepoIndex, ctx: AnalyzerContext
+) -> None:
+    table_pos, table_kwargs = call_args(call_node)
+    if not table_pos or table_pos[0].type != "string":
+        return
+    raw_table = strip_quotes(node_text(table_pos[0], src))
+    schema_name = (
+        strip_quotes(node_text(table_kwargs["schema"], src))
+        if "schema" in table_kwargs
+        else index.sa_default_schema
+    )
+    raw_full = f"{schema_name}.{raw_table}" if schema_name else raw_table
+    resolved_table = index.resolve_table(raw_full, ctx, strict_whitelist=False) or raw_full
+
+    columns: set[str] = set()
+    pk_col = "id"
+    for arg_node in table_pos[2:]:
+        if arg_node.type != "call":
+            continue
+        arg_fn = node_text(arg_node.child_by_field_name("function"), src).split(".")[-1]
+        if arg_fn != "Column":
+            continue
+        col_pos, col_kwargs = call_args(arg_node)
+        if col_pos and col_pos[0].type == "string":
+            col_name = strip_quotes(node_text(col_pos[0], src))
+            columns.add(col_name)
+            if "primary_key" in col_kwargs and node_text(col_kwargs["primary_key"], src) == "True":
+                pk_col = col_name
+
+    index.sa_models[var_name] = SqlAlchemyModelInfo(
+        name=var_name,
+        table=resolved_table,
+        pk_column=pk_col,
+        columns=columns,
+    )
+
+
+def _index_module_assignments(
+    rel_path: str, tree: Tree, src: bytes, index: RepoIndex, ctx: AnalyzerContext
+) -> None:
+    imports = index.imports_by_file[rel_path]
+    for stmt in tree.root_node.named_children:
+        if stmt.type == "if_statement":
+            _index_if_branch_constants(stmt, rel_path, src, index)
+            continue
+        if stmt.type != "expression_statement" or not stmt.named_children:
+            continue
+        expr = stmt.named_children[0]
+        if expr.type != "assignment":
+            continue
+        left = expr.child_by_field_name("left")
+        right = expr.child_by_field_name("right")
+        if left is None or left.type != "identifier" or right is None:
+            continue
+
+        var_name = node_text(left, src)
+        rhs_text = node_text(right, src)
+        str_val = eval_string_expr(right, src, index.global_constants)
+        if str_val is not None:
+            index.module_constants[(rel_path, var_name)] = str_val
+            index.global_constants.setdefault(var_name, str_val)
+
+        if any(tok in rhs_text for tok in _CONFIG_CALL_TOKENS):
+            index.config_names.add(var_name)
+        elif right.type == "call":
+            callee_name = node_text(right.child_by_field_name("function"), src)
+            sym_mod, sym_orig = imports.symbols.get(callee_name, ("", ""))
+            if (sym_mod == "os" and sym_orig == "getenv") or (
+                sym_mod in ("decouple", "starlette.config") and sym_orig == "config"
+            ):
+                index.config_names.add(var_name)
+            if callee_name.split(".")[-1] == "Table" and imports.has_package("sqlalchemy"):
+                _index_sa_core_table(var_name, right, src, index, ctx)
+
+        if any(tok in rhs_text for tok in _HTTP_CLIENT_TOKENS):
+            index.http_client_symbols.add(var_name)
+
+
+def _index_class_definitions(
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    formatter_parents: dict[str, list[str]],
+    pydantic_classes: set[str],
+    sa_mixin_cols: dict[str, set[str]],
+    index: RepoIndex,
+) -> None:
+    for node in walk(tree.root_node):
+        if node.type != "class_definition":
+            continue
+        class_name = node_text(node.child_by_field_name("name"), src)
+        bases = extract_bases(node, src)
+        raw_classes.append((rel_path, node, src, bases))
+        formatter_parents[class_name] = bases
+        if any("Formatter" in base for base in bases):
+            index.formatter_classes.add(class_name)
+        if any(base in pydantic_classes for base in bases):
+            pydantic_classes.add(class_name)
+
+        is_base_settings = "BaseSettings" in bases or "BaseSettings" in node_text(
+            node.child_by_field_name("superclasses"), src
+        )
+        body = node.child_by_field_name("body")
+        if body is None:
+            continue
+        cols = sa_mixin_cols.setdefault(class_name, set())
+        for class_stmt in walk(body):
+            if class_stmt.type != "assignment":
+                continue
+            attr_left = class_stmt.child_by_field_name("left")
+            attr_right = class_stmt.child_by_field_name("right")
+            if attr_left is None or attr_left.type != "identifier":
+                continue
+            attr_name = node_text(attr_left, src)
+            if attr_right is not None and attr_right.type == "call":
+                fn_short = node_text(attr_right.child_by_field_name("function"), src).split(".")[-1]
+                if fn_short in ("Column", "mapped_column"):
+                    cols.add(attr_name)
+            elif attr_right is not None and attr_right.type == "string":
+                index.enum_values[(class_name, attr_name)] = strip_quotes(
+                    node_text(attr_right, src)
+                )
+            if is_base_settings and attr_name != "model_config" and not attr_name.startswith("_"):
+                index.config_names.add(attr_name)
+
+
+def _propagate_class_hierarchies(
+    formatter_parents: dict[str, list[str]],
+    pydantic_classes: set[str],
+    index: RepoIndex,
+) -> None:
+    changed = True
+    while changed:
+        changed = False
+        for class_name, bases in formatter_parents.items():
+            if class_name not in index.formatter_classes and any(
+                base in index.formatter_classes for base in bases
+            ):
+                index.formatter_classes.add(class_name)
+                changed = True
+            if class_name not in pydantic_classes and any(
+                base in pydantic_classes for base in bases
+            ):
+                pydantic_classes.add(class_name)
+                changed = True
+
+
+def _index_env_wrapper_assignments(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
+    if not index.env_wrappers:
+        return
+    for src, tree in trees.values():
+        for stmt in tree.root_node.named_children:
+            if stmt.type != "expression_statement" or not stmt.named_children:
+                continue
+            expr = stmt.named_children[0]
+            if expr.type != "assignment":
+                continue
+            left = expr.child_by_field_name("left")
+            right = expr.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                rhs_text = node_text(right, src)
+                if any(wrapper in rhs_text for wrapper in index.env_wrappers):
+                    index.config_names.add(node_text(left, src))
+
+
 def build_repo_index(
     files: list[tuple[str, Path, str]],
     ctx: AnalyzerContext,
     trees: dict[str, tuple[bytes, Tree]],
 ) -> RepoIndex:
     """Run Pass 1 over all Python files to build RepoIndex."""
-    idx = RepoIndex()
+    index = RepoIndex()
     parser = Parser(PY_LANGUAGE)
-
-    app_dirs: set[str] = set()
-    for rel_path, abs_path, _ in files:
-        p = Path(rel_path)
-        if p.name == "apps.py" or (abs_path.parent / "migrations").is_dir():
-            app_dirs.add(p.parent.as_posix())
-
+    app_dirs = _collect_django_app_dirs(files)
     raw_classes: list[tuple[str, Node, bytes, list[str]]] = []
     formatter_parents: dict[str, list[str]] = {}
     pydantic_classes: set[str] = set(PYDANTIC_BASES)
@@ -97,171 +287,32 @@ def build_repo_index(
         src = abs_path.read_bytes()
         tree = parser.parse(src)
         trees[rel_path] = (src, tree)
-        idx.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
+        index.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
         src_text = src.decode("utf-8", errors="ignore")
 
-        if not idx.sa_default_schema:
-            m = SCHEMA_TRANSLATE_RE.search(src_text)
-            if m:
-                idx.sa_default_schema = SCHEMA_PREFIX_SUB_RE.sub("default", m.group(1))
+        if not index.sa_default_schema:
+            match = SCHEMA_TRANSLATE_RE.search(src_text)
+            if match:
+                index.sa_default_schema = SCHEMA_PREFIX_SUB_RE.sub("default", match.group(1))
 
-        for stmt in tree.root_node.named_children:
-            if stmt.type == "if_statement":
-                for branch in stmt.named_children:
-                    if branch.type in ("block", "else_clause"):
-                        for bstmt in walk(branch):
-                            if bstmt.type == "assignment":
-                                bl = bstmt.child_by_field_name("left")
-                                br = bstmt.child_by_field_name("right")
-                                if bl is not None and bl.type == "identifier" and br is not None:
-                                    bl_name = node_text(bl, src)
-                                    sval = eval_string_expr(br, src, idx.global_constants)
-                                    if sval is not None:
-                                        idx.module_constants.setdefault((rel_path, bl_name), sval)
-                                        idx.global_constants.setdefault(bl_name, sval)
-                continue
-            if stmt.type != "expression_statement" or not stmt.named_children:
-                continue
-            expr = stmt.named_children[0]
-            if expr.type != "assignment":
-                continue
-            left = expr.child_by_field_name("left")
-            right = expr.child_by_field_name("right")
-            if left is None or left.type != "identifier" or right is None:
-                continue
-            lname = node_text(left, src)
-            rtext = node_text(right, src)
-            sval = eval_string_expr(right, src, idx.global_constants)
-            if sval is not None:
-                idx.module_constants[(rel_path, lname)] = sval
-                idx.global_constants.setdefault(lname, sval)
-            if any(tok in rtext for tok in _CONFIG_CALL_TOKENS):
-                idx.config_names.add(lname)
-            elif right.type == "call":
-                rfn_t = node_text(right.child_by_field_name("function"), src)
-                sym_mod, sym_orig = idx.imports_by_file[rel_path].symbols.get(rfn_t, ("", ""))
-                if (sym_mod == "os" and sym_orig == "getenv") or (
-                    sym_mod in ("decouple", "starlette.config") and sym_orig == "config"
-                ):
-                    idx.config_names.add(lname)
-                if (
-                    rfn_t.split(".")[-1] == "Table"
-                    and idx.imports_by_file[rel_path].has_package("sqlalchemy")
-                ):
-                    t_pos, t_kw = call_args(right)
-                    if t_pos and t_pos[0].type == "string":
-                        raw_tbl_name = strip_quotes(node_text(t_pos[0], src))
-                        schema_name = (
-                            strip_quotes(node_text(t_kw["schema"], src))
-                            if "schema" in t_kw
-                            else idx.sa_default_schema
-                        )
-                        raw_full = f"{schema_name}.{raw_tbl_name}" if schema_name else raw_tbl_name
-                        resolved_tbl = (
-                            idx.resolve_table(raw_full, ctx, strict_whitelist=False) or raw_full
-                        )
-                        tbl_cols: set[str] = set()
-                        tbl_pk = "id"
-                        for arg_node in t_pos[2:]:
-                            if arg_node.type == "call":
-                                arg_fn = node_text(
-                                    arg_node.child_by_field_name("function"), src
-                                ).split(".")[-1]
-                                if arg_fn == "Column":
-                                    c_pos, c_kw = call_args(arg_node)
-                                    if c_pos and c_pos[0].type == "string":
-                                        col_name = strip_quotes(node_text(c_pos[0], src))
-                                        tbl_cols.add(col_name)
-                                        if (
-                                            "primary_key" in c_kw
-                                            and node_text(c_kw["primary_key"], src) == "True"
-                                        ):
-                                            tbl_pk = col_name
-                        idx.sa_models[lname] = SqlAlchemyModelInfo(
-                            name=lname,
-                            table=resolved_tbl,
-                            pk_column=tbl_pk,
-                            columns=tbl_cols,
-                        )
-            if any(tok in rtext for tok in _HTTP_CLIENT_TOKENS):
-                idx.http_client_symbols.add(lname)
+        _index_module_assignments(rel_path, tree, src, index, ctx)
+        _index_class_definitions(
+            rel_path,
+            tree,
+            src,
+            raw_classes,
+            formatter_parents,
+            pydantic_classes,
+            sa_mixin_cols,
+            index,
+        )
 
-        for node in walk(tree.root_node):
-            if node.type != "class_definition":
-                continue
-            cname = node_text(node.child_by_field_name("name"), src)
-            bases = extract_bases(node, src)
-            raw_classes.append((rel_path, node, src, bases))
-            formatter_parents[cname] = bases
-            if any("Formatter" in b for b in bases):
-                idx.formatter_classes.add(cname)
-            if any(b in pydantic_classes for b in bases):
-                pydantic_classes.add(cname)
-            is_base_settings = "BaseSettings" in bases or "BaseSettings" in node_text(
-                node.child_by_field_name("superclasses"), src
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                cols = sa_mixin_cols.setdefault(cname, set())
-                for cnode in walk(body):
-                    if cnode.type != "assignment":
-                        continue
-                    al = cnode.child_by_field_name("left")
-                    ar = cnode.child_by_field_name("right")
-                    if (
-                        al is not None
-                        and al.type == "identifier"
-                        and ar is not None
-                        and ar.type == "call"
-                    ):
-                        fn_s = node_text(ar.child_by_field_name("function"), src).split(".")[-1]
-                        if fn_s in ("Column", "mapped_column"):
-                            cols.add(node_text(al, src))
-                    elif (
-                        al is not None
-                        and al.type == "identifier"
-                        and ar is not None
-                        and ar.type == "string"
-                    ):
-                        idx.enum_values[(cname, node_text(al, src))] = strip_quotes(
-                            node_text(ar, src)
-                        )
-                    if is_base_settings and al is not None and al.type == "identifier":
-                        f_id = node_text(al, src)
-                        if f_id != "model_config" and not f_id.startswith("_"):
-                            idx.config_names.add(f_id)
-
-    changed = True
-    while changed:
-        changed = False
-        for cname, bases in formatter_parents.items():
-            if cname not in idx.formatter_classes and any(
-                b in idx.formatter_classes for b in bases
-            ):
-                idx.formatter_classes.add(cname)
-                changed = True
-            if cname not in pydantic_classes and any(b in pydantic_classes for b in bases):
-                pydantic_classes.add(cname)
-                changed = True
-
-    index_orm_models(raw_classes, app_dirs, sa_mixin_cols, pydantic_classes, idx, ctx)
-    index_functions(trees, idx)
-    index_class_attributes(raw_classes, idx)
-    index_class_http_wrappers(raw_classes, idx)
-    index_module_http_wrappers(trees, idx)
-    index_fn_param_sdks(trees, idx)
-
-    if idx.env_wrappers:
-        for _rel_path, (src, tree) in trees.items():
-            for stmt in tree.root_node.named_children:
-                if stmt.type == "expression_statement" and stmt.named_children:
-                    expr = stmt.named_children[0]
-                    if expr.type == "assignment":
-                        left = expr.child_by_field_name("left")
-                        right = expr.child_by_field_name("right")
-                        if left is not None and left.type == "identifier" and right is not None:
-                            rt = node_text(right, src)
-                            if any(w in rt for w in idx.env_wrappers):
-                                idx.config_names.add(node_text(left, src))
-
-    return idx
+    _propagate_class_hierarchies(formatter_parents, pydantic_classes, index)
+    index_orm_models(raw_classes, app_dirs, sa_mixin_cols, pydantic_classes, index, ctx)
+    index_functions(trees, index)
+    index_class_attributes(raw_classes, index)
+    index_class_http_wrappers(raw_classes, index)
+    index_module_http_wrappers(trees, index)
+    index_fn_param_sdks(trees, index)
+    _index_env_wrapper_assignments(trees, index)
+    return index

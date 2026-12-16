@@ -64,20 +64,31 @@ def _cmd_version() -> int:
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
+    if not args.dir.is_dir():
+        print(f"Error: directory not found: {args.dir}", file=sys.stderr)
+        return 2
+    if args.tables is not None and not args.tables.is_file():
+        print(f"Error: tables file not found: {args.tables}", file=sys.stderr)
+        return 2
+
     llm_complete: CompleteFn | None = None
     if args.llm:
         llm_complete = _load_llm_hook()
         if llm_complete is None:
             return 2
 
-    report = extract_repo(
-        args.dir,
-        tables_path=args.tables,
-        previous_path=args.previous,
-        llm_complete=llm_complete,
-    )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(report.to_json(), encoding="utf-8", newline="\n")
+    try:
+        report = extract_repo(
+            args.dir,
+            tables_path=args.tables,
+            previous_path=args.previous,
+            llm_complete=llm_complete,
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report.to_json(), encoding="utf-8", newline="\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -97,8 +108,15 @@ def _load_llm_hook() -> CompleteFn | None:
 
 
 def _cmd_score(args: argparse.Namespace) -> int:
-    facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
-    truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
+    try:
+        facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
+        truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"Error: failed to read score inputs: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(facts_data, dict) or not isinstance(truth_data, dict):
+        print("Error: facts and truth files must contain JSON objects.", file=sys.stderr)
+        return 2
     scores = score_reports(facts_data, truth_data)
     for kind in _SCORE_KINDS:
         s = scores[kind]
