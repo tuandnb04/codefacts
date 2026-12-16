@@ -63,6 +63,7 @@ def _score_fact_kinds(
     for out_key, data_key in _FACT_SPECS:
         preds: list[dict[str, Any]] = facts_data.get(data_key, [])
         golds: list[dict[str, Any]] = truth_data.get(data_key, [])
+        # Greedy 1-to-1 matching ensures duplicate predictions cannot double-count one gold fact.
         matched_g: set[int] = set()
         tp = 0
         for p in preds:
@@ -160,6 +161,7 @@ def _score_silent_miss(
 def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
     if pred.get("file") != gold.get("file"):
         return False
+    # Spec section 6.2 permits up to a 2-line offset between predicted and gold locations.
     if abs(int(pred.get("line", 0)) - int(gold.get("line", 0))) > 2:
         return False
     if kind == "db_accesses":

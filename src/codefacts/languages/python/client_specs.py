@@ -87,6 +87,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="slack_sdk",
         imports=("slack_sdk", "slack_bolt"),
         client_classes=("WebClient", "AsyncWebClient", "WebhookClient"),
+        dispatch_methods=frozenset({"api_call"}),
     ),
     SdkSpec(
         name="googleapiclient",
@@ -191,10 +192,12 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
     """Return True if callee_name constructs an HTTP client (excluding SQLAlchemy Session)."""
     if callee_name in _DIRECT_HTTP_CLIENT_CTORS:
         return True
+    # Bare `Session()` is ambiguous with SQLAlchemy's `sqlalchemy.orm.Session`.
     if callee_name == "Session":
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0
         ].startswith("sqlalchemy")
+    # Bare `Client()` / `AsyncClient()` may belong to other SDKs unless imported from httpx.
     if callee_name in ("Client", "AsyncClient"):
         return imap.has_package("httpx") and imap.symbols.get(callee_name, ("", ""))[0] in (
             "",

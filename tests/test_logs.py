@@ -182,3 +182,86 @@ def run(catalog, dialog) -> None:
     lws = json.loads(out.read_text(encoding="utf-8"))["log_writes"]
     assert len(lws) == 1
     assert [f["name"] for f in lws[0]["fields"]] == ["ok"]
+
+
+def test_formatter_and_logger_false_positives_plus_xml_formats(tmp_path: Path) -> None:
+    (tmp_path / "non_logs.py").write_text(
+        "class PriceFormatter:\n"
+        "    def __init__(self, fmt: str) -> None:\n"
+        "        self.fmt = fmt\n"
+        "\n"
+        "def render():\n"
+        "    return PriceFormatter('%(amount)s %(currency)s')\n"
+        "\n"
+        "def noisy(my_log, catalog):\n"
+        "    my_log.info('not a logger')\n"
+        "    catalog.info('not a logger either')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "param_logger.py").write_text(
+        "def log_discount(logger, code: str) -> None:\n"
+        "    logger.warning('Unknown discount', extra={'code': code})\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "real_fmt.py").write_text(
+        "import logging\n"
+        "\n"
+        "fmt = logging.Formatter('%(levelname)s [trace=%(trace_id)s] %(message)s')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "logback.xml").write_text(
+        "<configuration>\n"
+        "  <!-- <pattern>%d{ISO8601} %X{ignored_comment} %m%n</pattern> -->\n"
+        "  <appender name=\"STDOUT\" class=\"ch.qos.logback.core.ConsoleAppender\">\n"
+        "    <encoder>\n"
+        "      <pattern>%d{ISO8601} %-5level trace=%X{traceId} - %msg%n</pattern>\n"
+        "    </encoder>\n"
+        "  </appender>\n"
+        "</configuration>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "log4j2.xml").write_text(
+        "<Configuration status=\"WARN\">\n"
+        "  <Appenders>\n"
+        "    <Console name=\"Console\">\n"
+        "      <PatternLayout pattern=\"%d{HH:mm:ss} %-5level req=%X{requestId} - %msg%n\"/>\n"
+        "    </Console>\n"
+        "    <RollingFile name=\"JsonLog\">\n"
+        "      <JsonLayout complete=\"false\" compact=\"true\">\n"
+        "        <KeyValuePair key=\"service\" value=\"orders\"/>\n"
+        "        <KeyValuePair key=\"span_id\" value=\"$${ctx:spanId}\"/>\n"
+        "      </JsonLayout>\n"
+        "    </RollingFile>\n"
+        "  </Appenders>\n"
+        "</Configuration>\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    lws = report["log_writes"]
+    fmts = report["log_formats"]
+
+    assert not any(w["file"] == "non_logs.py" for w in lws)
+    assert not any(f["file"] == "non_logs.py" for f in fmts)
+
+    param_w = [w for w in lws if w["file"] == "param_logger.py"]
+    assert len(param_w) == 1
+    assert param_w[0]["function"] == "log_discount"
+    assert [f["name"] for f in param_w[0]["fields"]] == ["code"]
+
+    py_fmt = [f for f in fmts if f["file"] == "real_fmt.py"]
+    assert len(py_fmt) == 1
+    assert "%(trace_id)s" in py_fmt[0]["format"]
+
+    lb_fmt = [f for f in fmts if f["file"] == "logback.xml"]
+    assert len(lb_fmt) == 1
+    assert "%X{traceId}" in lb_fmt[0]["format"]
+    assert not any("ignored_comment" in f["format"] for f in fmts)
+
+    l4_fmts = [f for f in fmts if f["file"] == "log4j2.xml"]
+    l4_text = "\n".join(f["format"] for f in l4_fmts)
+    assert "%X{requestId}" in l4_text
+    assert "service" in l4_text
+    assert "span_id" in l4_text

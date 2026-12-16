@@ -38,6 +38,24 @@ def camel_to_snake(name: str) -> str:
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
 
 
+def ident_tokens(text: str) -> set[str]:
+    """Split a dotted/snake/camel identifier expression into lowercase word tokens."""
+    tokens: set[str] = set()
+    for seg in re.split(r"[._0-9]+", text):
+        if not seg:
+            continue
+        tokens.add(seg.lower())
+        tokens.update(part for part in camel_to_snake(seg).split("_") if part)
+    return tokens
+
+
+def contains_identifier(node: Node | None, ident: str, src: bytes) -> bool:
+    """Return True if an AST subtree references `ident` as an identifier node."""
+    if node is None or not ident:
+        return False
+    return any(cur.type == "identifier" and node_text(cur, src) == ident for cur in walk(node))
+
+
 def walk(node: Node) -> list[Node]:
     out: list[Node] = []
     stack: list[Node] = [node]
@@ -581,11 +599,11 @@ def collect_scope(
     lookup: ChainMap[str, str] = ChainMap(scope.var_strings, dict(module_consts))
     _collect_param_types(scope_node, src, scope)
 
-    # Walk direct body (do not descend into nested function_definition bodies)
+    # Walk direct body (do not descend into nested function/class definitions)
     stack: list[Node] = list(reversed(scope_node.children))
     while stack:
         cur = stack.pop()
-        if cur != scope_node and cur.type == "function_definition":
+        if cur != scope_node and cur.type in ("function_definition", "class_definition"):
             continue
         if cur.type == "assignment":
             _record_assignment(cur, src, scope, lookup)

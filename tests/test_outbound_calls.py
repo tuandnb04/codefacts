@@ -8,7 +8,7 @@ from pathlib import Path
 from scripts.demo_microservices import build_service_graph
 
 from codefacts.cli import main
-from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec
+from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregister_sdk_spec
 
 
 def test_http_clients_and_url_expressions(tmp_path: Path) -> None:
@@ -142,10 +142,11 @@ def test_grpc_kafka_redis_and_custom_sdk(tmp_path: Path) -> None:
             client_classes=("CustomClient",),
         )
     )
-    app = tmp_path / "net"
-    app.mkdir()
-    (app / "client.py").write_text(
-        """import os
+    try:
+        app = tmp_path / "net"
+        app.mkdir()
+        (app / "client.py").write_text(
+            """import os
 import grpc
 import redis
 from kafka import KafkaProducer
@@ -164,17 +165,19 @@ def call_all() -> None:
     c = mycustomsdk.CustomClient()
     c.send_event(id=1)
 """,
-        encoding="utf-8",
-    )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
-    by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
-    assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
-    assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
-    assert by_proto["redis"]["method"] == "GET"
-    assert by_proto["kafka"]["path"] == "orders.created"
-    assert any(c["path"] == "mycustomsdk/send_event" for c in data["outbound_calls"])
+            encoding="utf-8",
+        )
+        out = tmp_path / "facts.json"
+        assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+        data = json.loads(out.read_text(encoding="utf-8"))
+        by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
+        assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
+        assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
+        assert by_proto["redis"]["method"] == "GET"
+        assert by_proto["kafka"]["path"] == "orders.created"
+        assert any(c["path"] == "mycustomsdk/send_event" for c in data["outbound_calls"])
+    finally:
+        unregister_sdk_spec("mycustomsdk")
 
 
 def test_grpc_literal_host_and_chained_http(tmp_path: Path) -> None:
@@ -363,3 +366,99 @@ def run(uid: str) -> None:
     assert "braintree/transaction.sale" in paths
     assert "jira/issue.update" in paths
     assert all("__param__" not in p for p in paths)
+
+
+def test_cross_file_config_and_http_wrapper_scoping(tmp_path: Path) -> None:
+    (tmp_path / "svc_a").mkdir()
+    (tmp_path / "svc_b").mkdir()
+    (tmp_path / "svc_a" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "svc_b" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "svc_a" / "config.py").write_text(
+        "import os\n"
+        "\n"
+        "BILLING_URL = os.environ['BILLING_URL']\n"
+        "url = os.getenv('LEAKED_URL', 'http://ignored.local')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_a" / "settings.py").write_text(
+        "import os\n"
+        "\n"
+        "WEBHOOK_URL = os.environ['WEBHOOK_URL']\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_a" / "client.py").write_text(
+        "import requests\n"
+        "from django.conf import settings\n"
+        "from svc_a import config as cfg\n"
+        "\n"
+        "def send_events():\n"
+        "    requests.get(cfg.BILLING_URL)\n"
+        "    requests.post(settings.WEBHOOK_URL)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_b" / "row_caller.py").write_text(
+        "import requests\n"
+        "\n"
+        "def call_row(row):\n"
+        "    return requests.post(row.url)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_a" / "wrappers.py").write_text(
+        "import requests\n"
+        "\n"
+        "def dispatch_req(path: str):\n"
+        "    return requests.get(f'https://a.example.com/{path}')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_b" / "wrappers.py").write_text(
+        "def dispatch_req(path: str):\n"
+        "    return {'local': path}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc_b" / "caller.py").write_text(
+        "from svc_b.wrappers import dispatch_req\n"
+        "\n"
+        "def run():\n"
+        "    return dispatch_req('ok')\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+
+    a_calls = [c for c in calls if c["file"].endswith("svc_a/client.py")]
+    a_bases = {c["base"] for c in a_calls}
+    assert any("BILLING_URL" in b for b in a_bases)
+    assert any("WEBHOOK_URL" in b for b in a_bases)
+
+    b_row = [c for c in calls if c["file"].endswith("svc_b/row_caller.py")]
+    assert b_row == []
+    assert not any("LEAKED_URL" in c["base"] for c in calls)
+
+    assert not any(c["file"].endswith("svc_b/caller.py") for c in calls)
+
+
+def test_sdk_dispatch_method_from_spec_and_clean_unregister(tmp_path: Path) -> None:
+    (tmp_path / "slack_and_other.py").write_text(
+        """from slack_sdk import WebClient
+
+def make_call(client: WebClient, endpoint: str):
+    return client.api_call(endpoint)
+
+def send_slack(client: WebClient) -> None:
+    make_call(client, "users.info")
+
+class CustomService:
+    def api_call(self, name: str) -> str:
+        return name
+
+def call_custom(svc: CustomService) -> None:
+    svc.api_call("local_only")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    assert [c["path"] for c in calls] == ["slack_sdk/users.info"]

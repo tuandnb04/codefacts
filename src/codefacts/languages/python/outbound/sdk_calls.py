@@ -79,6 +79,8 @@ def _dispatch_call_target(
         prefix = f"{service}.{resource}" if service else resource
         return _make_sdk_call(call_ctx, f"{sdk_name}/{prefix}.{method_name}")
     if call_ctx.imports.has_package("googleapiclient"):
+        # Fallback for helper functions where googleapiclient Resource is passed
+        # untyped (`client: Any`).
         service = next(
             (
                 val[1]

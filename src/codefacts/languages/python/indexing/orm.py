@@ -24,11 +24,7 @@ from codefacts.languages.python.indexing.models import (
 
 DJANGO_BASE_HINTS = frozenset({"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"})
 PYDANTIC_BASES = frozenset({"BaseModel", "BaseSettings"})
-SA_BASE_HINTS = frozenset({"Base", "DeclarativeBase", "CustomBase"})
-SCHEMA_TRANSLATE_RE = re.compile(
-    r'schema_translate_map\s*=\s*\{[^}]*None\s*:\s*f?["\']([^"\']+)["\']'
-)
-SCHEMA_PREFIX_SUB_RE = re.compile(r"\{[^}]+\}")
+SA_BASE_HINTS = frozenset({"Base", "DeclarativeBase", "DeclarativeBaseNoMeta"})
 _DJANGO_WRITE_ATTR_CALLS = frozenset(
     {"create", "bulk_create", "update", "bulk_update", "delete", "_raw_delete"}
 )
@@ -240,6 +236,7 @@ def _parse_django_fields(
             info.fields.add(fname)
             _register_relation_raw(pos, kw, src, info, raw_m2m, fname, raw_reverse_specs)
         elif short_fn == "MoneyField":
+            # django-prices expands MoneyField into `<name>_amount` and `<name>_currency` columns.
             info.fields.update((fname, f"{fname}_amount", f"{fname}_currency"))
         else:
             info.fields.add(fname)
@@ -279,15 +276,30 @@ def _resolve_dj_string_target(
     return None
 
 
-def index_orm_models(
+def _is_sa_base_ref(rel_path: str, base_name: str, imap: ImportMap, idx: RepoIndex) -> bool:
+    if base_name in ("DeclarativeBase", "DeclarativeBaseNoMeta"):
+        return True
+    if base_name in SA_BASE_HINTS and imap.has_package("sqlalchemy"):
+        return True
+    if idx.sa_base_classes_by_file:
+        target = idx.resolve_symbol_target(
+            rel_path,
+            base_name,
+            imap,
+            predicate=lambda f, s: s in idx.sa_base_classes_by_file.get(f, ()),
+        )
+        return target is not None
+    return False
+
+
+def _collect_orm_candidates(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
-    app_dirs: set[str],
-    sa_mixin_cols: dict[tuple[str, str], set[str]],
     pydantic_classes: dict[str, set[str]],
     idx: RepoIndex,
-    ctx: AnalyzerContext,
-) -> None:
-    """Populate Django & SQLAlchemy models, inheritance, relations, querysets, and bindings."""
+) -> tuple[
+    dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+]:
     django_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
     sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
 
@@ -299,35 +311,46 @@ def index_orm_models(
             continue
         if any(b in pydantic_classes.get(rel_path, ()) or b in PYDANTIC_BASES for b in bases):
             continue
-        is_sa = (
-            any(b in ("DeclarativeBase", "CustomBase") for b in bases)
-            or _body_has_sa_markers(body, src)
-            or (any(b in SA_BASE_HINTS for b in bases) and imap.has_package("sqlalchemy"))
-        )
         is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in node_text(
             cls_node.child_by_field_name("superclasses"), src
+        )
+        is_sa = _body_has_sa_markers(body, src) or any(
+            _is_sa_base_ref(rel_path, b, imap, idx) for b in bases
         )
         if is_sa and not is_dj:
             sa_candidates[(rel_path, cname)] = (cls_node, src, bases)
         elif is_dj:
             django_candidates[(rel_path, cname)] = (cls_node, src, bases)
 
+    # Propagate ORM classification down class inheritance chains.
     changed = True
     while changed:
         changed = False
-        for rel_path, cls_node, src, _bases in raw_classes:
+        for rel_path, cls_node, src, bases in raw_classes:
             cname = node_text(cls_node.child_by_field_name("name"), src)
             key = (rel_path, cname)
             if cname in pydantic_classes.get(rel_path, ()):
                 continue
             base_keys = idx.class_bases_by_file.get(key, [])
             if key not in django_candidates and any(bk in django_candidates for bk in base_keys):
-                django_candidates[key] = (cls_node, src, _bases)
+                django_candidates[key] = (cls_node, src, bases)
                 changed = True
             elif key not in sa_candidates and any(bk in sa_candidates for bk in base_keys):
-                sa_candidates[key] = (cls_node, src, _bases)
+                sa_candidates[key] = (cls_node, src, bases)
                 changed = True
 
+    return django_candidates, sa_candidates
+
+
+def _build_django_models(
+    django_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    app_dirs: set[str],
+    idx: RepoIndex,
+    ctx: AnalyzerContext,
+) -> tuple[
+    dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]],
+    list[tuple[DjangoModelInfo, str, str]],
+]:
     raw_rel_map: dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]] = {}
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]] = []
 
@@ -356,9 +379,16 @@ def index_orm_models(
         raw_rel_map[(rel_path, cname)] = (raw_fk, raw_m2m)
         idx.django_models_by_file[(rel_path, cname)] = info
         idx.django_models_by_name.setdefault(cname, []).append(info)
-        idx.django_models.setdefault(cname, info)
 
-    # Resolve Django string ForeignKey/M2M/reverse relations now that all models are registered
+    return raw_rel_map, raw_reverse_specs
+
+
+def _resolve_django_relations(
+    raw_rel_map: dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]],
+    raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]],
+    idx: RepoIndex,
+) -> None:
+    # Resolve string FK/M2M/reverse relations only after all models are registered.
     for (rel_path, cname), info in idx.django_models_by_file.items():
         raw_fk, raw_m2m = raw_rel_map[(rel_path, cname)]
         for fname, raw_target in raw_fk.items():
@@ -383,87 +413,110 @@ def index_orm_models(
                 src_info.rel_path,
                 src_info.name,
             )
-            idx.reverse_relations[(target_info.name, rel_name)] = src_info.name
 
-    for _ in range(3):
+
+def _propagate_django_inheritance(idx: RepoIndex) -> None:
+    # Fixed-point propagation ensures multi-level abstract model fields reach leaf models.
+    changed = True
+    while changed:
+        changed = False
         for (rel_path, cname), info in idx.django_models_by_file.items():
             for base_rel, base_name in idx.class_bases_by_file.get((rel_path, cname), ()):
                 parent = idx.django_models_by_file.get((base_rel, base_name))
                 if parent is None:
                     continue
-                info.fields |= parent.fields
-                for k, v in parent.fk_columns.items():
-                    info.fk_columns.setdefault(k, v)
-                for k, v in parent.fk_targets.items():
-                    info.fk_targets.setdefault(k, v)
-                for tk, tv in parent.fk_target_keys.items():
-                    info.fk_target_keys.setdefault(tk, tv)
-                for k, v in parent.m2m_targets.items():
-                    info.m2m_targets.setdefault(k, v)
-                for tk, tv in parent.m2m_target_keys.items():
-                    info.m2m_target_keys.setdefault(tk, tv)
+                if not parent.fields.issubset(info.fields):
+                    info.fields |= parent.fields
+                    changed = True
+                for attr_map in (
+                    "fk_columns",
+                    "fk_targets",
+                    "fk_target_keys",
+                    "m2m_targets",
+                    "m2m_target_keys",
+                ):
+                    dst = getattr(info, attr_map)
+                    for k, v in getattr(parent, attr_map).items():
+                        if k not in dst:
+                            dst[k] = v
+                            changed = True
                 if info.pk_column == "id" and parent.pk_column != "id":
                     info.pk_column = parent.pk_column
+                    changed = True
 
+
+def _parse_sa_model_body(
+    body: Node, src: bytes, cols: set[str]
+) -> tuple[str, str, str, dict[str, str], dict[str, str]]:
+    explicit_tbl = ""
+    explicit_schema = ""
+    pk_col = "id"
+    rels: dict[str, str] = {}
+    fk_cols: dict[str, str] = {}
+    for stmt in body.named_children:
+        if stmt.type != "expression_statement" or not stmt.named_children:
+            continue
+        expr = stmt.named_children[0]
+        if expr.type != "assignment":
+            continue
+        left = expr.child_by_field_name("left")
+        right = expr.child_by_field_name("right")
+        if left is None or left.type != "identifier" or right is None:
+            continue
+        field_name = node_text(left, src)
+        if field_name == "__tablename__":
+            explicit_tbl = strip_quotes(node_text(right, src))
+        elif field_name == "__table_args__":
+            explicit_schema = _parse_sa_table_args_schema(right, src)
+        elif right.type == "call":
+            fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
+            if fn_short in ("Column", "mapped_column"):
+                col_pos_args, col_kw_args = call_args(right)
+                if (
+                    "primary_key" in col_kw_args
+                    and node_text(col_kw_args["primary_key"], src) == "True"
+                ):
+                    pk_col = field_name
+                for sub_arg in col_pos_args:
+                    for sub in walk(sub_arg):
+                        if sub.type != "call":
+                            continue
+                        sub_fn = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
+                        if sub_fn == "ForeignKey":
+                            fk_pos, _ = call_args(sub)
+                            if fk_pos and fk_pos[0].type == "string":
+                                fk_target = strip_quotes(node_text(fk_pos[0], src))
+                                if fk_target:
+                                    fk_parts = fk_target.split(".")
+                                    fk_tbl = fk_parts[-2] if len(fk_parts) >= 2 else fk_parts[0]
+                                    fk_cols[fk_tbl] = field_name
+            elif fn_short == "relationship":
+                rel_pos_args, _ = call_args(right)
+                if rel_pos_args:
+                    target = strip_quotes(node_text(rel_pos_args[0], src)).split(".")[-1]
+                    if target:
+                        rels[field_name] = target
+    return explicit_tbl, explicit_schema, pk_col, rels, fk_cols
+
+
+def _build_sqlalchemy_models(
+    sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    sa_mixin_cols: dict[tuple[str, str], set[str]],
+    idx: RepoIndex,
+    ctx: AnalyzerContext,
+) -> None:
     raw_sa_rels: dict[tuple[str, str], dict[str, str]] = {}
     for (rel_path, cname), (cls_node, src, _bases) in sa_candidates.items():
         body = cls_node.child_by_field_name("body")
-        explicit_tbl = ""
-        explicit_schema = ""
         cols = set(sa_mixin_cols.get((rel_path, cname), ()))
         for base_rel, base_name in idx.class_bases_by_file.get((rel_path, cname), ()):
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
-        pk_col = "id"
-        rels: dict[str, str] = {}
-        fk_cols: dict[str, str] = {}
         if body is not None:
-            for stmt in body.named_children:
-                if stmt.type != "expression_statement" or not stmt.named_children:
-                    continue
-                expr = stmt.named_children[0]
-                if expr.type != "assignment":
-                    continue
-                left = expr.child_by_field_name("left")
-                right = expr.child_by_field_name("right")
-                if left is None or left.type != "identifier" or right is None:
-                    continue
-                field_name = node_text(left, src)
-                if field_name == "__tablename__":
-                    explicit_tbl = strip_quotes(node_text(right, src))
-                elif field_name == "__table_args__":
-                    explicit_schema = _parse_sa_table_args_schema(right, src)
-                elif right.type == "call":
-                    fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
-                    if fn_short in ("Column", "mapped_column"):
-                        col_pos_args, col_kw_args = call_args(right)
-                        if (
-                            "primary_key" in col_kw_args
-                            and node_text(col_kw_args["primary_key"], src) == "True"
-                        ):
-                            pk_col = field_name
-                        for sub_arg in col_pos_args:
-                            for sub in walk(sub_arg):
-                                if sub.type != "call":
-                                    continue
-                                sub_fn = node_text(sub.child_by_field_name("function"), src).split(
-                                    "."
-                                )[-1]
-                                if sub_fn == "ForeignKey":
-                                    fk_pos, _ = call_args(sub)
-                                    if fk_pos and fk_pos[0].type == "string":
-                                        fk_target = strip_quotes(node_text(fk_pos[0], src))
-                                        if fk_target:
-                                            fk_parts = fk_target.split(".")
-                                            fk_tbl = (
-                                                fk_parts[-2] if len(fk_parts) >= 2 else fk_parts[0]
-                                            )
-                                            fk_cols[fk_tbl] = field_name
-                    elif fn_short == "relationship":
-                        rel_pos_args, _ = call_args(right)
-                        if rel_pos_args:
-                            target = strip_quotes(node_text(rel_pos_args[0], src)).split(".")[-1]
-                            if target:
-                                rels[field_name] = target
+            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = _parse_sa_model_body(
+                body, src, cols
+            )
+        else:
+            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = "", "", "id", {}, {}
         tbl_name = explicit_tbl or camel_to_snake(cname)
         schema = explicit_schema or idx.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
@@ -480,7 +533,6 @@ def index_orm_models(
         raw_sa_rels[(rel_path, cname)] = rels
         idx.sa_models_by_file[(rel_path, cname)] = sa_info
         idx.sa_models_by_name.setdefault(cname, []).append(sa_info)
-        idx.sa_models.setdefault(cname, sa_info)
 
     for (rel_path, cname), rels in raw_sa_rels.items():
         sa_info = idx.sa_models_by_file[(rel_path, cname)]
@@ -493,23 +545,25 @@ def index_orm_models(
                     resolved_target.name,
                 )
 
-    # QuerySet/Manager -> Model mapping
+
+def _index_querysets_and_bindings(
+    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    idx: RepoIndex,
+) -> None:
     for (m_rel, mname), info in idx.django_models_by_file.items():
         dj_imap = idx.imports_by_file.get(m_rel)
-        for mgr in info.custom_managers:
+        for mgr in sorted(info.custom_managers):
             if mgr != "objects":
                 mgr_target = idx.resolve_symbol_target(m_rel, mgr, dj_imap)
-                if mgr_target is not None:
-                    idx.queryset_models_by_file.setdefault(mgr_target, (m_rel, mname))
-                else:
-                    idx.queryset_models_by_file.setdefault((m_rel, mgr), (m_rel, mname))
+                key_target = mgr_target if mgr_target is not None else (m_rel, mgr)
+                idx.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
-    for rel_path, cls_node, src, _bases in raw_classes:
+    for rel_path, cls_node, src, bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
         super_txt = node_text(cls_node.child_by_field_name("superclasses"), src)
         qs_imap = idx.imports_by_file.get(rel_path)
         if (
-            any(b in ("QuerySet", "Manager") for b in _bases)
+            any(b in ("QuerySet", "Manager") for b in bases)
             or "QuerySet[" in super_txt
             or "Manager[" in super_txt
         ):
@@ -533,7 +587,6 @@ def index_orm_models(
                         fq_target, idx.queryset_models_by_file[(rel_path, cname)]
                     )
 
-    # Django write methods and class_model_bindings (`class Foo(Base): model = SomeModel`)
     for rel_path, cls_node, src, _bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
         body = cls_node.child_by_field_name("body")
@@ -565,3 +618,22 @@ def index_orm_models(
                         idx.class_model_bindings_by_file.setdefault(key, []).append(m_key)
                         for base_key in idx.iter_class_mro(rel_path, cname)[1:]:
                             idx.class_model_bindings_by_file.setdefault(base_key, []).append(m_key)
+
+
+def index_orm_models(
+    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    app_dirs: set[str],
+    sa_mixin_cols: dict[tuple[str, str], set[str]],
+    pydantic_classes: dict[str, set[str]],
+    idx: RepoIndex,
+    ctx: AnalyzerContext,
+) -> None:
+    """Populate Django & SQLAlchemy models, inheritance, relations, querysets, and bindings."""
+    django_candidates, sa_candidates = _collect_orm_candidates(
+        raw_classes, pydantic_classes, idx
+    )
+    raw_rel_map, raw_reverse_specs = _build_django_models(django_candidates, app_dirs, idx, ctx)
+    _resolve_django_relations(raw_rel_map, raw_reverse_specs, idx)
+    _propagate_django_inheritance(idx)
+    _build_sqlalchemy_models(sa_candidates, sa_mixin_cols, idx, ctx)
+    _index_querysets_and_bindings(raw_classes, idx)

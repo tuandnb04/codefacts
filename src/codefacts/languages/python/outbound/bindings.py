@@ -201,6 +201,140 @@ def _bind_sdk_subresource(
     return False
 
 
+def _bind_messaging_client(
+    target_name: str,
+    callee_name: str,
+    callee_short: str,
+    pos_args: list[Node],
+    right_kwargs: dict[str, Node],
+    bctx: ScopeBindingContext,
+    bindings: ScopeBindings,
+    merged_cfg_objs: dict[str, set[str]],
+) -> bool:
+    if bctx.imap.has_package("redis") and (
+        callee_name
+        in (
+            "redis.Redis",
+            "redis.StrictRedis",
+            "redis.from_url",
+            "Redis.from_url",
+            "redis.asyncio.from_url",
+            "aioredis.from_url",
+        )
+        or callee_short in ("Redis", "StrictRedis")
+    ):
+        base_node = (
+            pos_args[0] if pos_args else (right_kwargs.get("url") or right_kwargs.get("host"))
+        )
+        bindings.redis_vars[target_name] = _extract_config_base_from_node(
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
+        )
+        return True
+
+    if (
+        bctx.imap.has_package("kafka")
+        or bctx.imap.has_package("confluent_kafka")
+        or bctx.imap.has_package("aiokafka")
+    ) and callee_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
+        base_node = right_kwargs.get("bootstrap_servers") or (pos_args[0] if pos_args else None)
+        bindings.kafka_vars[target_name] = _extract_config_base_from_node(
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
+        )
+        return True
+
+    if (bctx.imap.has_package("pika") or bctx.imap.has_package("aio_pika")) and callee_name in (
+        "pika.BlockingConnection",
+        "pika.SelectConnection",
+        "pika.URLParameters",
+        "aio_pika.connect",
+        "aio_pika.connect_robust",
+    ):
+        base_node = pos_args[0] if pos_args else right_kwargs.get("url")
+        bindings.amqp_vars[target_name] = _extract_config_base_from_node(
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
+        )
+        return True
+
+    if callee_name.endswith((".channel", ".default_exchange")):
+        conn_obj = callee_name.rsplit(".", 1)[0]
+        if conn_obj in bindings.amqp_vars:
+            bindings.amqp_vars[target_name] = bindings.amqp_vars[conn_obj]
+            return True
+    return False
+
+
+def _bind_sdk_client(
+    target_name: str,
+    right: Node,
+    callee_name: str,
+    callee_short: str,
+    pos_args: list[Node],
+    bctx: ScopeBindingContext,
+    bindings: ScopeBindings,
+) -> None:
+    direct_factory = resolve_direct_sdk_factory(
+        right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
+    )
+    if direct_factory is not None:
+        bindings.sdk_vars[target_name] = direct_factory
+        return
+
+    for sdk_name, sdk_spec in bctx.specs.items():
+        if not any(bctx.imap.has_package(imp) for imp in sdk_spec.imports):
+            continue
+        if (
+            callee_short in sdk_spec.client_classes
+            or callee_name in sdk_spec.factory_funcs
+            or callee_short in sdk_spec.factory_funcs
+        ):
+            svc_idx = sdk_spec.service_arg_idx
+            svc_hint = (
+                strip_quotes(node_text(pos_args[svc_idx], bctx.src))
+                if svc_idx is not None
+                and svc_idx < len(pos_args)
+                and pos_args[svc_idx].type == "string"
+                else ""
+            )
+            bindings.sdk_vars[target_name] = (sdk_name, svc_hint)
+            break
+        if sdk_spec.class_suffixes and any(
+            callee_short.endswith(suf) for suf in sdk_spec.class_suffixes
+        ):
+            bindings.sdk_vars[target_name] = (sdk_name, callee_short)
+            break
+
+    fn_call = right.child_by_field_name("function")
+    if fn_call is not None and fn_call.type == "attribute":
+        chained_factory = resolve_chained_sdk_factory(
+            right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
+        )
+        if chained_factory is not None:
+            bindings.sdk_vars[target_name] = chained_factory
+            return
+        _bind_sdk_subresource(
+            target_name,
+            node_text(fn_call.child_by_field_name("object"), bctx.src),
+            node_text(fn_call.child_by_field_name("attribute"), bctx.src),
+            bctx,
+            bindings,
+        )
+
+
 def _bind_assignment_client(
     node: Node,
     bctx: ScopeBindingContext,
@@ -256,117 +390,19 @@ def _bind_assignment_client(
         bindings.grpc_stubs[target_name] = (svc, base_addr)
         return
 
-    if bctx.imap.has_package("redis") and (
-        callee_name
-        in (
-            "redis.Redis",
-            "redis.StrictRedis",
-            "redis.from_url",
-            "Redis.from_url",
-            "redis.asyncio.from_url",
-            "aioredis.from_url",
-        )
-        or callee_short in ("Redis", "StrictRedis")
+    if _bind_messaging_client(
+        target_name,
+        callee_name,
+        callee_short,
+        pos_args,
+        right_kwargs,
+        bctx,
+        bindings,
+        merged_cfg_objs,
     ):
-        base_node = (
-            pos_args[0] if pos_args else (right_kwargs.get("url") or right_kwargs.get("host"))
-        )
-        bindings.redis_vars[target_name] = _extract_config_base_from_node(
-            base_node,
-            bctx.src,
-            bctx.config_names,
-            merged_cfg_objs,
-            bctx.consts,
-            bctx.sdk_url_consts,
-        )
         return
 
-    if (
-        bctx.imap.has_package("kafka")
-        or bctx.imap.has_package("confluent_kafka")
-        or bctx.imap.has_package("aiokafka")
-    ) and callee_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
-        base_node = right_kwargs.get("bootstrap_servers") or (pos_args[0] if pos_args else None)
-        bindings.kafka_vars[target_name] = _extract_config_base_from_node(
-            base_node,
-            bctx.src,
-            bctx.config_names,
-            merged_cfg_objs,
-            bctx.consts,
-            bctx.sdk_url_consts,
-        )
-        return
-
-    if (bctx.imap.has_package("pika") or bctx.imap.has_package("aio_pika")) and callee_name in (
-        "pika.BlockingConnection",
-        "pika.SelectConnection",
-        "pika.URLParameters",
-        "aio_pika.connect",
-        "aio_pika.connect_robust",
-    ):
-        base_node = pos_args[0] if pos_args else right_kwargs.get("url")
-        bindings.amqp_vars[target_name] = _extract_config_base_from_node(
-            base_node,
-            bctx.src,
-            bctx.config_names,
-            merged_cfg_objs,
-            bctx.consts,
-            bctx.sdk_url_consts,
-        )
-        return
-
-    if callee_name.endswith((".channel", ".default_exchange")):
-        conn_obj = callee_name.rsplit(".", 1)[0]
-        if conn_obj in bindings.amqp_vars:
-            bindings.amqp_vars[target_name] = bindings.amqp_vars[conn_obj]
-            return
-
-    direct_factory = resolve_direct_sdk_factory(
-        right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
-    )
-    if direct_factory is not None:
-        bindings.sdk_vars[target_name] = direct_factory
-        return
-
-    for sdk_name, sdk_spec in bctx.specs.items():
-        if not any(bctx.imap.has_package(imp) for imp in sdk_spec.imports):
-            continue
-        if (
-            callee_short in sdk_spec.client_classes
-            or callee_name in sdk_spec.factory_funcs
-            or callee_short in sdk_spec.factory_funcs
-        ):
-            svc_idx = sdk_spec.service_arg_idx
-            svc_hint = (
-                strip_quotes(node_text(pos_args[svc_idx], bctx.src))
-                if svc_idx is not None
-                and svc_idx < len(pos_args)
-                and pos_args[svc_idx].type == "string"
-                else ""
-            )
-            bindings.sdk_vars[target_name] = (sdk_name, svc_hint)
-            break
-        if sdk_spec.class_suffixes and any(
-            callee_short.endswith(suf) for suf in sdk_spec.class_suffixes
-        ):
-            bindings.sdk_vars[target_name] = (sdk_name, callee_short)
-            break
-
-    fn_call = right.child_by_field_name("function")
-    if fn_call is not None and fn_call.type == "attribute":
-        chained_factory = resolve_chained_sdk_factory(
-            right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
-        )
-        if chained_factory is not None:
-            bindings.sdk_vars[target_name] = chained_factory
-            return
-        _bind_sdk_subresource(
-            target_name,
-            node_text(fn_call.child_by_field_name("object"), bctx.src),
-            node_text(fn_call.child_by_field_name("attribute"), bctx.src),
-            bctx,
-            bindings,
-        )
+    _bind_sdk_client(target_name, right, callee_name, callee_short, pos_args, bctx, bindings)
 
 
 def bind_scope_vars(scope_node: Node, bctx: ScopeBindingContext) -> ScopeBindings:

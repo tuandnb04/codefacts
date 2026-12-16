@@ -30,8 +30,6 @@ from codefacts.languages.python.indexing.models import (
 )
 from codefacts.languages.python.indexing.orm import (
     PYDANTIC_BASES,
-    SCHEMA_PREFIX_SUB_RE,
-    SCHEMA_TRANSLATE_RE,
     extract_bases,
     index_orm_models,
 )
@@ -48,34 +46,101 @@ __all__ = [
     "build_repo_index",
 ]
 
-_CONFIG_CALL_TOKENS = (
-    "os.getenv",
-    "os.environ",
-    "getenv(",
-    "environ[",
-    "environ.get(",
-    "config(",
-    "Config(",
-    "dj_database_url.config",
-    "django_cache_url.config",
-    'Path("/etc/',
-    "Path('/etc/",
-    'Path("/run/secrets/',
-    "Path('/run/secrets/",
-    'open("/etc/',
-    "open('/etc/",
-    'open("/run/secrets/',
-    "open('/run/secrets/",
-)
-_HTTP_CLIENT_TOKENS = (
-    "requests_hardened.Manager",
-    "requests.Session",
-    "httpx.Client",
-    "httpx.AsyncClient",
-    "aiohttp.ClientSession",
+_MOUNTED_CONFIG_PREFIXES = (
+    "/etc/",
+    "/run/secrets/",
+    "/var/run/secrets/",
+    "/secrets/",
+    "/var/secrets/",
+    "/config/",
 )
 _LOGGING_PKG_HINTS = ("logging", "pythonjsonlogger", "structlog", "loguru", "colorlog")
 _LOGGER_FACTORY_NAMES = frozenset({"getLogger", "get_logger", "get_task_logger"})
+
+
+def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
+    """Return True if an AST expression reads env vars, config libs, or mounted secret files."""
+    for sub in walk(expr):
+        if sub.type == "subscript":
+            val_text = node_text(sub.child_by_field_name("value"), src)
+            if val_text == "os.environ" or imports.symbols.get(val_text) == ("os", "environ"):
+                return True
+        elif sub.type == "call":
+            callee = node_text(sub.child_by_field_name("function"), src)
+            sym_mod, sym_orig = imports.symbols.get(callee, ("", ""))
+            if callee in ("os.getenv", "os.environ.get", "os.environ.setdefault") or (
+                sym_mod == "os" and sym_orig == "getenv"
+            ):
+                return True
+            if callee in ("dj_database_url.config", "django_cache_url.config"):
+                return True
+            if (
+                sym_mod in ("decouple", "starlette.config") and sym_orig in ("config", "Config")
+            ) or callee in ("starlette.config.Config", "decouple.config"):
+                return True
+            if (
+                callee in ("Config", "config")
+                and (imports.has_package("starlette.config") or imports.has_package("decouple"))
+            ):
+                return True
+            if imports.has_package("environs") and "." in callee:
+                return True
+            if callee in ("open", "Path", "pathlib.Path") or (
+                sym_mod == "pathlib" and sym_orig == "Path"
+            ):
+                pos_args, _ = call_args(sub)
+                if pos_args and pos_args[0].type == "string":
+                    if strip_quotes(node_text(pos_args[0], src)).startswith(
+                        _MOUNTED_CONFIG_PREFIXES
+                    ):
+                        return True
+    return False
+
+
+def _expr_creates_http_client(expr: Node, src: bytes, imports: ImportMap) -> bool:
+    """Return True if an AST expression instantiates a tracked HTTP client."""
+    for sub in walk(expr):
+        if sub.type == "call":
+            callee = node_text(sub.child_by_field_name("function"), src)
+            if is_http_client_ctor(callee, imports):
+                return True
+    return False
+
+
+def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
+    """Extract default schema from AST `schema_translate_map={None: ...}` if present."""
+    for node in walk(tree.root_node):
+        dict_node: Node | None = None
+        if node.type == "keyword_argument":
+            k = node_text(node.child_by_field_name("name"), src)
+            if k == "schema_translate_map":
+                dict_node = node.child_by_field_name("value")
+        elif node.type == "pair":
+            k = strip_quotes(node_text(node.child_by_field_name("key"), src))
+            if k == "schema_translate_map":
+                dict_node = node.child_by_field_name("value")
+        if dict_node is None or dict_node.type != "dictionary":
+            continue
+        for pair in dict_node.named_children:
+            if pair.type != "pair":
+                continue
+            pair_key = pair.child_by_field_name("key")
+            pair_val = pair.child_by_field_name("value")
+            if pair_key is None or pair_key.type != "none" or pair_val is None:
+                continue
+            if pair_val.type == "string":
+                if not any(ch.type == "interpolation" for ch in pair_val.children):
+                    return strip_quotes(node_text(pair_val, src))
+                # Normalize dynamic template parts (e.g. `org_{slug}`) to `default` for matching.
+                parts = [
+                    "default" if ch.type == "interpolation" else node_text(ch, src)
+                    for ch in pair_val.children
+                    if ch.type in ("string_content", "interpolation")
+                ]
+                joined = "".join(parts)
+                if joined:
+                    return joined
+    return ""
 
 
 def _is_django_settings_file(rel_path: str) -> bool:
@@ -109,7 +174,6 @@ def _index_if_branch_constants(
             var_name = node_text(branch_left, src)
             str_val = eval_string_expr(branch_right, src, consts)
             if str_val is not None:
-                index.module_constants.setdefault((rel_path, var_name), str_val)
                 index.constants_by_file.setdefault(rel_path, {}).setdefault(var_name, str_val)
 
 
@@ -157,7 +221,6 @@ def _index_sa_core_table(
     )
     index.sa_models_by_file[(rel_path, var_name)] = sa_info
     index.sa_models_by_name.setdefault(var_name, []).append(sa_info)
-    index.sa_models.setdefault(var_name, sa_info)
 
 
 def _record_config_var(rel_path: str, var_name: str, index: RepoIndex) -> None:
@@ -175,6 +238,7 @@ def _index_module_assignments(
     raw_var_instantiations: list[tuple[str, str, str]],
 ) -> None:
     imports = index.imports_by_file[rel_path]
+    consts = index.resolve_consts_for_file(rel_path, imports)
     for stmt in tree.root_node.named_children:
         if stmt.type == "if_statement":
             _index_if_branch_constants(stmt, rel_path, src, index, imports)
@@ -190,25 +254,22 @@ def _index_module_assignments(
             continue
 
         var_name = node_text(left, src)
-        rhs_text = node_text(right, src)
-        consts = index.resolve_consts_for_file(rel_path, imports)
         str_val = eval_string_expr(right, src, consts)
         if str_val is not None:
-            index.module_constants[(rel_path, var_name)] = str_val
+            consts.maps[0][var_name] = str_val
             index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
-        if any(tok in rhs_text for tok in _CONFIG_CALL_TOKENS):
+        if _expr_reads_config(right, src, imports):
             _record_config_var(rel_path, var_name, index)
-        elif right.type == "call":
+        if right.type == "call":
             callee_name = node_text(right.child_by_field_name("function"), src)
             callee_short = callee_name.split(".")[-1]
-            sym_mod, sym_orig = imports.symbols.get(callee_name, ("", ""))
-            if (sym_mod == "os" and sym_orig == "getenv") or (
-                sym_mod in ("decouple", "starlette.config") and sym_orig == "config"
-            ):
-                _record_config_var(rel_path, var_name, index)
             if callee_short == "Table" and imports.has_package("sqlalchemy"):
                 _index_sa_core_table(rel_path, var_name, right, src, index, ctx)
+            if callee_short in ("declarative_base", "as_declarative") and imports.has_package(
+                "sqlalchemy"
+            ):
+                index.sa_base_classes_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short in _LOGGER_FACTORY_NAMES:
                 index.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
             if is_http_client_ctor(callee_name, imports):
@@ -216,7 +277,7 @@ def _index_module_assignments(
             if callee_short and callee_short[0].isupper():
                 raw_var_instantiations.append((rel_path, var_name, callee_name))
 
-        if any(tok in rhs_text for tok in _HTTP_CLIENT_TOKENS):
+        if _expr_creates_http_client(right, src, imports):
             index.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
 
 
@@ -280,9 +341,7 @@ def _index_class_definitions(
                 index.config_classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
-            elif attr_right is not None and any(
-                tok in attr_rhs_text for tok in _CONFIG_CALL_TOKENS
-            ):
+            elif attr_right is not None and _expr_reads_config(attr_right, src, imap):
                 index.config_classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
@@ -442,11 +501,8 @@ def build_repo_index(
                 fn_name = node_text(target.child_by_field_name("name"), src)
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)
-        src_text = src.decode("utf-8", errors="ignore")
         if not index.sa_default_schema:
-            match = SCHEMA_TRANSLATE_RE.search(src_text)
-            if match:
-                index.sa_default_schema = SCHEMA_PREFIX_SUB_RE.sub("default", match.group(1))
+            index.sa_default_schema = _extract_sa_default_schema(tree, src)
 
     # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
     for rel_path, (src, tree) in trees.items():
@@ -480,7 +536,6 @@ def build_repo_index(
             if var_name not in index.constants_by_file.get(rel_path, ()):
                 str_val = eval_string_expr(right, src, consts)
                 if str_val is not None:
-                    index.module_constants[(rel_path, var_name)] = str_val
                     index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
     _resolve_class_bases(raw_class_bases, index)
@@ -494,4 +549,5 @@ def build_repo_index(
     index_module_http_wrappers(trees, index)
     index_fn_param_sdks(trees, index)
     _index_env_wrapper_assignments(trees, index)
+    index.freeze_pass1_caches()
     return index

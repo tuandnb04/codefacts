@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TypeVar
 
 from codefacts.analyzer import AnalyzerContext
@@ -106,12 +105,10 @@ class RepoIndex:
     # Scoped ORM models and relations
     django_models_by_file: dict[tuple[str, str], DjangoModelInfo] = field(default_factory=dict)
     django_models_by_name: dict[str, list[DjangoModelInfo]] = field(default_factory=dict)
-    django_models: dict[str, DjangoModelInfo] = field(default_factory=dict)
     sa_models_by_file: dict[tuple[str, str], SqlAlchemyModelInfo] = field(default_factory=dict)
     sa_models_by_name: dict[str, list[SqlAlchemyModelInfo]] = field(default_factory=dict)
-    sa_models: dict[str, SqlAlchemyModelInfo] = field(default_factory=dict)
+    sa_base_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     reverse_relation_keys: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
-    reverse_relations: dict[tuple[str, str], str] = field(default_factory=dict)
     queryset_models_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     django_write_methods_by_file: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
@@ -153,7 +150,6 @@ class RepoIndex:
     formatter_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     logger_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
     logger_factories_by_file: dict[tuple[str, str], bool] = field(default_factory=dict)
-    module_constants: dict[tuple[str, str], str] = field(default_factory=dict)
     constants_by_file: dict[str, dict[str, str]] = field(default_factory=dict)
     imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
     sa_default_schema: str = ""
@@ -168,6 +164,28 @@ class RepoIndex:
     _tables_by_norm: dict[str, list[str]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _module_file_cache: dict[tuple[str, str], str | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _scoped_dj_cache: dict[str, dict[str, DjangoModelInfo]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _scoped_sa_cache: dict[str, dict[str, SqlAlchemyModelInfo]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _consts_frozen: bool = field(default=False, init=False, repr=False, compare=False)
+    _consts_cache: dict[str, ChainMap[str, str]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _config_scope_cache: dict[str, tuple[set[str], dict[str, set[str]]]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def freeze_pass1_caches(self) -> None:
+        """Enable Pass 2 read-only caches once repo indexing is complete."""
+        self._consts_frozen = True
+        self._consts_cache.clear()
+        self._config_scope_cache.clear()
 
     def _ensure_table_cache(self, tables: list[str]) -> None:
         key = tuple(tables)
@@ -219,24 +237,31 @@ class RepoIndex:
         """Resolve an import module name to the best matching file in the repo."""
         if not mod_name:
             return None
-        from_parts = Path(from_rel).parts
+        cache_key = (from_rel, mod_name)
+        if cache_key in self._module_file_cache:
+            return self._module_file_cache[cache_key]
         cands = self.module_to_files.get(mod_name)
         if not cands:
             # Handle service-root imports like `from logger import ...` inside `src/svc/...`
-            dir_parts = list(Path(from_rel).parent.parts)
+            dir_parts = from_rel.split("/")[:-1]
             for i in range(len(dir_parts), 0, -1):
                 prefixed = ".".join((*dir_parts[:i], mod_name))
                 cands = self.module_to_files.get(prefixed)
                 if cands:
                     break
+        res: str | None
         if not cands:
-            return None
-        if len(cands) == 1:
-            return cands[0]
-        return max(
-            sorted(cands),
-            key=lambda p: _longest_common_prefix_len(from_parts, Path(p).parts),
-        )
+            res = None
+        elif len(cands) == 1:
+            res = cands[0]
+        else:
+            from_parts = tuple(from_rel.split("/"))
+            res = max(
+                sorted(cands),
+                key=lambda p: _longest_common_prefix_len(from_parts, tuple(p.split("/"))),
+            )
+        self._module_file_cache[cache_key] = res
+        return res
 
     def resolve_symbol_target(
         self,
@@ -493,47 +518,97 @@ class RepoIndex:
             key = self.reverse_relation_keys.get((model.rel_path, model.name, rel_name))
         if key is not None and key in self.django_models_by_file:
             return self.django_models_by_file[key]
-        # Backwards-compatible fallback for synthetic models without rel_path
-        target_name = (
-            model.fk_targets.get(rel_name)
-            or model.m2m_targets.get(rel_name)
-            or self.reverse_relations.get((model.name, rel_name))
-        )
+        # Fallback for unresolved string relation targets when model name is unique in repo.
+        target_name = model.fk_targets.get(rel_name) or model.m2m_targets.get(rel_name)
         if target_name:
             cands = self.django_models_by_name.get(target_name, [])
             if len(cands) == 1:
                 return cands[0]
-            return self.django_models.get(target_name)
         return None
 
     def resolve_consts_for_file(self, rel_path: str, imap: ImportMap) -> ChainMap[str, str]:
         """Build scoped string constants (local module + explicitly imported constants)."""
+        if self._consts_frozen and rel_path in self._consts_cache:
+            return self._consts_cache[rel_path]
         local = self.constants_by_file.get(rel_path, {})
         imported: dict[str, str] = {}
-        for local_name, (mod, orig) in imap.symbols.items():
-            target = self._follow_import(
-                rel_path,
-                mod,
-                orig,
-                predicate=lambda f, s: s in self.constants_by_file.get(f, {}),
-            )
-            if target is not None:
-                val = self.constants_by_file.get(target[0], {}).get(target[1])
-                if val is not None:
-                    imported[local_name] = val
-        for star_mod in imap.star_modules:
-            star_file = self.resolve_module_file(rel_path, star_mod)
-            if star_file is not None:
-                for k, v in self.constants_by_file.get(star_file, {}).items():
-                    imported.setdefault(k, v)
-        return ChainMap(dict(local), imported)
+        if self.constants_by_file:
+            for local_name, (mod, orig) in imap.symbols.items():
+                target = self._follow_import(
+                    rel_path,
+                    mod,
+                    orig,
+                    predicate=lambda f, s: s in self.constants_by_file.get(f, {}),
+                )
+                if target is not None:
+                    val = self.constants_by_file.get(target[0], {}).get(target[1])
+                    if val is not None:
+                        imported[local_name] = val
+            for star_mod in imap.star_modules:
+                star_file = self.resolve_module_file(rel_path, star_mod)
+                if star_file is not None:
+                    for k, v in self.constants_by_file.get(star_file, {}).items():
+                        imported.setdefault(k, v)
+        res = ChainMap(dict(local), imported)
+        if self._consts_frozen:
+            self._consts_cache[rel_path] = res
+        return res
+
+    def get_scoped_django_models(
+        self, rel_path: str, imap: ImportMap | None = None
+    ) -> dict[str, DjangoModelInfo]:
+        """Return Django models defined in or explicitly imported into rel_path (cached)."""
+        if rel_path in self._scoped_dj_cache:
+            return self._scoped_dj_cache[rel_path]
+        scoped: dict[str, DjangoModelInfo] = {}
+        for cname in self.defined_classes_by_file.get(rel_path, ()):
+            dj = self.django_models_by_file.get((rel_path, cname))
+            if dj is not None:
+                scoped[cname] = dj
+        cur_imap = imap or self.imports_by_file.get(rel_path)
+        if cur_imap is not None:
+            for local_name in cur_imap.symbols:
+                dj = self.resolve_django_model(
+                    local_name, rel_path, cur_imap, allow_unique_fallback=False
+                )
+                if dj is not None:
+                    scoped[dj.name] = dj
+        self._scoped_dj_cache[rel_path] = scoped
+        return scoped
+
+    def get_scoped_sa_models(
+        self, rel_path: str, imap: ImportMap | None = None
+    ) -> dict[str, SqlAlchemyModelInfo]:
+        """Return SQLAlchemy models defined in or explicitly imported into rel_path (cached)."""
+        if rel_path in self._scoped_sa_cache:
+            return self._scoped_sa_cache[rel_path]
+        scoped: dict[str, SqlAlchemyModelInfo] = {}
+        for cname in self.defined_classes_by_file.get(rel_path, ()):
+            sa = self.sa_models_by_file.get((rel_path, cname))
+            if sa is not None:
+                scoped[cname] = sa
+        cur_imap = imap or self.imports_by_file.get(rel_path)
+        if cur_imap is not None:
+            for local_name in cur_imap.symbols:
+                sa = self.resolve_sa_model(
+                    local_name, rel_path, cur_imap, allow_unique_fallback=False
+                )
+                if sa is not None:
+                    scoped[sa.name] = sa
+        self._scoped_sa_cache[rel_path] = scoped
+        return scoped
 
     def resolve_config_scope(
         self, rel_path: str, imap: ImportMap, local_config_names: set[str]
     ) -> tuple[set[str], dict[str, set[str]]]:
         """Return (scoped_config_names, scoped_config_objects) visible in rel_path."""
-        names: set[str] = set(local_config_names)
-        names.update(self.config_vars_by_file.get(rel_path, ()))
+        if self._consts_frozen and rel_path in self._config_scope_cache:
+            base_names, base_objects = self._config_scope_cache[rel_path]
+            return base_names | local_config_names, {
+                k: set(v) for k, v in base_objects.items()
+            }
+
+        names: set[str] = set(self.config_vars_by_file.get(rel_path, ()))
         objects: dict[str, set[str]] = {}
 
         # Local `var = SettingsClass()` instances in this file
@@ -541,55 +616,62 @@ class RepoIndex:
             if f_rel == rel_path and cls_key in self.config_classes_by_file:
                 objects[var_name] = set(self.config_classes_by_file[cls_key])
 
+        has_var_or_cls = bool(self.config_var_classes_by_file or self.config_classes_by_file)
         for local_name, (mod, orig) in imap.symbols.items():
             if mod == "django.conf" and orig == "settings":
                 objects[local_name] = set(self.django_settings_vars)
                 continue
-            target_cfg = self._follow_import(
-                rel_path,
-                mod,
-                orig,
-                predicate=lambda f, s: s in self.config_vars_by_file.get(f, ()),
+            if self.config_vars_by_file:
+                target_cfg = self._follow_import(
+                    rel_path,
+                    mod,
+                    orig,
+                    predicate=lambda f, s: s in self.config_vars_by_file.get(f, ()),
+                )
+                if target_cfg is not None:
+                    names.add(local_name)
+                    continue
+                mod_cand = f"{mod}.{orig}" if mod else orig
+                mod_file = self.resolve_module_file(rel_path, mod_cand)
+                if mod_file is not None:
+                    file_vars = self.config_vars_by_file.get(mod_file, ())
+                    if file_vars:
+                        objects[local_name] = set(file_vars)
+                    continue
+            if has_var_or_cls:
+                sym_target = self._follow_import(
+                    rel_path,
+                    mod,
+                    orig,
+                    predicate=lambda f, s: (
+                        (f, s) in self.config_var_classes_by_file
+                        or (f, s) in self.config_classes_by_file
+                    ),
+                )
+                if sym_target is not None:
+                    found_cls = self.config_var_classes_by_file.get(sym_target)
+                    if found_cls is not None and found_cls in self.config_classes_by_file:
+                        objects[local_name] = set(self.config_classes_by_file[found_cls])
+                    elif sym_target in self.config_classes_by_file:
+                        objects[local_name] = set(self.config_classes_by_file[sym_target])
+
+        if self.config_vars_by_file:
+            for alias, mod in imap.module_aliases.items():
+                mod_file = self.resolve_module_file(rel_path, mod)
+                if mod_file is not None and self.config_vars_by_file.get(mod_file):
+                    objects[alias] = set(self.config_vars_by_file[mod_file])
+
+            for star_mod in imap.star_modules:
+                star_file = self.resolve_module_file(rel_path, star_mod)
+                if star_file is not None:
+                    names.update(self.config_vars_by_file.get(star_file, ()))
+
+        if self._consts_frozen:
+            self._config_scope_cache[rel_path] = (
+                set(names),
+                {k: set(v) for k, v in objects.items()},
             )
-            if target_cfg is not None:
-                names.add(local_name)
-                continue
-            # Check if `from pkg import config` imported a config module or config instance
-            mod_cand = f"{mod}.{orig}" if mod else orig
-            mod_file = self.resolve_module_file(rel_path, mod_cand)
-            if mod_file is not None:
-                file_vars = self.config_vars_by_file.get(mod_file, ())
-                if file_vars:
-                    objects[local_name] = set(file_vars)
-                continue
-            # Imported config variable holding a config class instance (`from cfg import settings`)
-            sym_target = self.resolve_symbol_target(
-                rel_path,
-                local_name,
-                imap,
-                predicate=lambda f, s: (
-                    (f, s) in self.config_var_classes_by_file
-                    or (f, s) in self.config_classes_by_file
-                ),
-            )
-            if sym_target is not None:
-                found_cls = self.config_var_classes_by_file.get(sym_target)
-                if found_cls is not None and found_cls in self.config_classes_by_file:
-                    objects[local_name] = set(self.config_classes_by_file[found_cls])
-                elif sym_target in self.config_classes_by_file:
-                    objects[local_name] = set(self.config_classes_by_file[sym_target])
-
-        for alias, mod in imap.module_aliases.items():
-            mod_file = self.resolve_module_file(rel_path, mod)
-            if mod_file is not None and self.config_vars_by_file.get(mod_file):
-                objects[alias] = set(self.config_vars_by_file[mod_file])
-
-        for star_mod in imap.star_modules:
-            star_file = self.resolve_module_file(rel_path, star_mod)
-            if star_file is not None:
-                names.update(self.config_vars_by_file.get(star_file, ()))
-
-        return names, objects
+        return names | local_config_names, objects
 
     def resolve_django_write_methods(self, model: DjangoModelInfo) -> set[str]:
         if model.rel_path:

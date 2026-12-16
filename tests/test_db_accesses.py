@@ -519,3 +519,188 @@ def run(session: Session, uid: int, cursor) -> None:
     assert any(
         d["table"] == "users" and d["conditions"] == ["status = 'open'"] for d in dbs
     )
+
+
+def test_cross_file_model_isolation_and_sqlalchemy_session_checks(tmp_path: Path) -> None:
+    (tmp_path / "app_a").mkdir()
+    (tmp_path / "app_b").mkdir()
+    (tmp_path / "app_a" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app_b" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app_a" / "models.py").write_text(
+        "from django.db import models\n"
+        "\n"
+        "class Order(models.Model):\n"
+        "    a_only = models.CharField(max_length=32)\n"
+        "    class Meta:\n"
+        "        db_table = 'a_orders'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_b" / "models.py").write_text(
+        "from django.db import models\n"
+        "\n"
+        "class Order(models.Model):\n"
+        "    b_only = models.CharField(max_length=32)\n"
+        "    class Meta:\n"
+        "        db_table = 'b_orders'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_a" / "views.py").write_text(
+        "from app_a.models import Order\n"
+        "\n"
+        "def list_a():\n"
+        "    return list(Order.objects.filter(a_only='x'))\n"
+        "\n"
+        "def dict_false_positive():\n"
+        "    order_map = {}\n"
+        "    order_map.update({'k': 'v'})\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_b" / "views.py").write_text(
+        "from app_b.models import Order\n"
+        "\n"
+        "def list_b():\n"
+        "    return list(Order.objects.filter(b_only='y'))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "non_sa.py").write_text(
+        "import requests\n"
+        "\n"
+        "def fetch(db):\n"
+        "    session = requests.Session()\n"
+        "    session.get('https://example.com/items')\n"
+        "    db.get('cache_key')\n"
+        "    other_session = object()\n"
+        "    other_session.query('x')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sa_models.py").write_text(
+        "from sqlalchemy import Column, Integer, String\n"
+        "from sqlalchemy.orm import declarative_base\n"
+        "\n"
+        "Base = declarative_base()\n"
+        "\n"
+        "class Item(Base):\n"
+        "    __tablename__ = 'items'\n"
+        "    id = Column(Integer, primary_key=True)\n"
+        "    sku = Column(String)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sa_service.py").write_text(
+        "from dispatch.database.core import SessionLocal\n"
+        "from sa_models import Item\n"
+        "\n"
+        "def get_item(db_session: SessionLocal, item_id: int):\n"
+        "    return (db_session.query(Item).filter(Item.id == item_id).one_or_none())\n"
+        "\n"
+        "def remove_item(db_session: SessionLocal, item: Item):\n"
+        "    db_session.delete(item)\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    dbs = report["db_accesses"]
+    unresolved = report["unresolved"]
+
+    a_tables = [d["table"] for d in dbs if d["file"].endswith("app_a/views.py")]
+    b_tables = [d["table"] for d in dbs if d["file"].endswith("app_b/views.py")]
+    assert a_tables == ["public.a_orders"]
+    assert b_tables == ["public.b_orders"]
+    assert not any(
+        d["op"] == "write" and d["file"].endswith("app_a/views.py") for d in dbs
+    )
+
+    assert not any(d["file"].endswith("non_sa.py") for d in dbs)
+    assert not any(
+        u["file"].endswith("non_sa.py") and u["kind"] == "db_access" for u in unresolved
+    )
+
+    sa_rows = [d for d in dbs if d["file"].endswith("sa_service.py")]
+    assert any(
+        d["table"] in ("items", "public.items")
+        and d["op"] == "read"
+        and "id" in d["filter_columns"]
+        for d in sa_rows
+    )
+    assert any(
+        d["table"] in ("items", "public.items") and d["op"] == "write" for d in sa_rows
+    )
+
+
+def test_hardened_sql_tokens_vectorstore_empty_django_and_custom_sa_base(tmp_path: Path) -> None:
+    (tmp_path / "non_sql.py").write_text(
+        """def check(security, currency, current_user) -> None:
+    security.execute("SELECT 1 FROM fake")
+    currency.fetch("SELECT 1 FROM fake2")
+    current_user.execute("SELECT 1 FROM fake3")
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "empty_dj.py").write_text(
+        """from django.db import models
+
+def fetch_unknown():
+    return GhostModel.objects.filter(id=1).first()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "vec.py").write_text(
+        """import os
+from langchain_google_alloydb_pg import AlloyDBVectorStore
+
+DYN_TBL = os.environ["VEC_TBL"]
+
+def search(engine, query: str) -> None:
+    static_vs = AlloyDBVectorStore.create_sync(engine=engine, table_name="product_embeddings")
+    static_vs.similarity_search(query)
+    dyn_vs = AlloyDBVectorStore.create_sync(engine=engine, table_name=DYN_TBL)
+    dyn_vs.similarity_search(query)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "sa_custom.py").write_text(
+        """from sqlalchemy import Column, Integer, String
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import Session
+
+# schema_translate_map={None: "comment_only_ignored"}
+AppModelBase = declarative_base()
+
+def make_tenant_engine(engine, slug: str):
+    return engine.execution_options(schema_translate_map={None: f"tenant_{slug}"})
+
+class Widget(AppModelBase):
+    __tablename__ = "widget"
+    id = Column(Integer, primary_key=True)
+    name = Column(String)
+
+def run(session: Session) -> None:
+    class LocalShadow:
+        session = {}
+    session.query(Widget).filter(Widget.name == "x").all()
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    dbs = data["db_accesses"]
+    unres = data["unresolved"]
+
+    assert not any(d["file"] == "non_sql.py" for d in dbs)
+    assert not any(u["file"] == "non_sql.py" for u in unres)
+
+    assert not any(d["file"] == "empty_dj.py" for d in dbs)
+    assert any(u["file"] == "empty_dj.py" and u["kind"] == "db_access" for u in unres)
+
+    assert any(
+        d["file"] == "vec.py" and d["table"] == "product_embeddings" and d["op"] == "read"
+        for d in dbs
+    )
+    assert any(u["file"] == "vec.py" and "configuration variable" in u["reason"] for u in unres)
+
+    assert any(
+        d["file"] == "sa_custom.py" and d["table"] == "tenant_default.widget" for d in dbs
+    )
+    assert not any("comment_only_ignored" in d["table"] for d in dbs)

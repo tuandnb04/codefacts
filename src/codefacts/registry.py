@@ -26,6 +26,7 @@ class SdkSpec:
     service_arg_idx: int | None = None
     subresource_attrs: frozenset[str] = field(default_factory=frozenset)
     subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
+    dispatch_methods: frozenset[str] = field(default_factory=frozenset)
     url_constants: tuple[tuple[str, str], ...] = ()
     allow_methods: frozenset[str] = field(default_factory=frozenset)
     deny_methods: frozenset[str] = field(
@@ -71,6 +72,11 @@ def register_sdk_spec(spec: SdkSpec, *, replace: bool = True) -> None:
     if not replace and spec.name in _SDK_SPECS:
         return
     _SDK_SPECS[spec.name] = spec
+
+
+def unregister_sdk_spec(name: str) -> None:
+    """Remove a registered SDK specification if present."""
+    _SDK_SPECS.pop(name, None)
 
 
 def get_sdk_specs() -> dict[str, SdkSpec]:

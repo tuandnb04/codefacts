@@ -449,3 +449,102 @@ def test_snippet_cutter_preserves_full_budget_near_function_end(tmp_path: Path) 
     # Should keep full remaining budget (119 body lines + 1 import line) rather than half window.
     assert "46:" in snippet
     assert len(snippet.splitlines()) <= 122
+
+
+def test_llm_schema_prioritizes_same_file_and_validates_identifiers(tmp_path: Path) -> None:
+    from codefacts.analyzer import AnalyzerContext
+    from codefacts.llm import resolve_with_llm
+    from codefacts.schema import (
+        CodeFactsReport,
+        DbAccess,
+        LogField,
+        LogWrite,
+        UnresolvedItem,
+    )
+
+    (tmp_path / "handler.py").write_text(
+        "def run(qs, val):\n"
+        "    return qs.filter(email=val)\n",
+        encoding="utf-8",
+    )
+    extra_tables = [f"extra_{i:02d}" for i in range(25)]
+    table_schemas: dict[str, set[str]] = {
+        t: {"id", "email", "status"} for t in extra_tables
+    }
+    table_schemas["invoices"] = {"id", "email", "total_cents"}
+
+    ctx = AnalyzerContext(
+        root=tmp_path,
+        tables=[*extra_tables, "invoices"],
+        table_schemas=table_schemas,
+    )
+    report = CodeFactsReport(
+        analyzer_version="0.1.0",
+        files={"handler.py": "sha256"},
+        db_accesses=[
+            DbAccess(
+                file="handler.py",
+                line=1,
+                function="run",
+                op="read",
+                table="invoices",
+                filter_columns=["id"],
+            )
+        ],
+        log_writes=[
+            LogWrite(
+                file="handler.py",
+                line=1,
+                function="run",
+                fields=[LogField(name="email"), LogField(name="bad_from")],
+            )
+        ],
+        unresolved=[
+            UnresolvedItem(
+                file="handler.py",
+                line=2,
+                kind="db_access",
+                reason="unknown queryset",
+            )
+        ],
+    )
+    prompts: list[str] = []
+
+    def fake_complete(_system: str, user_prompt: str) -> str:
+        prompts.append(user_prompt)
+        if "Infer table.column lineage" in user_prompt:
+            return json.dumps(
+                [
+                    {"name": "email", "from": "invoices.email"},
+                    {"name": "bad_from", "from": "invoices.bad col!"},
+                ]
+            )
+        return json.dumps(
+            [
+                {
+                    "op": "read",
+                    "table": "invoices",
+                    "filter_columns": ["email", "id", "bad col; DROP"],
+                    "join_columns": ["id", "bad join()"],
+                    "conditions": ["email = 'a@b.c'", "ghost_col = 1"],
+                }
+            ]
+        )
+
+    stats = resolve_with_llm(report, ctx, fake_complete)
+    assert stats.resolved_db == 1
+    assert stats.enriched_log_fields == 1
+    assert prompts and all("invoices" in p for p in prompts)
+
+    resolved_rows = [
+        d for d in report.db_accesses if d.file == "handler.py" and d.line == 2
+    ]
+    assert len(resolved_rows) == 1
+    row = resolved_rows[0]
+    assert row.filter_columns == ["email", "id"]
+    assert row.join_columns == ["id"]
+    assert row.conditions == ["email = 'a@b.c'"]
+
+    enriched_fields = {f.name: f.from_ for f in report.log_writes[0].fields}
+    assert enriched_fields["email"] == "invoices.email"
+    assert enriched_fields["bad_from"] == ""

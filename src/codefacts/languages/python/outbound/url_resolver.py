@@ -27,6 +27,7 @@ class _UrlResolveCtx:
 
 def split_url(raw: str, config_names: set[str]) -> tuple[str, str]:
     """Split a static URL string into (base_config_name, path)."""
+    # Strip query strings so path matching/normalization compares route templates stably.
     cleaned = raw.split("?", 1)[0].strip()
     if not cleaned:
         return "", ""
@@ -100,6 +101,7 @@ def _resolve_fstring_attr(
 def _resolve_fstring(node: Node, uctx: _UrlResolveCtx) -> list[tuple[str, str]]:
     parts: list[str] = []
     base_found = ""
+    # Keep leading base interpolation (e.g. `f"{API_BASE}/v1"`) as `base` instead of inlining.
     for child in node.children:
         if child.type == "string_content":
             parts.append(node_text(child, uctx.src))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -13,10 +12,10 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     ScopeCache,
     call_args,
-    camel_to_snake,
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
+    ident_tokens,
     is_outermost_chain_call,
     node_text,
     strip_quotes,
@@ -295,6 +294,7 @@ def _try_http_client_call(
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
+        # Locust TaskSet functions receive a `user`/`l` parameter whose `.client` is HTTP.
         or (file_ctx.has_locust and (root_text == "self.client" or root_text.endswith(".client")))
     )
     http_step = next(
@@ -331,10 +331,7 @@ def _try_http_client_call(
 
 
 def _has_ident_token(text: str, candidates: tuple[str, ...]) -> bool:
-    tokens: set[str] = set()
-    for seg in re.split(r"[._0-9]+", text):
-        if seg:
-            tokens.update(p for p in camel_to_snake(seg).split("_") if p)
+    tokens = ident_tokens(text)
     return any(cand in tokens for cand in candidates)
 
 
@@ -440,6 +437,50 @@ def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex
     return syms
 
 
+def _dispatch_chain_call(
+    node: Node,
+    file_ctx: _OutboundFileCtx,
+    site: _CallSite,
+    active_specs: dict[str, SdkSpec],
+) -> None:
+    root, steps = unwind_call_chain(node, file_ctx.src)
+    if not steps:
+        _try_standalone_call(node, file_ctx, site)
+        return
+
+    root_text = node_text(root, file_ctx.src)
+    last_attr, _, last_pos, last_kw = steps[-1]
+    fn_short_scope = site.fn.split(".")[-1]
+
+    if len(steps) == 1 and root_text in site.bindings.grpc_stubs:
+        svc, base_addr = site.bindings.grpc_stubs[root_text]
+        file_ctx.calls.append(
+            OutboundCall(
+                file=file_ctx.rel_path,
+                line=site.line,
+                function=site.fn,
+                protocol="grpc",
+                method="CALL",
+                base=base_addr,
+                path=f"{svc}/{last_attr}",
+            )
+        )
+        return
+
+    sdk_ctx = _build_sdk_call_ctx(file_ctx, site)
+    if try_sdk_var_call(
+        root_text, steps, last_attr, fn_short_scope, sdk_ctx, file_ctx.calls
+    ):
+        return
+    if try_module_sdk_call(root_text, steps, last_attr, sdk_ctx, active_specs, file_ctx.calls):
+        return
+    if _try_class_http_wrapper(root_text, steps, file_ctx, site):
+        return
+    if _try_http_client_call(root_text, steps, file_ctx, site):
+        return
+    _try_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
+
+
 def extract_outbound_calls(
     rel_path: str,
     tree: Tree,
@@ -533,52 +574,6 @@ def extract_outbound_calls(
         cls_name = enclosing_class_name(node, src)
         scope, bindings = get_ctx(node, fn_short_scope)
         site = _CallSite(line=line, fn=fn, cls_name=cls_name, scope=scope, bindings=bindings)
-        root, steps = unwind_call_chain(node, src)
-
-        if not steps:
-            _try_standalone_call(node, file_ctx, site)
-            continue
-
-        root_text = node_text(root, src)
-        last_attr, _, last_pos, last_kw = steps[-1]
-
-        if len(steps) == 1 and root_text in bindings.grpc_stubs:
-            svc, base_addr = bindings.grpc_stubs[root_text]
-            calls.append(
-                OutboundCall(
-                    file=rel_path,
-                    line=line,
-                    function=fn,
-                    protocol="grpc",
-                    method="CALL",
-                    base=base_addr,
-                    path=f"{svc}/{last_attr}",
-                )
-            )
-            continue
-
-        sdk_ctx = _build_sdk_call_ctx(file_ctx, site)
-        if try_sdk_var_call(
-            root_text,
-            steps,
-            last_attr,
-            fn_short_scope,
-            sdk_ctx,
-            calls,
-        ):
-            continue
-
-        if try_module_sdk_call(
-            root_text, steps, last_attr, sdk_ctx, active_specs, calls
-        ):
-            continue
-
-        if _try_class_http_wrapper(root_text, steps, file_ctx, site):
-            continue
-
-        if _try_http_client_call(root_text, steps, file_ctx, site):
-            continue
-
-        _try_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
+        _dispatch_chain_call(node, file_ctx, site, active_specs)
 
     return calls, unresolved

@@ -177,6 +177,29 @@ def _if_body_reads_var(
     return False
 
 
+def _is_starlette_or_decouple_ctor(fn_t: str, imap: ImportMap) -> bool:
+    if fn_t in ("starlette.config.Config", "decouple.Config"):
+        return True
+    mod, orig = imap.symbols.get(fn_t, ("", ""))
+    if orig == "Config":
+        return mod in ("starlette.config", "decouple")
+    # Only treat bare `Config(...)` as a config client when starlette/decouple is imported.
+    if fn_t == "Config":
+        return imap.has_package("starlette.config") or imap.has_package("decouple")
+    return False
+
+
+def _is_environs_ctor(fn_t: str, imap: ImportMap) -> bool:
+    if fn_t == "environs.Env":
+        return True
+    mod, orig = imap.symbols.get(fn_t, ("", ""))
+    if orig == "Env":
+        return mod == "environs"
+    if fn_t == "Env":
+        return imap.has_package("environs")
+    return False
+
+
 def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[set[str], set[str]]:
     starlette_vars: set[str] = set()
     environs_vars: set[str] = set()
@@ -189,12 +212,9 @@ def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[se
             continue
         fn_t = node_text(right.child_by_field_name("function"), src)
         lname = node_text(left, src)
-        if (
-            fn_t in ("Config", "starlette.config.Config")
-            or imap.symbols.get(fn_t, ("", ""))[1] == "Config"
-        ):
+        if _is_starlette_or_decouple_ctor(fn_t, imap):
             starlette_vars.add(lname)
-        elif fn_t in ("Env", "environs.Env") or imap.symbols.get(fn_t, ("", ""))[1] == "Env":
+        elif _is_environs_ctor(fn_t, imap):
             environs_vars.add(lname)
     for local_name, (mod, orig) in imap.symbols.items():
         if mod in ("decouple", "starlette.config") and orig == "config":
@@ -458,24 +478,79 @@ def _extract_env_wrapper_call(
     _record_config_read(cfg, line, name, var, required=required, default=default)
 
 
+def _is_os_env_call(func_node: Node | None, func_text: str, imap: ImportMap, src: bytes) -> bool:
+    if func_text in ("os.getenv", "os.environ.get", "os.environ.setdefault"):
+        return True
+    if imap.symbols.get(func_text) == ("os", "getenv"):
+        return True
+    return (
+        func_node is not None
+        and func_node.type == "attribute"
+        and _is_os_environ(node_text(func_node.child_by_field_name("object"), src), imap)
+        and node_text(func_node.child_by_field_name("attribute"), src) in ("get", "setdefault")
+    )
+
+
+def _try_url_config_lib(
+    func_text: str,
+    line: int,
+    kw_args: dict[str, Node],
+    node: Node,
+    cfg: _ConfigExtractCtx,
+) -> bool:
+    if func_text not in ("dj_database_url.config", "django_cache_url.config"):
+        return False
+    var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
+    if "env" in kw_args:
+        env_var = eval_string_expr(kw_args["env"], cfg.src, cfg.consts)
+        if env_var:
+            var = env_var
+    default = (
+        _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
+        if "default" in kw_args
+        else ""
+    )
+    name = _assigned_name(node, cfg.src, cfg.consts) or var
+    _record_config_read(cfg, line, name, var, required="default" not in kw_args, default=default)
+    return True
+
+
+def _try_environs_method(
+    func_node: Node | None,
+    line: int,
+    pos_args: list[Node],
+    kw_args: dict[str, Node],
+    node: Node,
+    cfg: _ConfigExtractCtx,
+) -> bool:
+    if func_node is None or func_node.type != "attribute":
+        return False
+    obj_text = node_text(func_node.child_by_field_name("object"), cfg.src)
+    attr_text = node_text(func_node.child_by_field_name("attribute"), cfg.src)
+    if (
+        obj_text not in cfg.environs_vars
+        or attr_text not in _ENVIRONS_METHODS
+        or not pos_args
+        or pos_args[0].type != "string"
+    ):
+        return False
+    var = strip_quotes(node_text(pos_args[0], cfg.src))
+    default = (
+        _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
+        if "default" in kw_args
+        else ""
+    )
+    name = _assigned_name(node, cfg.src, cfg.consts) or var
+    _record_config_read(cfg, line, name, var, required="default" not in kw_args, default=default)
+    return True
+
+
 def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     func_node = node.child_by_field_name("function")
     func_text = node_text(func_node, cfg.src)
     pos_args, kw_args = call_args(node)
 
-    is_os_getenv = (
-        func_text in ("os.getenv", "os.environ.get", "os.environ.setdefault")
-        or cfg.imports.symbols.get(func_text) == ("os", "getenv")
-        or (
-            func_node is not None
-            and func_node.type == "attribute"
-            and _is_os_environ(
-                node_text(func_node.child_by_field_name("object"), cfg.src), cfg.imports
-            )
-            and node_text(func_node.child_by_field_name("attribute"), cfg.src)
-            in ("get", "setdefault")
-        )
-    )
+    is_os_getenv = _is_os_env_call(func_node, func_text, cfg.imports, cfg.src)
     is_starlette_or_decouple = (
         func_text in cfg.starlette_vars
         or func_text in cfg.environs_vars
@@ -483,12 +558,7 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     )
     if is_os_getenv or is_starlette_or_decouple:
         _extract_env_call(
-            node,
-            line,
-            pos_args,
-            kw_args,
-            default_required=is_starlette_or_decouple,
-            cfg=cfg,
+            node, line, pos_args, kw_args, default_required=is_starlette_or_decouple, cfg=cfg
         )
         return
 
@@ -499,43 +569,10 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
         _extract_env_wrapper_call(node, line, env_hit[1], pos_args, kw_args, cfg)
         return
 
-    if func_text in ("dj_database_url.config", "django_cache_url.config"):
-        var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
-        if "env" in kw_args:
-            env_var = eval_string_expr(kw_args["env"], cfg.src, cfg.consts)
-            if env_var:
-                var = env_var
-        default = (
-            _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
-            if "default" in kw_args
-            else ""
-        )
-        name = _assigned_name(node, cfg.src, cfg.consts) or var
-        _record_config_read(
-            cfg, line, name, var, required="default" not in kw_args, default=default
-        )
+    if _try_url_config_lib(func_text, line, kw_args, node, cfg):
         return
-
-    if func_node is not None and func_node.type == "attribute":
-        obj_text = node_text(func_node.child_by_field_name("object"), cfg.src)
-        attr_text = node_text(func_node.child_by_field_name("attribute"), cfg.src)
-        if (
-            obj_text in cfg.environs_vars
-            and attr_text in _ENVIRONS_METHODS
-            and pos_args
-            and pos_args[0].type == "string"
-        ):
-            var = strip_quotes(node_text(pos_args[0], cfg.src))
-            default = (
-                _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
-                if "default" in kw_args
-                else ""
-            )
-            name = _assigned_name(node, cfg.src, cfg.consts) or var
-            _record_config_read(
-                cfg, line, name, var, required="default" not in kw_args, default=default
-            )
-            return
+    if _try_environs_method(func_node, line, pos_args, kw_args, node, cfg):
+        return
 
     is_file_open = (
         func_text in ("open", "Path", "pathlib.Path")

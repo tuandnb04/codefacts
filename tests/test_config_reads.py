@@ -174,3 +174,69 @@ if "FEATURE_FLAG" in os.environ:
     assert by_var[0]["name"] == "FLAG"
     secret = [c for c in reads if c["variable"] == "API_SECRET"][0]
     assert secret["name"] == "SECRETS.auth"
+
+
+def test_indirect_base_settings_and_non_literal_defaults(tmp_path: Path) -> None:
+    (tmp_path / "base_cfg.py").write_text(
+        "from pydantic_settings import BaseSettings\n"
+        "\n"
+        "class CommonSettings(BaseSettings):\n"
+        "    service_name: str = 'billing'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_cfg.py").write_text(
+        "import os\n"
+        "from pydantic_settings import SettingsConfigDict\n"
+        "from base_cfg import CommonSettings\n"
+        "\n"
+        "def make_default() -> str:\n"
+        "    return 'fallback'\n"
+        "\n"
+        "class AppSettings(CommonSettings):\n"
+        "    model_config = SettingsConfigDict(env_prefix='APP_')\n"
+        "    timeout: int = 30\n"
+        "    dynamic_key: str = make_default()\n"
+        "\n"
+        "TOKEN = os.getenv('API_TOKEN', make_default())\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    reads = json.loads(out.read_text(encoding="utf-8"))["config_reads"]
+    by_var = {c["variable"]: c for c in reads}
+    assert by_var["SERVICE_NAME"]["name"] == "service_name"
+    assert by_var["SERVICE_NAME"]["default"] == "billing"
+    assert by_var["APP_TIMEOUT"]["default"] == "30"
+    assert by_var["APP_DYNAMIC_KEY"]["default"] == ""
+    assert by_var["API_TOKEN"]["name"] == "TOKEN"
+    assert by_var["API_TOKEN"]["default"] == ""
+
+
+def test_unrelated_config_and_env_classes_without_import_are_ignored(tmp_path: Path) -> None:
+    (tmp_path / "other.py").write_text(
+        """from botocore.config import Config as BotoConfig
+import uvicorn
+
+class Config:
+    def __init__(self, path: str) -> None:
+        self.path = path
+    def __call__(self, key: str) -> str:
+        return key
+
+class Env:
+    def str(self, key: str) -> str:
+        return key
+
+b = BotoConfig(retries={"max_attempts": 3})
+u = uvicorn.Config("app:main")
+c = Config(".env")
+e = Env()
+x = c("NOT_A_STARLETTE_READ")
+y = e.str("NOT_AN_ENVIRONS_READ")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    reads = json.loads(out.read_text(encoding="utf-8"))["config_reads"]
+    assert reads == []

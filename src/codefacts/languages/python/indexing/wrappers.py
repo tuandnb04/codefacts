@@ -61,30 +61,55 @@ def _index_env_wrapper(
     rel_path: str,
     fn_name: str,
     param_list: list[str],
-    body_text: str,
+    body: Node,
+    imap: ImportMap,
+    src: bytes,
     idx: RepoIndex,
 ) -> None:
-    if not param_list or ("os.environ" not in body_text and "os.getenv" not in body_text):
+    if not param_list:
         return
-    for param_idx, param_name in enumerate(param_list):
-        if param_name in ("self", "cls"):
-            continue
-        if re.search(
-            rf"os\.(?:getenv|environ\.get)\(\s*{re.escape(param_name)}\b", body_text
-        ) or re.search(rf"os\.environ\[\s*{re.escape(param_name)}\s*\]", body_text):
-            default_idx = (
-                param_idx + 1
-                if param_idx + 1 < len(param_list) and "default" in param_list[param_idx + 1]
-                else None
+    valid_params = {p for p in param_list if p not in ("self", "cls")}
+    if not valid_params:
+        return
+    matched_param: str | None = None
+    for sub in walk(body):
+        if sub.type == "call":
+            fn_text = node_text(sub.child_by_field_name("function"), src)
+            is_env_call = fn_text in ("os.getenv", "os.environ.get") or (
+                imap.symbols.get(fn_text) == ("os", "getenv")
             )
-            idx.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
-                name=fn_name,
-                var_param_idx=param_idx,
-                var_param_name=param_name,
-                default_param_idx=default_idx,
-                default_param_name=param_list[default_idx] if default_idx is not None else None,
-            )
-            break
+            if is_env_call:
+                pos_args, _ = call_args(sub)
+                if pos_args and pos_args[0].type == "identifier":
+                    cand = node_text(pos_args[0], src)
+                    if cand in valid_params:
+                        matched_param = cand
+                        break
+        elif sub.type == "subscript":
+            target_text = node_text(sub.child_by_field_name("value"), src)
+            key_node = sub.child_by_field_name("subscript")
+            if (
+                target_text == "os.environ" or imap.symbols.get(target_text) == ("os", "environ")
+            ) and key_node is not None and key_node.type == "identifier":
+                cand = node_text(key_node, src)
+                if cand in valid_params:
+                    matched_param = cand
+                    break
+    if matched_param is None:
+        return
+    param_idx = param_list.index(matched_param)
+    default_idx = (
+        param_idx + 1
+        if param_idx + 1 < len(param_list) and "default" in param_list[param_idx + 1]
+        else None
+    )
+    idx.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
+        name=fn_name,
+        var_param_idx=param_idx,
+        var_param_name=matched_param,
+        default_param_idx=default_idx,
+        default_param_name=param_list[default_idx] if default_idx is not None else None,
+    )
 
 
 def _index_dispatch_wrapper(
@@ -92,12 +117,13 @@ def _index_dispatch_wrapper(
     fn_name: str,
     param_list: list[str],
     body: Node,
-    body_text: str,
+    active_specs: dict[str, SdkSpec],
     src: bytes,
     idx: RepoIndex,
 ) -> None:
-    if "getattr" not in body_text and "api_call" not in body_text:
-        return
+    dispatch_methods = {
+        m for spec in active_specs.values() for m in spec.dispatch_methods
+    }
     for call_node in walk(body):
         if call_node.type != "call":
             continue
@@ -115,10 +141,10 @@ def _index_dispatch_wrapper(
                             obj_param_idx=param_list.index(obj_text),
                             method_param_idx=param_list.index(method_text),
                         )
-        elif callee_node is not None and callee_node.type == "attribute":
+        elif dispatch_methods and callee_node is not None and callee_node.type == "attribute":
             attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
             obj_name = node_text(callee_node.child_by_field_name("object"), src)
-            if attr_name == "api_call" and obj_name in param_list:
+            if attr_name in dispatch_methods and obj_name in param_list:
                 call_pos, _ = call_args(call_node)
                 if call_pos and call_pos[0].type == "identifier":
                     endpoint_text = node_text(call_pos[0], src)
@@ -261,7 +287,7 @@ def _extract_django_qs_factory_model(
 
 def _index_return_artifacts(
     rel_path: str,
-    imap: ImportMap,
+    file_consts: ChainMap[str, str],
     fn_node: Node,
     fn_name: str,
     param_list: list[str],
@@ -269,16 +295,16 @@ def _index_return_artifacts(
     active_specs: dict[str, SdkSpec],
     is_method: bool,
     cls_scope_name: str,
+    imap: ImportMap,
     src: bytes,
     idx: RepoIndex,
 ) -> None:
-    file_consts = idx.resolve_consts_for_file(rel_path, imap)
-    fn_scope = collect_scope(fn_node, src, file_consts)
-    scope_consts = ChainMap(fn_scope.var_strings, file_consts)
+    returns = [ret for ret in walk(body) if ret.type == "return_statement" and ret.named_children]
+    if not returns:
+        return
+    scope_consts: ChainMap[str, str] | None = None
 
-    for ret in walk(body):
-        if ret.type != "return_statement" or not ret.named_children:
-            continue
+    for ret in returns:
         ret_val = ret.named_children[0]
         if ret_val.type == "call":
             qs_model_key = _extract_django_qs_factory_model(ret_val, rel_path, imap, src, idx)
@@ -290,9 +316,19 @@ def _index_return_artifacts(
                 else:
                     idx.qs_factories_by_file.setdefault((rel_path, fn_name), qs_model_key)
 
-        sql_val = eval_string_expr(ret_val, src, scope_consts)
-        if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
-            idx.sql_builders_by_file[(rel_path, fn_name)] = sql_val
+        if ret_val.type in (
+            "string",
+            "concatenated_string",
+            "binary_operator",
+            "identifier",
+            "parenthesized_expression",
+        ):
+            if scope_consts is None:
+                fn_scope = collect_scope(fn_node, src, file_consts)
+                scope_consts = ChainMap(fn_scope.var_strings, file_consts)
+            sql_val = eval_string_expr(ret_val, src, scope_consts)
+            if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
+                idx.sql_builders_by_file[(rel_path, fn_name)] = sql_val
 
         if ret_val.type == "dictionary":
             templates = _extract_dict_log_templates(ret_val, src)
@@ -365,6 +401,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
     specs = get_sdk_specs()
     for rel_path, (src, tree) in trees.items():
         imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        file_consts = idx.resolve_consts_for_file(rel_path, imap)
         active_specs = {
             sdk_name: sdk_spec
             for sdk_name, sdk_spec in specs.items()
@@ -378,10 +415,9 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
             body = node.child_by_field_name("body")
             if body is None:
                 continue
-            body_text = node_text(body, src)
 
-            _index_env_wrapper(rel_path, fn_name, param_list, body_text, idx)
-            _index_dispatch_wrapper(rel_path, fn_name, param_list, body, body_text, src, idx)
+            _index_env_wrapper(rel_path, fn_name, param_list, body, imap, src, idx)
+            _index_dispatch_wrapper(rel_path, fn_name, param_list, body, active_specs, src, idx)
             _index_logger_factory(rel_path, fn_name, body, imap, src, idx)
 
             ret_type_node = node.child_by_field_name("return_type")
@@ -405,7 +441,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
 
             _index_return_artifacts(
                 rel_path,
-                imap,
+                file_consts,
                 node,
                 fn_name,
                 param_list,
@@ -413,6 +449,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
                 active_specs,
                 is_method,
                 cls_scope_name,
+                imap,
                 src,
                 idx,
             )
@@ -583,10 +620,12 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) ->
             for sdk_name, sdk_spec in specs.items()
             if any(imap.has_package(imp) for imp in sdk_spec.imports)
         }
-        src_text = src.decode("utf-8", errors="ignore")
-        if not active_specs and not any(
-            fn in src_text for (_f, fn) in idx.sdk_factories_by_file
-        ):
+        has_imported_factory = any(
+            idx.resolve_from_map(rel_path, local_name, idx.sdk_factories_by_file, imap) is not None
+            for local_name in imap.symbols
+        )
+        has_local_factory = any(f == rel_path for (f, _fn) in idx.sdk_factories_by_file)
+        if not active_specs and not has_imported_factory and not has_local_factory:
             continue
         fn_defs: dict[str, list[str]] = {}
         for node in walk(tree.root_node):

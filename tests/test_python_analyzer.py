@@ -2,17 +2,28 @@ import json
 from pathlib import Path
 
 from codefacts.analyzer import AnalyzerContext
-from codefacts.cli import main, score_reports
+from codefacts.cli import main
 from codefacts.languages.python import PythonAnalyzer
+from codefacts.scorer import score_reports
 
 
 def test_extract_python_all_four_facts_and_determinism(tmp_path: Path) -> None:
     app = tmp_path / "orders"
     app.mkdir()
+    (app / "models.py").write_text(
+        """from django.db import models
+
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+""",
+        encoding="utf-8",
+    )
     (app / "service.py").write_text(
         """import logging
 import os
 import requests
+from orders.models import Order
 
 PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://localhost:8080")
 API_KEY = os.environ["API_KEY"]

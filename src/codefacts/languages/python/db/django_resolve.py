@@ -66,9 +66,6 @@ DJANGO_WRITE_OPS = frozenset(
         "clear",
     }
 )
-_DJANGO_ALL_OPS = DJANGO_READ_OPS | DJANGO_WRITE_OPS | frozenset(
-    {"get_or_create", "update_or_create", "raw", "none"}
-)
 _NON_QS_RETURNING_METHODS = frozenset(
     {
         "in_bulk",
@@ -84,8 +81,6 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
-
-DjangoCallContext = DbCallContext
 
 
 def iter_q_calls(node: Node, src: bytes) -> list[Node]:
@@ -235,28 +230,103 @@ def _guess_django_model(
 ) -> DjangoModelInfo | None:
     if not index.django_models_by_file:
         return None
-    # Prefer models defined in rel_path or imported into rel_path
-    scoped: dict[str, DjangoModelInfo] = {}
-    for (f_rel, m_name), info in index.django_models_by_file.items():
-        if f_rel == rel_path:
-            scoped[m_name] = info
-    if imap is not None:
-        for local_name in imap.symbols:
-            dj_info = index.resolve_django_model(
-                local_name, rel_path, imap, allow_unique_fallback=False
-            )
-            if dj_info is not None:
-                scoped[dj_info.name] = dj_info
+    scoped = index.get_scoped_django_models(rel_path, imap)
     if scoped:
         guessed = snake_to_model(var_name, scoped)
         if guessed:
             return scoped[guessed]
-    # Unambiguous unique model fallback across repo
     unique_models = {
         name: cands[0] for name, cands in index.django_models_by_name.items() if len(cands) == 1
     }
     guessed = snake_to_model(var_name, unique_models)
     return unique_models[guessed] if guessed else None
+
+
+def _resolve_get_model_call(
+    pos_args: list[Node],
+    src: bytes,
+    index: RepoIndex,
+    rel_path: str,
+    imap: ImportMap | None,
+) -> DjangoModelInfo | None:
+    if not pos_args:
+        return None
+    if len(pos_args) >= 2:
+        app_arg = strip_quotes(node_text(pos_args[0], src))
+        model_arg = strip_quotes(node_text(pos_args[1], src))
+        for cand in index.django_models_by_name.get(model_arg, ()):
+            if cand.app_label == app_arg:
+                return cand
+        return index.resolve_django_model(model_arg, rel_path, imap)
+    arg0 = strip_quotes(node_text(pos_args[0], src))
+    if "." in arg0:
+        app_arg, model_arg = arg0.rsplit(".", 1)
+        for cand in index.django_models_by_name.get(model_arg, ()):
+            if cand.app_label == app_arg:
+                return cand
+    return None
+
+
+def _resolve_attr_call_chain_model(
+    expr_node: Node,
+    src: bytes,
+    scope: FunctionScope,
+    index: RepoIndex,
+    *,
+    allow_guess: bool,
+    depth: int,
+    ctx: AnalyzerContext | None,
+    for_queryset: bool,
+    rel_path: str,
+    imap: ImportMap | None,
+    visited: frozenset[str],
+) -> DjangoModelInfo | None:
+    root, _steps = unwind_call_chain(expr_node, src)
+    if root.type != "attribute":
+        if root != expr_node:
+            return resolve_expr_model(
+                root,
+                src,
+                scope,
+                index,
+                allow_guess=allow_guess,
+                depth=depth + 1,
+                ctx=ctx,
+                for_queryset=for_queryset,
+                rel_path=rel_path,
+                imap=imap,
+                visited=visited,
+            )
+        return None
+    root_obj = root.child_by_field_name("object")
+    root_attr = node_text(root.child_by_field_name("attribute"), src)
+    root_obj_ref = node_text(root_obj, src)
+    if root_attr == "objects" and root_obj is not None:
+        through_model = resolve_through_model(
+            root_obj, src, index, ctx, rel_path=rel_path, imap=imap
+        )
+        if through_model is not None:
+            return through_model
+    mgr_model = index.resolve_django_model(root_obj_ref, rel_path, imap)
+    if mgr_model is not None and (
+        root_attr in ("objects", "_default_manager") or root_attr in mgr_model.custom_managers
+    ):
+        return mgr_model
+    base_model = resolve_expr_model(
+        root_obj,
+        src,
+        scope,
+        index,
+        allow_guess=False,
+        depth=depth + 1,
+        ctx=ctx,
+        rel_path=rel_path,
+        imap=imap,
+        visited=visited,
+    )
+    if base_model is not None:
+        return index.resolve_django_relation_target(base_model, root_attr)
+    return None
 
 
 def _resolve_call_model(
@@ -316,69 +386,23 @@ def _resolve_call_model(
             imap=imap,
             visited=visited,
         )
-    if fn_short == "get_model" and pos_args:
-        if len(pos_args) >= 2:
-            app_arg = strip_quotes(node_text(pos_args[0], src))
-            model_arg = strip_quotes(node_text(pos_args[1], src))
-            for cand in index.django_models_by_name.get(model_arg, ()):
-                if cand.app_label == app_arg:
-                    return cand
-            return index.resolve_django_model(model_arg, rel_path, imap)
-        arg0 = strip_quotes(node_text(pos_args[0], src))
-        if "." in arg0:
-            app_arg, model_arg = arg0.rsplit(".", 1)
-            for cand in index.django_models_by_name.get(model_arg, ()):
-                if cand.app_label == app_arg:
-                    return cand
+    if fn_short == "get_model":
+        return _resolve_get_model_call(pos_args, src, index, rel_path, imap)
 
     if fn_node is not None and fn_node.type == "attribute":
-        root, _steps = unwind_call_chain(expr_node, src)
-        if root.type == "attribute":
-            root_obj = root.child_by_field_name("object")
-            root_attr = node_text(root.child_by_field_name("attribute"), src)
-            root_obj_ref = node_text(root_obj, src)
-            if root_attr == "objects" and root_obj is not None:
-                through_model = resolve_through_model(
-                    root_obj, src, index, ctx, rel_path=rel_path, imap=imap
-                )
-                if through_model is not None:
-                    return through_model
-            mgr_model = index.resolve_django_model(root_obj_ref, rel_path, imap)
-            if mgr_model is not None and (
-                root_attr in ("objects", "_default_manager")
-                or root_attr in mgr_model.custom_managers
-            ):
-                return mgr_model
-            base_model = resolve_expr_model(
-                root_obj,
-                src,
-                scope,
-                index,
-                allow_guess=False,
-                depth=depth + 1,
-                ctx=ctx,
-                rel_path=rel_path,
-                imap=imap,
-                visited=visited,
-            )
-            if base_model is not None:
-                rel_target = index.resolve_django_relation_target(base_model, root_attr)
-                if rel_target is not None:
-                    return rel_target
-        elif root != expr_node:
-            return resolve_expr_model(
-                root,
-                src,
-                scope,
-                index,
-                allow_guess=allow_guess,
-                depth=depth + 1,
-                ctx=ctx,
-                for_queryset=for_queryset,
-                rel_path=rel_path,
-                imap=imap,
-                visited=visited,
-            )
+        return _resolve_attr_call_chain_model(
+            expr_node,
+            src,
+            scope,
+            index,
+            allow_guess=allow_guess,
+            depth=depth,
+            ctx=ctx,
+            for_queryset=for_queryset,
+            rel_path=rel_path,
+            imap=imap,
+            visited=visited,
+        )
     return None
 
 
@@ -524,8 +548,10 @@ def resolve_expr_model(
         attr = node_text(expr_node.child_by_field_name("attribute"), src)
         obj = expr_node.child_by_field_name("object")
         obj_name = node_text(obj, src) if obj is not None else ""
-        # Handle `Model.objects` / `Model._default_manager` / `Model.custom_mgr` as QuerySet root
-        if obj is not None:
+        if obj is not None and (
+            attr in ("objects", "_default_manager")
+            or obj_name.split(".")[-1] in index.django_models_by_name
+        ):
             mgr_owner = index.resolve_django_model(
                 obj_name, rel_path, imap, allow_unique_fallback=False
             )
@@ -616,7 +642,7 @@ def extract_lookup_strings(
     return out
 
 
-def _emit_dynamic_model_unresolved(dj_ctx: DjangoCallContext, model_ref: str) -> None:
+def _emit_dynamic_model_unresolved(dj_ctx: DbCallContext, model_ref: str) -> None:
     dj_ctx.unresolved.append(
         UnresolvedItem(
             file=dj_ctx.rel_path,
@@ -627,11 +653,63 @@ def _emit_dynamic_model_unresolved(dj_ctx: DjangoCallContext, model_ref: str) ->
     )
 
 
+def _resolve_self_model_manager(
+    root_attr: str, node: Node, dj_ctx: DbCallContext
+) -> list[DjangoModelInfo]:
+    if root_attr != "objects":
+        return []
+    cls_name = enclosing_class_name(node, dj_ctx.src)
+    dj_models: list[DjangoModelInfo] = []
+    for cls_key in dj_ctx.index.iter_class_mro(dj_ctx.rel_path, cls_name):
+        for model_key in dj_ctx.index.class_model_bindings_by_file.get(cls_key, []):
+            m_info = dj_ctx.index.django_models_by_file.get(model_key)
+            if m_info is not None and m_info not in dj_models:
+                dj_models.append(m_info)
+    return dj_models
+
+
+def _resolve_unresolved_objects_attr(
+    root_obj: Node | None,
+    root_obj_text: str,
+    root_obj_short: str,
+    step_names: list[str],
+    dj_ctx: DbCallContext,
+) -> tuple[list[DjangoModelInfo], bool, bool]:
+    rel_path, src, scope, imap, index, ctx = (
+        dj_ctx.rel_path,
+        dj_ctx.src,
+        dj_ctx.scope,
+        dj_ctx.imap,
+        dj_ctx.index,
+        dj_ctx.ctx,
+    )
+    if root_obj is None:
+        return [], False, False
+    through_direct = resolve_through_model(root_obj, src, index, ctx, rel_path=rel_path, imap=imap)
+    if through_direct is not None:
+        return [through_direct], True, False
+    for rhs in scope.var_exprs.get(root_obj_short, []):
+        through_model = resolve_through_model(rhs, src, index, ctx, rel_path=rel_path, imap=imap)
+        if through_model is not None:
+            return [through_model], True, False
+    has_django_ctx = bool(index.django_models_by_file) or imap.has_package("django")
+    if root_obj_short and root_obj_short[0].isupper():
+        if imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
+            return [], False, True
+        if has_django_ctx or any(s in DJANGO_READ_OPS or s in DJANGO_WRITE_OPS for s in step_names):
+            _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
+            return [], False, True
+    if root_obj.type == "identifier" and has_django_ctx:
+        _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
+        return [], False, True
+    return [], False, False
+
+
 def _resolve_manager_target(
     root: Node,
     step_names: list[str],
     node: Node,
-    dj_ctx: DjangoCallContext,
+    dj_ctx: DbCallContext,
 ) -> tuple[list[DjangoModelInfo], bool, bool]:
     """Resolve `Model.objects...` or `instance.rel_set...` attribute roots.
 
@@ -645,7 +723,6 @@ def _resolve_manager_target(
         dj_ctx.index,
         dj_ctx.ctx,
     )
-    dj_models: list[DjangoModelInfo] = []
     root_obj = root.child_by_field_name("object")
     root_attr = node_text(root.child_by_field_name("attribute"), src)
     root_obj_text = node_text(root_obj, src)
@@ -655,15 +732,10 @@ def _resolve_manager_target(
             root_obj_text = cls_name
     root_obj_short = root_obj_text.split(".")[-1]
 
-    if root_obj_text == "self.model" and root_attr == "objects":
-        cls_name = enclosing_class_name(node, src)
-        for cls_key in index.iter_class_mro(rel_path, cls_name):
-            for model_key in index.class_model_bindings_by_file.get(cls_key, []):
-                m_info = index.django_models_by_file.get(model_key)
-                if m_info is not None and m_info not in dj_models:
-                    dj_models.append(m_info)
-        if dj_models:
-            return dj_models, True, False
+    if root_obj_text == "self.model":
+        self_models = _resolve_self_model_manager(root_attr, node, dj_ctx)
+        if self_models:
+            return self_models, True, False
 
     resolved_mgr_model = index.resolve_django_model(root_obj_text, rel_path, imap)
     if root_attr in ("objects", "_default_manager") or (
@@ -671,36 +743,10 @@ def _resolve_manager_target(
     ):
         if resolved_mgr_model is not None:
             return [resolved_mgr_model], True, False
-        if root_obj is not None and root_attr == "objects":
-            through_direct = resolve_through_model(
-                root_obj, src, index, ctx, rel_path=rel_path, imap=imap
+        if root_attr == "objects":
+            return _resolve_unresolved_objects_attr(
+                root_obj, root_obj_text, root_obj_short, step_names, dj_ctx
             )
-            if through_direct is not None:
-                return [through_direct], True, False
-            for rhs in scope.var_exprs.get(root_obj_short, []):
-                through_model = resolve_through_model(
-                    rhs, src, index, ctx, rel_path=rel_path, imap=imap
-                )
-                if through_model is not None:
-                    return [through_model], True, False
-            if root_obj_short and root_obj_short[0].isupper():
-                if imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
-                    return [], False, True
-                if not index.django_models_by_file and any(
-                    s in _DJANGO_ALL_OPS for s in step_names
-                ):
-                    table_guess = (
-                        index.resolve_table(root_obj_short.lower(), ctx, strict_whitelist=False)
-                        or root_obj_short.lower()
-                    )
-                    return [
-                        DjangoModelInfo(name=root_obj_short, app_label="", table=table_guess)
-                    ], True, False
-                _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
-                return [], False, True
-            if root_obj.type == "identifier":
-                _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
-                return [], False, True
         return [], False, False
 
     base_model = resolve_expr_model(
@@ -735,7 +781,7 @@ def _resolve_manager_target(
 def _try_instance_write(
     root: Node,
     step_names: list[str],
-    dj_ctx: DjangoCallContext,
+    dj_ctx: DbCallContext,
 ) -> bool:
     instance_model = resolve_expr_model(
         root,
@@ -783,7 +829,7 @@ def resolve_django_target(
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
     node: Node,
-    dj_ctx: DjangoCallContext,
+    dj_ctx: DbCallContext,
 ) -> tuple[list[DjangoModelInfo], bool]:
     """Resolve a chained call's root to Django model(s) or emit an unresolved/instance write."""
     rel_path, src, scope, imap, index, ctx = (

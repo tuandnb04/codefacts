@@ -10,6 +10,7 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     node_text,
     unwind_call_chain,
+    unwrap_parens,
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
@@ -20,8 +21,29 @@ from codefacts.schema import DbAccess, UnresolvedItem
 
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
 _SA_SESSION_TYPES = frozenset(
-    {"Session", "AsyncSession", "scoped_session", "Connection", "AsyncConnection"}
+    {
+        "Session",
+        "AsyncSession",
+        "SessionLocal",
+        "AsyncSessionLocal",
+        "scoped_session",
+        "Connection",
+        "AsyncConnection",
+    }
 )
+
+
+def _is_sa_session_type_name(param_type: str, imap: ImportMap) -> bool:
+    if not param_type:
+        return False
+    # Disambiguate `requests.Session` from `sqlalchemy.orm.Session`.
+    if param_type == "Session":
+        return not imap.symbols.get("Session", ("", ""))[0].startswith("requests")
+    if param_type in _SA_SESSION_TYPES:
+        return True
+    return param_type.endswith(("Session", "SessionLocal")) and not imap.symbols.get(
+        param_type, ("", "")
+    )[0].startswith(("requests", "aiohttp"))
 _NON_SA_CTORS = frozenset(
     {
         "Redis",
@@ -54,9 +76,8 @@ def _has_explicit_sa_evidence(
     root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes
 ) -> bool:
     param_type = scope.param_types.get(root_text, "")
-    if param_type in _SA_SESSION_TYPES:
-        req_mod = imap.symbols.get("Session", ("", ""))[0]
-        return not (param_type == "Session" and req_mod.startswith("requests"))
+    if _is_sa_session_type_name(param_type, imap):
+        return True
     if param_type:
         return False
 
@@ -98,7 +119,7 @@ def is_sqlalchemy_session_var(
     if _has_explicit_sa_evidence(root_text, scope, imap, src):
         return True
     param_type = scope.param_types.get(root_text, "")
-    if param_type and param_type not in _SA_SESSION_TYPES:
+    if param_type and not _is_sa_session_type_name(param_type, imap):
         return False
     if "db_session" in root_text:
         return True
@@ -112,14 +133,7 @@ def _guess_sa_model(
 ) -> SqlAlchemyModelInfo | None:
     if not index.sa_models_by_file:
         return None
-    scoped: dict[str, SqlAlchemyModelInfo] = {}
-    for (f_rel, m_name), info in index.sa_models_by_file.items():
-        if f_rel == rel_path:
-            scoped[m_name] = info
-    for local_name in imap.symbols:
-        sa_info = index.resolve_sa_model(local_name, rel_path, imap, allow_unique_fallback=False)
-        if sa_info is not None:
-            scoped[sa_info.name] = sa_info
+    scoped = index.get_scoped_sa_models(rel_path, imap)
     if scoped:
         guessed = snake_to_model(var_name, scoped)
         if guessed:
@@ -144,7 +158,8 @@ def _resolve_sa_expr_model(
             if resolved is not None:
                 return resolved
         if var_name in scope.var_exprs:
-            for rhs in scope.var_exprs[var_name]:
+            for raw_rhs in scope.var_exprs[var_name]:
+                rhs = unwrap_parens(raw_rhs) or raw_rhs
                 rhs_text = node_text(rhs, src)
                 model_ref = rhs_text.split("(")[0].strip()
                 resolved = index.resolve_sa_model(model_ref, rel_path, imap)
@@ -414,6 +429,8 @@ def _collect_sa2_chain(
     """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
     if depth > 6:
         return None
+    # In SA 2.0, `stmt = select(T); stmt = stmt.where(...)` stores reassignments sequentially
+    # in `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain.
     if expr_node.type == "identifier":
         var_name = node_text(expr_node, src)
         rhs_list = scope.var_exprs.get(var_name, [])

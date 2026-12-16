@@ -13,7 +13,7 @@ from codefacts.llm import load_complete_fn_hook
 from codefacts.pipeline import extract_repo, get_analyzer_version
 from codefacts.scorer import score_reports
 
-__all__ = ["build_parser", "main", "score_reports"]
+__all__ = ["build_parser", "main"]
 
 _SCORE_KINDS = (
     "db_accesses",
