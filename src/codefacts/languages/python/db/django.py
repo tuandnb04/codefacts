@@ -111,12 +111,18 @@ def _map_django_field(
             and field_name != model.pk_column
         ):
             return
-        if field_name in model.m2m_targets or (model.name, field_name) in index.reverse_relations:
-            if (model.name, field_name) in index.reverse_relations and (
+        is_reverse = (
+            bool(
+                model.rel_path
+                and (model.rel_path, model.name, field_name) in index.reverse_relation_keys
+            )
+            or (model.name, field_name) in index.reverse_relations
+        )
+        if field_name in model.m2m_targets or is_reverse:
+            if is_reverse and (
                 lookup == "isnull" or (rhs_node is not None and node_text(rhs_node, src) == "None")
             ):
-                target_name = index.reverse_relations.get((model.name, field_name))
-                target_model = index.django_models.get(target_name) if target_name else None
+                target_model = index.resolve_django_relation_target(model, field_name)
                 if target_model is not None and not target_model.abstract:
                     state.extra_accesses.append((target_model.table, [], [], []))
             return
@@ -149,12 +155,7 @@ def _map_django_field(
     for rel_seg in segments[:-1]:
         if cur_model is None:
             break
-        target_name = (
-            cur_model.fk_targets.get(rel_seg)
-            or cur_model.m2m_targets.get(rel_seg)
-            or index.reverse_relations.get((cur_model.name, rel_seg))
-        )
-        cur_model = index.django_models.get(target_name) if target_name else None
+        cur_model = index.resolve_django_relation_target(cur_model, rel_seg)
         if cur_model is not None and not cur_model.abstract and rel_seg != segments[-2]:
             state.extra_accesses.append((cur_model.table, [], [], []))
 
@@ -192,12 +193,13 @@ def extract_django_chain(
     dj_ctx: DjangoCallContext,
 ) -> None:
     """Emit DbAccess facts for a resolved Django ORM call chain."""
-    rel_path, line, fn, src, scope, consts, index, ctx, accesses, unresolved = (
+    rel_path, line, fn, src, scope, imap, consts, index, ctx, accesses, unresolved = (
         dj_ctx.rel_path,
         dj_ctx.line,
         dj_ctx.fn,
         dj_ctx.src,
         dj_ctx.scope,
+        dj_ctx.imap,
         dj_ctx.consts,
         dj_ctx.index,
         dj_ctx.ctx,
@@ -209,7 +211,9 @@ def extract_django_chain(
     if "raw" in step_names:
         for method_name, _, pos_args, _ in steps:
             if method_name == "raw" and pos_args:
-                sql_str = resolve_sql_expr(pos_args[0], src, scope, consts, index)
+                sql_str = resolve_sql_expr(
+                    pos_args[0], src, scope, consts, index, rel_path=rel_path, imap=imap
+                )
                 if sql_str:
                     extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)
                 elif sql_str is None:
@@ -224,7 +228,7 @@ def extract_django_chain(
         return
 
     has_both = any(m in _DJANGO_BOTH_OPS for m in step_names)
-    model_writes = index.django_write_methods.get(dj_model.name, ())
+    model_writes = index.resolve_django_write_methods(dj_model)
     has_write = any(
         m in DJANGO_WRITE_OPS or m.startswith(_DJANGO_WRITE_PREFIXES) or m in model_writes
         for m in step_names

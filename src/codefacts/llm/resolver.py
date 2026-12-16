@@ -19,6 +19,8 @@ MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_COND_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
 @dataclass
@@ -58,7 +60,10 @@ def resolve_with_llm(
 
     for task in tasks:
         fn_name, snippet = cutter.cut(task.file, task.line)
-        schema_str = _format_relevant_schema(allowed, task.file, snippet)
+        same_file_tables = {d.table for d in report.db_accesses if d.file == task.file}
+        schema_str = _format_relevant_schema(
+            allowed, task.file, snippet, same_file_tables=same_file_tables
+        )
         user_prompt = _build_user_prompt(task, fn_name, snippet, schema_str)
         if user_prompt is None:
             continue
@@ -211,14 +216,34 @@ def _build_allowed_schema(ctx: AnalyzerContext) -> dict[str, set[str]]:
     return {tbl: set(cols) for tbl, cols in ctx.table_schemas.items()}
 
 
-def _format_relevant_schema(allowed: dict[str, set[str]], rel_path: str, snippet: str) -> str:
+def _format_relevant_schema(
+    allowed: dict[str, set[str]],
+    rel_path: str,
+    snippet: str,
+    *,
+    same_file_tables: set[str] | None = None,
+) -> str:
     if not allowed:
         return "(no schema available)"
-    tokens = {tok.lower() for tok in _IDENT_RE.findall(rel_path + " " + snippet)}
+    raw_tokens = _IDENT_RE.findall(rel_path + " " + snippet)
+    tokens: set[str] = set()
+    for tok in raw_tokens:
+        tokens.add(tok.lower())
+        snake = _CAMEL_SPLIT_RE.sub(r"\1_\2", tok).lower()
+        tokens.update(p for p in snake.split("_") if p)
+
+    co_tables = same_file_tables or set()
     scored: list[tuple[int, str]] = []
     for tbl in sorted(allowed):
         bare = tbl.split(".")[-1].lower()
-        score = 2 if bare in tokens else (1 if any(p in tokens for p in bare.split("_")) else 0)
+        score = 4 if tbl in co_tables else 0
+        no_app = bare.split("_", 1)[-1] if "_" in bare else bare
+        if bare in tokens or bare.replace("_", "") in tokens or no_app in tokens:
+            score += 3
+        else:
+            part_hits = sum(1 for p in bare.split("_") if len(p) > 2 and p in tokens)
+            if part_hits:
+                score += min(2, part_hits)
         if score > 0:
             scored.append((score, tbl))
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -257,7 +282,7 @@ def _resolve_column_lineage(raw_from: str, allowed: dict[str, set[str]]) -> str:
     if resolved_table is None:
         return ""
     cols = allowed[resolved_table]
-    if cols and col not in cols:
+    if not _IDENT_RE.fullmatch(col) or (cols and col not in cols):
         return ""
     return f"{resolved_table}.{col}"
 
@@ -292,8 +317,25 @@ def _valid_columns(raw: object, known_cols: set[str]) -> list[str]:
     for item in raw:
         if isinstance(item, str):
             col = item.strip()
-            if col and (not known_cols or col in known_cols):
+            if col and _IDENT_RE.fullmatch(col) and (not known_cols or col in known_cols):
                 out.append(col)
+    return out
+
+
+def _valid_conditions(raw: object, known_cols: set[str]) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cond = item.strip()
+        if not cond:
+            continue
+        m = _COND_COL_RE.match(cond)
+        if m and known_cols and m.group(1) not in known_cols:
+            continue
+        out.append(cond)
     return out
 
 
@@ -321,12 +363,7 @@ def _apply_db_items(
         known_cols = allowed[table]
         filter_cols = _valid_columns(item.get("filter_columns"), known_cols)
         join_cols = _valid_columns(item.get("join_columns"), known_cols)
-        raw_conds = item.get("conditions")
-        conditions = (
-            [c.strip() for c in raw_conds if isinstance(c, str) and c.strip()]
-            if isinstance(raw_conds, list)
-            else []
-        )
+        conditions = _valid_conditions(item.get("conditions"), known_cols)
         report.db_accesses.append(
             DbAccess(
                 file=rel_path,

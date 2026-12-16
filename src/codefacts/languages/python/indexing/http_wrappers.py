@@ -7,6 +7,7 @@ import re
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
+    ImportMap,
     call_args,
     node_text,
     param_names,
@@ -54,19 +55,24 @@ def _extract_http_call_spec(
 
 def _find_wrapper_base_config(
     url_text: str,
+    rel_path: str,
+    imap: ImportMap,
     idx: RepoIndex,
     class_name: str = "",
     initial_base: str = "",
 ) -> str:
     if initial_base:
         return initial_base
-    for config_name in sorted(idx.config_names):
+    cfg_names, _ = idx.resolve_config_scope(rel_path, imap, set())
+    for config_name in sorted(cfg_names):
         if re.search(rf"\b{re.escape(config_name)}\b", url_text):
             return config_name
     if class_name:
         for attr_match in re.finditer(r"self\.([A-Za-z_][A-Za-z0-9_]*)", url_text):
-            candidate = idx.class_string_attrs.get((class_name, attr_match.group(1)), "")
-            if candidate in idx.config_names:
+            candidate = idx.resolve_class_member(
+                rel_path, class_name, attr_match.group(1), idx.class_string_attrs_by_file
+            )
+            if candidate and candidate in cfg_names:
                 return candidate
     return ""
 
@@ -138,7 +144,8 @@ def index_class_http_wrappers(
     idx: RepoIndex,
 ) -> None:
     """Index class-level HTTP wrapper methods (e.g. self._request) with 3-hop closure."""
-    for _rel_path, cls_node, src, _bases in raw_classes:
+    for rel_path, cls_node, src, _bases in raw_classes:
+        imap = idx.imports_by_file.get(rel_path) or ImportMap()
         class_name = node_text(cls_node.child_by_field_name("name"), src)
         body = cls_node.child_by_field_name("body")
         if body is None:
@@ -162,10 +169,15 @@ def index_class_http_wrappers(
                     continue
                 obj_text = node_text(callee_node.child_by_field_name("object"), src)
                 attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
-                is_self_client = (
-                    obj_text.startswith("self.")
-                    and (class_name, obj_text.split(".", 1)[1]) in idx.class_http_clients
+                self_attr = obj_text.split(".", 1)[1] if obj_text.startswith("self.") else ""
+                client_pair = (
+                    idx.resolve_class_member(
+                        rel_path, class_name, self_attr, idx.class_http_clients_by_file
+                    )
+                    if self_attr
+                    else None
                 )
+                is_self_client = client_pair is not None
                 if not (
                     (obj_text in _HTTP_WRAPPER_LIBS or is_self_client)
                     and attr_name in _HTTP_WRAPPER_METHODS
@@ -178,26 +190,26 @@ def index_class_http_wrappers(
                 url_text = node_text(url_node, src)
                 param_idx = _find_url_param_idx(url_text, call_params)
                 if param_idx is not None:
-                    client_base = (
-                        idx.class_http_clients[(class_name, obj_text.split(".", 1)[1])][0]
-                        if is_self_client
-                        else ""
+                    client_base = client_pair[0] if client_pair is not None else ""
+                    base_cfg = _find_wrapper_base_config(
+                        url_text, rel_path, imap, idx, class_name, client_base
                     )
-                    base_cfg = _find_wrapper_base_config(url_text, idx, class_name, client_base)
-                    idx.class_http_wrappers[(class_name, method_name)] = HttpWrapperSpec(
-                        name=method_name,
-                        method=method_str,
-                        method_param_idx=method_param_idx,
-                        url_param_idx=param_idx,
-                        base_config=base_cfg,
+                    idx.class_http_wrappers_by_file[(rel_path, class_name, method_name)] = (
+                        HttpWrapperSpec(
+                            name=method_name,
+                            method=method_str,
+                            method_param_idx=method_param_idx,
+                            url_param_idx=param_idx,
+                            base_config=base_cfg,
+                        )
                     )
 
-    if not idx.class_http_wrappers:
+    if not idx.class_http_wrappers_by_file:
         return
     # Bounded 3-hop closure covers multi-layer client wrappers without risking cycles.
     for _ in range(3):
         added = False
-        for _rel_path, cls_node, src, _bases in raw_classes:
+        for rel_path, cls_node, src, _bases in raw_classes:
             class_name = node_text(cls_node.child_by_field_name("name"), src)
             body = cls_node.child_by_field_name("body")
             if body is None:
@@ -206,7 +218,7 @@ def index_class_http_wrappers(
                 if stmt.type != "function_definition":
                     continue
                 method_name = node_text(stmt.child_by_field_name("name"), src)
-                if (class_name, method_name) in idx.class_http_wrappers:
+                if (rel_path, class_name, method_name) in idx.class_http_wrappers_by_file:
                     continue
                 raw_params = param_names(stmt, src)
                 method_body = stmt.child_by_field_name("body")
@@ -222,15 +234,19 @@ def index_class_http_wrappers(
                     if node_text(callee_node.child_by_field_name("object"), src) != "self":
                         continue
                     callee_name = node_text(callee_node.child_by_field_name("attribute"), src)
-                    if (class_name, callee_name) not in idx.class_http_wrappers:
+                    wrapper_spec = idx.resolve_class_member(
+                        rel_path, class_name, callee_name, idx.class_http_wrappers_by_file
+                    )
+                    if wrapper_spec is None:
                         continue
-                    wrapper_spec = idx.class_http_wrappers[(class_name, callee_name)]
                     forwarded = _build_forwarded_wrapper_spec(
                         call_node, wrapper_spec, method_name, call_params, src
                     )
                     if forwarded is None:
                         continue
-                    idx.class_http_wrappers[(class_name, method_name)] = forwarded
+                    idx.class_http_wrappers_by_file[(rel_path, class_name, method_name)] = (
+                        forwarded
+                    )
                     added = True
         if not added:
             break
@@ -266,8 +282,8 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                     url_text = node_text(url_node, src)
                     param_idx = _find_url_param_idx(url_text, raw_params, skip_self=True)
                     if param_idx is not None:
-                        base_cfg = _find_wrapper_base_config(url_text, idx)
-                        idx.http_wrappers[fn_name] = HttpWrapperSpec(
+                        base_cfg = _find_wrapper_base_config(url_text, rel_path, imap, idx)
+                        idx.http_wrappers_by_file[(rel_path, fn_name)] = HttpWrapperSpec(
                             name=fn_name,
                             method=method_str,
                             method_param_idx=method_param_idx,
@@ -275,16 +291,17 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                             base_config=base_cfg,
                         )
 
-    if not idx.http_wrappers:
+    if not idx.http_wrappers_by_file:
         return
     for _ in range(4):
         added = False
-        for _rel_path, (src, tree) in trees.items():
+        for rel_path, (src, tree) in trees.items():
+            imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
             for node in walk(tree.root_node):
                 if node.type != "function_definition":
                     continue
                 fn_name = node_text(node.child_by_field_name("name"), src)
-                if fn_name in idx.http_wrappers:
+                if (rel_path, fn_name) in idx.http_wrappers_by_file:
                     continue
                 raw_params = param_names(node, src)
                 body = node.child_by_field_name("body")
@@ -293,18 +310,19 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                 for call_node in walk(body):
                     if call_node.type != "call":
                         continue
-                    callee = node_text(call_node.child_by_field_name("function"), src).split(".")[
-                        -1
-                    ]
-                    if callee not in idx.http_wrappers:
+                    callee_ref = node_text(call_node.child_by_field_name("function"), src)
+                    hit = idx.resolve_from_map(
+                        rel_path, callee_ref, idx.http_wrappers_by_file, imap
+                    )
+                    if hit is None:
                         continue
-                    wrapper_spec = idx.http_wrappers[callee]
+                    wrapper_spec = hit[1]
                     forwarded = _build_forwarded_wrapper_spec(
                         call_node, wrapper_spec, fn_name, raw_params, src
                     )
                     if forwarded is None:
                         continue
-                    idx.http_wrappers[fn_name] = forwarded
+                    idx.http_wrappers_by_file[(rel_path, fn_name)] = forwarded
                     added = True
         if not added:
             break

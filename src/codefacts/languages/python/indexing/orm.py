@@ -9,6 +9,7 @@ from tree_sitter import Node
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
+    ImportMap,
     call_args,
     camel_to_snake,
     node_text,
@@ -74,28 +75,28 @@ def _method_body_has_django_write(mbody: Node, src: bytes) -> bool:
     return False
 
 
-def _register_reverse_relation(
+def _register_relation_raw(
     pos: list[Node],
     kw: dict[str, Node],
     src: bytes,
     info: DjangoModelInfo,
-    targets: dict[str, str],
+    raw_targets: dict[str, str],
     fname: str,
-    reverse_rels: dict[tuple[str, str], str],
+    raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]],
 ) -> None:
     if not pos:
         return
-    target = strip_quotes(node_text(pos[0], src)).split(".")[-1]
-    if not target or target == "self":
+    raw_target = strip_quotes(node_text(pos[0], src))
+    if not raw_target:
         return
-    targets[fname] = target
+    raw_targets[fname] = raw_target
     rel_name = (
         strip_quotes(node_text(kw["related_name"], src))
         if "related_name" in kw
         else f"{info.name.lower()}_set"
     )
     if rel_name and rel_name != "+":
-        reverse_rels[(target, rel_name)] = info.name
+        raw_reverse_specs.append((info, raw_target, rel_name))
 
 
 def infer_django_app_label(rel_path: str, app_dirs: set[str]) -> str:
@@ -176,7 +177,12 @@ def _parse_sa_table_args_schema(expr: Node, src: bytes) -> str:
 
 
 def _parse_django_fields(
-    body: Node, src: bytes, info: DjangoModelInfo, reverse_rels: dict[tuple[str, str], str]
+    body: Node,
+    src: bytes,
+    info: DjangoModelInfo,
+    raw_fk: dict[str, str],
+    raw_m2m: dict[str, str],
+    raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]],
 ) -> None:
     for stmt in body.named_children:
         if stmt.type != "expression_statement" or not stmt.named_children:
@@ -229,56 +235,103 @@ def _parse_django_fields(
             )
             info.fk_columns[fname] = db_col
             info.fields.update((fname, db_col))
-            _register_reverse_relation(pos, kw, src, info, info.fk_targets, fname, reverse_rels)
+            _register_relation_raw(pos, kw, src, info, raw_fk, fname, raw_reverse_specs)
         elif short_fn == "ManyToManyField":
             info.fields.add(fname)
-            _register_reverse_relation(pos, kw, src, info, info.m2m_targets, fname, reverse_rels)
+            _register_relation_raw(pos, kw, src, info, raw_m2m, fname, raw_reverse_specs)
         elif short_fn == "MoneyField":
             info.fields.update((fname, f"{fname}_amount", f"{fname}_currency"))
         else:
             info.fields.add(fname)
 
 
+def _resolve_dj_string_target(
+    source_model: DjangoModelInfo,
+    raw_target: str,
+    idx: RepoIndex,
+) -> DjangoModelInfo | None:
+    cleaned = raw_target.strip()
+    if not cleaned:
+        return None
+    if cleaned == "self":
+        return source_model
+    if "." in cleaned:
+        app_part, model_part = cleaned.rsplit(".", 1)
+        for cand in idx.django_models_by_name.get(model_part, ()):
+            if cand.app_label == app_part:
+                return cand
+        model_name = model_part
+    else:
+        model_name = cleaned
+
+    imap = idx.imports_by_file.get(source_model.rel_path)
+    resolved = idx.resolve_django_model(
+        model_name, source_model.rel_path, imap, allow_unique_fallback=False
+    )
+    if resolved is not None:
+        return resolved
+    cands = idx.django_models_by_name.get(model_name, [])
+    same_app = [c for c in cands if c.app_label == source_model.app_label]
+    if len(same_app) == 1:
+        return same_app[0]
+    if len(cands) == 1:
+        return cands[0]
+    return None
+
+
 def index_orm_models(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
     app_dirs: set[str],
-    sa_mixin_cols: dict[str, set[str]],
-    pydantic_classes: set[str],
+    sa_mixin_cols: dict[tuple[str, str], set[str]],
+    pydantic_classes: dict[str, set[str]],
     idx: RepoIndex,
     ctx: AnalyzerContext,
 ) -> None:
-    """Populate Django & SQLAlchemy models, inheritance, querysets, and model bindings."""
-    django_candidates: dict[str, tuple[str, Node, bytes, list[str]]] = {}
-    sa_candidates: dict[str, tuple[str, Node, bytes, list[str]]] = {}
+    """Populate Django & SQLAlchemy models, inheritance, relations, querysets, and bindings."""
+    django_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
+    sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
+
     for rel_path, cls_node, src, bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
         body = cls_node.child_by_field_name("body")
-        is_sa = any(b in SA_BASE_HINTS for b in bases) or _body_has_sa_markers(body, src)
+        imap = idx.imports_by_file.get(rel_path) or ImportMap()
+        if cname in pydantic_classes.get(rel_path, ()):
+            continue
+        if any(b in pydantic_classes.get(rel_path, ()) or b in PYDANTIC_BASES for b in bases):
+            continue
+        is_sa = (
+            any(b in ("DeclarativeBase", "CustomBase") for b in bases)
+            or _body_has_sa_markers(body, src)
+            or (any(b in SA_BASE_HINTS for b in bases) and imap.has_package("sqlalchemy"))
+        )
         is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in node_text(
             cls_node.child_by_field_name("superclasses"), src
         )
-        if any(b in pydantic_classes for b in bases) and not is_sa and not is_dj:
-            continue
         if is_sa and not is_dj:
-            sa_candidates[cname] = (rel_path, cls_node, src, bases)
+            sa_candidates[(rel_path, cname)] = (cls_node, src, bases)
         elif is_dj:
-            django_candidates[cname] = (rel_path, cls_node, src, bases)
+            django_candidates[(rel_path, cname)] = (cls_node, src, bases)
 
     changed = True
     while changed:
         changed = False
-        for rel_path, cls_node, src, bases in raw_classes:
+        for rel_path, cls_node, src, _bases in raw_classes:
             cname = node_text(cls_node.child_by_field_name("name"), src)
-            if cname in pydantic_classes:
+            key = (rel_path, cname)
+            if cname in pydantic_classes.get(rel_path, ()):
                 continue
-            if cname not in django_candidates and any(b in django_candidates for b in bases):
-                django_candidates[cname] = (rel_path, cls_node, src, bases)
+            base_keys = idx.class_bases_by_file.get(key, [])
+            if key not in django_candidates and any(bk in django_candidates for bk in base_keys):
+                django_candidates[key] = (cls_node, src, _bases)
                 changed = True
-            elif cname not in sa_candidates and any(b in sa_candidates for b in bases):
-                sa_candidates[cname] = (rel_path, cls_node, src, bases)
+            elif key not in sa_candidates and any(bk in sa_candidates for bk in base_keys):
+                sa_candidates[key] = (cls_node, src, _bases)
                 changed = True
 
-    for cname, (rel_path, cls_node, src, bases) in django_candidates.items():
+    raw_rel_map: dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]] = {}
+    raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]] = []
+
+    for (rel_path, cname), (cls_node, src, bases) in django_candidates.items():
         body = cls_node.child_by_field_name("body")
         abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
         app_label = meta_app or infer_django_app_label(rel_path, app_dirs)
@@ -289,16 +342,53 @@ def index_orm_models(
         )
         resolved_tbl = idx.resolve_table(raw_tbl, ctx, strict_whitelist=False) or raw_tbl
         info = DjangoModelInfo(
-            name=cname, app_label=app_label, table=resolved_tbl, abstract=abstract, bases=bases
+            name=cname,
+            app_label=app_label,
+            table=resolved_tbl,
+            rel_path=rel_path,
+            abstract=abstract,
+            bases=bases,
         )
+        raw_fk: dict[str, str] = {}
+        raw_m2m: dict[str, str] = {}
         if body is not None:
-            _parse_django_fields(body, src, info, idx.reverse_relations)
-        idx.django_models[cname] = info
+            _parse_django_fields(body, src, info, raw_fk, raw_m2m, raw_reverse_specs)
+        raw_rel_map[(rel_path, cname)] = (raw_fk, raw_m2m)
+        idx.django_models_by_file[(rel_path, cname)] = info
+        idx.django_models_by_name.setdefault(cname, []).append(info)
+        idx.django_models.setdefault(cname, info)
+
+    # Resolve Django string ForeignKey/M2M/reverse relations now that all models are registered
+    for (rel_path, cname), info in idx.django_models_by_file.items():
+        raw_fk, raw_m2m = raw_rel_map[(rel_path, cname)]
+        for fname, raw_target in raw_fk.items():
+            target_info = _resolve_dj_string_target(info, raw_target, idx)
+            if target_info is not None:
+                info.fk_targets[fname] = target_info.name
+                info.fk_target_keys[fname] = (target_info.rel_path, target_info.name)
+            else:
+                info.fk_targets[fname] = raw_target.split(".")[-1]
+        for fname, raw_target in raw_m2m.items():
+            target_info = _resolve_dj_string_target(info, raw_target, idx)
+            if target_info is not None:
+                info.m2m_targets[fname] = target_info.name
+                info.m2m_target_keys[fname] = (target_info.rel_path, target_info.name)
+            else:
+                info.m2m_targets[fname] = raw_target.split(".")[-1]
+
+    for src_info, raw_target, rel_name in raw_reverse_specs:
+        target_info = _resolve_dj_string_target(src_info, raw_target, idx)
+        if target_info is not None:
+            idx.reverse_relation_keys[(target_info.rel_path, target_info.name, rel_name)] = (
+                src_info.rel_path,
+                src_info.name,
+            )
+            idx.reverse_relations[(target_info.name, rel_name)] = src_info.name
 
     for _ in range(3):
-        for info in idx.django_models.values():
-            for b in info.bases:
-                parent = idx.django_models.get(b)
+        for (rel_path, cname), info in idx.django_models_by_file.items():
+            for base_rel, base_name in idx.class_bases_by_file.get((rel_path, cname), ()):
+                parent = idx.django_models_by_file.get((base_rel, base_name))
                 if parent is None:
                     continue
                 info.fields |= parent.fields
@@ -306,18 +396,23 @@ def index_orm_models(
                     info.fk_columns.setdefault(k, v)
                 for k, v in parent.fk_targets.items():
                     info.fk_targets.setdefault(k, v)
+                for tk, tv in parent.fk_target_keys.items():
+                    info.fk_target_keys.setdefault(tk, tv)
                 for k, v in parent.m2m_targets.items():
                     info.m2m_targets.setdefault(k, v)
+                for tk, tv in parent.m2m_target_keys.items():
+                    info.m2m_target_keys.setdefault(tk, tv)
                 if info.pk_column == "id" and parent.pk_column != "id":
                     info.pk_column = parent.pk_column
 
-    for cname, (_rel_path, cls_node, src, bases) in sa_candidates.items():
+    raw_sa_rels: dict[tuple[str, str], dict[str, str]] = {}
+    for (rel_path, cname), (cls_node, src, _bases) in sa_candidates.items():
         body = cls_node.child_by_field_name("body")
         explicit_tbl = ""
         explicit_schema = ""
-        cols = set(sa_mixin_cols.get(cname, ()))
-        for b in bases:
-            cols |= sa_mixin_cols.get(b, set())
+        cols = set(sa_mixin_cols.get((rel_path, cname), ()))
+        for base_rel, base_name in idx.class_bases_by_file.get((rel_path, cname), ()):
+            cols |= sa_mixin_cols.get((base_rel, base_name), set())
         pk_col = "id"
         rels: dict[str, str] = {}
         fk_cols: dict[str, str] = {}
@@ -373,65 +468,100 @@ def index_orm_models(
         schema = explicit_schema or idx.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
         resolved_tbl = idx.resolve_table(raw_tbl, ctx, strict_whitelist=False) or raw_tbl
-        idx.sa_models[cname] = SqlAlchemyModelInfo(
+        sa_info = SqlAlchemyModelInfo(
             name=cname,
             table=resolved_tbl,
+            rel_path=rel_path,
             pk_column=pk_col,
             columns=cols,
             relationships=rels,
             fk_columns=fk_cols,
         )
+        raw_sa_rels[(rel_path, cname)] = rels
+        idx.sa_models_by_file[(rel_path, cname)] = sa_info
+        idx.sa_models_by_name.setdefault(cname, []).append(sa_info)
+        idx.sa_models.setdefault(cname, sa_info)
+
+    for (rel_path, cname), rels in raw_sa_rels.items():
+        sa_info = idx.sa_models_by_file[(rel_path, cname)]
+        sa_imap = idx.imports_by_file.get(rel_path)
+        for rel_field, target_name in rels.items():
+            resolved_target = idx.resolve_sa_model(target_name, rel_path, sa_imap)
+            if resolved_target is not None:
+                sa_info.relationship_keys[rel_field] = (
+                    resolved_target.rel_path,
+                    resolved_target.name,
+                )
 
     # QuerySet/Manager -> Model mapping
-    for mname, info in idx.django_models.items():
+    for (m_rel, mname), info in idx.django_models_by_file.items():
+        dj_imap = idx.imports_by_file.get(m_rel)
         for mgr in info.custom_managers:
             if mgr != "objects":
-                idx.queryset_models.setdefault(mgr, mname)
-    for _rel_path, cls_node, src, bases in raw_classes:
+                mgr_target = idx.resolve_symbol_target(m_rel, mgr, dj_imap)
+                if mgr_target is not None:
+                    idx.queryset_models_by_file.setdefault(mgr_target, (m_rel, mname))
+                else:
+                    idx.queryset_models_by_file.setdefault((m_rel, mgr), (m_rel, mname))
+
+    for rel_path, cls_node, src, _bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
         super_txt = node_text(cls_node.child_by_field_name("superclasses"), src)
+        qs_imap = idx.imports_by_file.get(rel_path)
         if (
-            any(b in ("QuerySet", "Manager") for b in bases)
+            any(b in ("QuerySet", "Manager") for b in _bases)
             or "QuerySet[" in super_txt
             or "Manager[" in super_txt
         ):
             m_sub = re.search(
                 r"(?:QuerySet|Manager)\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", super_txt
             )
-            if m_sub and m_sub.group(1) in idx.django_models:
-                idx.queryset_models.setdefault(cname, m_sub.group(1))
-            if cname in idx.queryset_models and "from_queryset(" in super_txt:
+            if m_sub:
+                model_info = idx.resolve_django_model(m_sub.group(1), rel_path, qs_imap)
+                if model_info is not None:
+                    idx.queryset_models_by_file.setdefault(
+                        (rel_path, cname), (model_info.rel_path, model_info.name)
+                    )
+            if (rel_path, cname) in idx.queryset_models_by_file and "from_queryset(" in super_txt:
                 m_fq = re.search(r"from_queryset\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", super_txt)
                 if m_fq:
-                    idx.queryset_models.setdefault(m_fq.group(1), idx.queryset_models[cname])
+                    fq_target = idx.resolve_symbol_target(rel_path, m_fq.group(1), qs_imap) or (
+                        rel_path,
+                        m_fq.group(1),
+                    )
+                    idx.queryset_models_by_file.setdefault(
+                        fq_target, idx.queryset_models_by_file[(rel_path, cname)]
+                    )
 
     # Django write methods and class_model_bindings (`class Foo(Base): model = SomeModel`)
-    for _rel_path, cls_node, src, bases in raw_classes:
+    for rel_path, cls_node, src, _bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
         body = cls_node.child_by_field_name("body")
         if body is None:
             continue
+        key = (rel_path, cname)
+        cls_imap = idx.imports_by_file.get(rel_path)
         for stmt in body.named_children:
             if stmt.type == "function_definition" and (
-                cname in idx.django_models or cname in idx.queryset_models
+                key in idx.django_models_by_file or key in idx.queryset_models_by_file
             ):
                 mname = node_text(stmt.child_by_field_name("name"), src)
                 mbody = stmt.child_by_field_name("body")
                 if mbody is not None and _method_body_has_django_write(mbody, src):
-                    idx.django_write_methods.setdefault(cname, set()).add(mname)
-                    owner = idx.queryset_models.get(cname)
-                    if owner:
-                        idx.django_write_methods.setdefault(owner, set()).add(mname)
+                    idx.django_write_methods_by_file.setdefault(key, set()).add(mname)
+                    owner_key = idx.queryset_models_by_file.get(key)
+                    if owner_key is not None:
+                        idx.django_write_methods_by_file.setdefault(owner_key, set()).add(mname)
             elif stmt.type == "expression_statement" and stmt.named_children:
                 expr = stmt.named_children[0]
                 if (
                     expr.type == "assignment"
                     and node_text(expr.child_by_field_name("left"), src) == "model"
                 ):
-                    m_short = (
-                        node_text(expr.child_by_field_name("right"), src).split(".")[-1].strip()
-                    )
-                    if m_short in idx.django_models and not idx.django_models[m_short].abstract:
-                        idx.class_model_bindings.setdefault(cname, []).append(m_short)
-                        for b in bases:
-                            idx.class_model_bindings.setdefault(b, []).append(m_short)
+                    m_ref = node_text(expr.child_by_field_name("right"), src).strip()
+                    model_info = idx.resolve_django_model(m_ref, rel_path, cls_imap)
+                    if model_info is not None and not model_info.abstract:
+                        m_key = (model_info.rel_path, model_info.name)
+                        idx.class_model_bindings_by_file.setdefault(key, []).append(m_key)
+                        for base_key in idx.iter_class_mro(rel_path, cname)[1:]:
+                            idx.class_model_bindings_by_file.setdefault(base_key, []).append(m_key)

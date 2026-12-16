@@ -31,14 +31,14 @@ class PythonAnalyzer:
         """Pass 1: index ORM models, schemas, wrappers, constants, and helpers."""
         self._trees.clear()
         self._index = build_repo_index(files, ctx, self._trees)
-        for dj in self._index.django_models.values():
+        for dj in self._index.django_models_by_file.values():
             if dj.abstract or not dj.table:
                 continue
             cols = ctx.table_schemas.setdefault(dj.table, set())
             cols.update(dj.fields)
             if dj.pk_column:
                 cols.add(dj.pk_column)
-        for sa in self._index.sa_models.values():
+        for sa in self._index.sa_models_by_file.values():
             if not sa.table:
                 continue
             cols = ctx.table_schemas.setdefault(sa.table, set())

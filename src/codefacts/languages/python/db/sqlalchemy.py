@@ -12,33 +12,65 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
+from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.db.common import DbCallContext, literal_str, snake_to_model
 from codefacts.languages.python.db.sql import SQL_KEYWORDS, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import RepoIndex, SqlAlchemyModelInfo
 from codefacts.schema import DbAccess, UnresolvedItem
 
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
+_SA_SESSION_TYPES = frozenset(
+    {"Session", "AsyncSession", "scoped_session", "Connection", "AsyncConnection"}
+)
+_NON_SA_CTORS = frozenset(
+    {
+        "Redis",
+        "StrictRedis",
+        "from_url",
+        "KafkaProducer",
+        "AIOKafkaProducer",
+        "Producer",
+        "BlockingConnection",
+        "SelectConnection",
+        "dict",
+        "list",
+        "set",
+    }
+)
 
 
-def is_sqlalchemy_session_var(
-    root_text: str,
-    scope: FunctionScope,
-    imap: ImportMap,
-    src: bytes,
-) -> bool:
-    """Return True if root_text is a SQLAlchemy Session/Connection variable."""
-    if (
-        "db_session" in root_text
-        or root_text in ("session", "db", "async_session")
-        or scope.param_types.get(root_text)
-        in ("Session", "AsyncSession", "scoped_session", "Connection", "AsyncConnection")
-    ):
+def _is_non_sa_binding(rhs: Node, imap: ImportMap, src: bytes) -> bool:
+    if rhs.type in ("dictionary", "dictionary_comprehension", "list", "set", "tuple", "string"):
         return True
-    if imap.symbols.get("Session", ("", ""))[0].startswith("requests"):
+    if rhs.type == "call":
+        callee_name = node_text(rhs.child_by_field_name("function"), src)
+        callee_short = callee_name.split(".")[-1]
+        if is_http_client_ctor(callee_name, imap) or callee_short in _NON_SA_CTORS:
+            return True
+    return False
+
+
+def _has_explicit_sa_evidence(
+    root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes
+) -> bool:
+    param_type = scope.param_types.get(root_text, "")
+    if param_type in _SA_SESSION_TYPES:
+        req_mod = imap.symbols.get("Session", ("", ""))[0]
+        return not (param_type == "Session" and req_mod.startswith("requests"))
+    if param_type:
         return False
+
     for rhs in scope.var_exprs.get(root_text, []):
+        if _is_non_sa_binding(rhs, imap, src):
+            return False
         if rhs.type == "call":
-            callee_short = node_text(rhs.child_by_field_name("function"), src).split(".")[-1]
+            callee_name = node_text(rhs.child_by_field_name("function"), src)
+            callee_short = callee_name.split(".")[-1]
+            if (
+                callee_short == "Session"
+                and imap.symbols.get("Session", ("", ""))[0].startswith("requests")
+            ):
+                return False
             if callee_short in (
                 "Session",
                 "AsyncSession",
@@ -53,60 +85,118 @@ def is_sqlalchemy_session_var(
     return False
 
 
+def is_sqlalchemy_session_var(
+    root_text: str,
+    scope: FunctionScope,
+    imap: ImportMap,
+    src: bytes,
+) -> bool:
+    """Return True if root_text is a SQLAlchemy Session/Connection variable."""
+    rhs_list = scope.var_exprs.get(root_text, [])
+    if any(_is_non_sa_binding(rhs, imap, src) for rhs in rhs_list):
+        return False
+    if _has_explicit_sa_evidence(root_text, scope, imap, src):
+        return True
+    param_type = scope.param_types.get(root_text, "")
+    if param_type and param_type not in _SA_SESSION_TYPES:
+        return False
+    if "db_session" in root_text:
+        return True
+    if root_text in ("session", "db", "async_session"):
+        return imap.has_package("sqlalchemy")
+    return False
+
+
+def _guess_sa_model(
+    var_name: str, rel_path: str, imap: ImportMap, index: RepoIndex
+) -> SqlAlchemyModelInfo | None:
+    if not index.sa_models_by_file:
+        return None
+    scoped: dict[str, SqlAlchemyModelInfo] = {}
+    for (f_rel, m_name), info in index.sa_models_by_file.items():
+        if f_rel == rel_path:
+            scoped[m_name] = info
+    for local_name in imap.symbols:
+        sa_info = index.resolve_sa_model(local_name, rel_path, imap, allow_unique_fallback=False)
+        if sa_info is not None:
+            scoped[sa_info.name] = sa_info
+    if scoped:
+        guessed = snake_to_model(var_name, scoped)
+        if guessed:
+            return scoped[guessed]
+    unique_models = {
+        name: cands[0] for name, cands in index.sa_models_by_name.items() if len(cands) == 1
+    }
+    guessed = snake_to_model(var_name, unique_models)
+    return unique_models[guessed] if guessed else None
+
+
 def _resolve_sa_expr_model(
-    expr: Node, src: bytes, scope: FunctionScope, index: RepoIndex
+    expr: Node, src: bytes, scope: FunctionScope, index: RepoIndex, rel_path: str, imap: ImportMap
 ) -> SqlAlchemyModelInfo | None:
     if expr.type == "call":
-        model_name = node_text(expr.child_by_field_name("function"), src).split(".")[-1]
-        if model_name in index.sa_models:
-            return index.sa_models[model_name]
+        model_ref = node_text(expr.child_by_field_name("function"), src)
+        return index.resolve_sa_model(model_ref, rel_path, imap)
     if expr.type == "identifier":
         var_name = node_text(expr, src)
-        if var_name in scope.param_types and scope.param_types[var_name] in index.sa_models:
-            return index.sa_models[scope.param_types[var_name]]
+        if var_name in scope.param_types:
+            resolved = index.resolve_sa_model(scope.param_types[var_name], rel_path, imap)
+            if resolved is not None:
+                return resolved
         if var_name in scope.var_exprs:
             for rhs in scope.var_exprs[var_name]:
                 rhs_text = node_text(rhs, src)
-                model_name = rhs_text.split("(")[0].split(".")[-1].strip()
-                if model_name in index.sa_models:
-                    return index.sa_models[model_name]
+                model_ref = rhs_text.split("(")[0].strip()
+                resolved = index.resolve_sa_model(model_ref, rel_path, imap)
+                if resolved is not None:
+                    return resolved
                 if rhs.type == "call":
                     _root_rhs, steps_rhs = unwind_call_chain(rhs, src)
                     for step_name, _, step_pos, _ in steps_rhs:
                         if step_name in ("query", "get", "scalars", "scalar") and step_pos:
-                            query_model = (
-                                node_text(step_pos[0], src).split(".")[0].split("(")[-1].strip()
-                            )
-                            if query_model in index.sa_models:
-                                return index.sa_models[query_model]
-        guessed = snake_to_model(var_name, index.sa_models)
-        if guessed:
-            return index.sa_models[guessed]
+                            query_ref = node_text(step_pos[0], src).split("(")[0].strip()
+                            resolved = index.resolve_sa_model(query_ref, rel_path, imap)
+                            if resolved is not None:
+                                return resolved
+        return _guess_sa_model(var_name, rel_path, imap, index)
     return None
 
 
 def _resolve_sa_collection_model(
-    expr: Node, src: bytes, scope: FunctionScope, index: RepoIndex, depth: int = 0
+    expr: Node,
+    src: bytes,
+    scope: FunctionScope,
+    index: RepoIndex,
+    rel_path: str,
+    imap: ImportMap,
+    depth: int = 0,
+    visited: frozenset[str] = frozenset(),
 ) -> SqlAlchemyModelInfo | None:
     if depth > 5:
         return None
     if expr.type in ("list_comprehension", "list", "tuple") and expr.named_children:
         for child in walk(expr.named_children[0]):
             if child.type == "call":
-                model_name = node_text(child.child_by_field_name("function"), src).split(".")[-1]
-                if model_name in index.sa_models:
-                    return index.sa_models[model_name]
+                model_ref = node_text(child.child_by_field_name("function"), src)
+                resolved = index.resolve_sa_model(model_ref, rel_path, imap)
+                if resolved is not None:
+                    return resolved
     if expr.type == "identifier":
         var_name = node_text(expr, src)
-        if var_name in scope.param_types and scope.param_types[var_name] in index.sa_models:
-            return index.sa_models[scope.param_types[var_name]]
-        for rhs in scope.var_exprs.get(var_name, []):
-            resolved = _resolve_sa_collection_model(rhs, src, scope, index, depth + 1)
+        if var_name in visited:
+            return None
+        if var_name in scope.param_types:
+            resolved = index.resolve_sa_model(scope.param_types[var_name], rel_path, imap)
             if resolved is not None:
                 return resolved
-        guessed = snake_to_model(var_name, index.sa_models)
-        if guessed:
-            return index.sa_models[guessed]
+        next_visited = visited | {var_name}
+        for rhs in scope.var_exprs.get(var_name, []):
+            resolved = _resolve_sa_collection_model(
+                rhs, src, scope, index, rel_path, imap, depth + 1, next_visited
+            )
+            if resolved is not None:
+                return resolved
+        return _guess_sa_model(var_name, rel_path, imap, index)
     return None
 
 
@@ -163,23 +253,30 @@ def _resolve_joined_model(
     primary: SqlAlchemyModelInfo,
     src: bytes,
     index: RepoIndex,
+    rel_path: str,
+    imap: ImportMap,
     join_cols: list[str],
 ) -> SqlAlchemyModelInfo | None:
     if join_arg.type == "attribute":
-        join_obj = node_text(join_arg.child_by_field_name("object"), src).split(".")[-1]
+        join_obj_ref = node_text(join_arg.child_by_field_name("object"), src)
         join_attr = node_text(join_arg.child_by_field_name("attribute"), src)
-        if join_obj in index.sa_models:
-            target_model_name = index.sa_models[join_obj].relationships.get(join_attr, "")
-            joined_model = index.sa_models.get(target_model_name)
-            if joined_model is not None and join_obj == primary.name:
-                fk_col = index.sa_models[join_obj].fk_columns.get(
-                    joined_model.table.split(".")[-1]
+        owner = index.resolve_sa_model(join_obj_ref, rel_path, imap)
+        if owner is not None:
+            rel_key = owner.relationship_keys.get(join_attr)
+            joined_model = (
+                index.sa_models_by_file.get(rel_key)
+                if rel_key is not None
+                else index.resolve_sa_model(
+                    owner.relationships.get(join_attr, ""), owner.rel_path or rel_path
                 )
+            )
+            if joined_model is not None and owner.name == primary.name:
+                fk_col = owner.fk_columns.get(joined_model.table.split(".")[-1])
                 if fk_col:
                     join_cols.append(fk_col)
             return joined_model
         return None
-    return index.sa_models.get(node_text(join_arg, src).split(".")[0].strip())
+    return index.resolve_sa_model(node_text(join_arg, src).split(".")[0].strip(), rel_path, imap)
 
 
 def _emit_table_or_unresolved(
@@ -272,7 +369,7 @@ def _collect_sa_chain_clauses(
                     conditions.append(f"{key} = {lit}")
         elif step_name in ("join", "outerjoin") and pos_args:
             joined_model = _resolve_joined_model(
-                pos_args[0], primary, call.src, call.index, join_cols
+                pos_args[0], primary, call.src, call.index, call.rel_path, call.imap, join_cols
             )
             if (
                 joined_model is not None
@@ -290,7 +387,13 @@ def _collect_sa_chain_clauses(
                     opt_pos_args, _ = call_args(opt_call)
                     if opt_pos_args and opt_pos_args[0].type == "attribute":
                         joined_model = _resolve_joined_model(
-                            opt_pos_args[0], primary, call.src, call.index, []
+                            opt_pos_args[0],
+                            primary,
+                            call.src,
+                            call.index,
+                            call.rel_path,
+                            call.imap,
+                            [],
                         )
                         if (
                             joined_model is not None
@@ -350,8 +453,9 @@ def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
                 and c_steps[0][0] in ("select", "insert", "update", "delete")
             ):
                 t_name = node_text(c_root, call.src)
-                if t_name in call.index.sa_models:
-                    primary = call.index.sa_models[t_name]
+                primary_cand = call.index.resolve_sa_model(t_name, call.rel_path, call.imap)
+                if primary_cand is not None:
+                    primary = primary_cand
                     root_fn = c_steps[0][0]
                     steps = c_steps[1:]
                 else:
@@ -366,10 +470,13 @@ def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
         root_pos_args, _ = call_args(root_call)
         if not root_pos_args:
             return False
-        model_name = node_text(root_pos_args[0], call.src).split(".")[0].strip()
-        if model_name not in call.index.sa_models:
+        model_ref = node_text(root_pos_args[0], call.src).strip()
+        if "." in model_ref and model_ref.split(".")[0] not in call.imap.all_modules:
+            model_ref = model_ref.split(".")[0]
+        primary_cand = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
+        if primary_cand is None:
             return False
-        primary = call.index.sa_models[model_name]
+        primary = primary_cand
     op = "read" if root_fn == "select" else "write"
     filter_cols, join_cols, conditions, joined_models = _collect_sa_chain_clauses(
         steps, ("where", "filter"), primary, call
@@ -392,12 +499,15 @@ def _handle_sa_query(
     step_names: list[str],
     call: DbCallContext,
 ) -> None:
-    sa_models_in_query = [
-        call.index.sa_models[model_name]
-        for arg in first_pos
-        if (model_name := node_text(arg, call.src).split(".")[0].split("(")[-1].strip())
-        in call.index.sa_models
-    ]
+    sa_models_in_query: list[SqlAlchemyModelInfo] = []
+    for arg in first_pos:
+        arg_text = node_text(arg, call.src).split("(")[-1].strip()
+        if "." in arg_text and arg_text.split(".")[0] not in call.imap.all_modules:
+            arg_text = arg_text.split(".")[0]
+        resolved = call.index.resolve_sa_model(arg_text, call.rel_path, call.imap)
+        if resolved is not None:
+            sa_models_in_query.append(resolved)
+
     if not sa_models_in_query:
         call.unresolved.append(
             UnresolvedItem(
@@ -429,7 +539,9 @@ def _handle_sa_query(
 
 
 def _handle_sa_session_write(first_pos: list[Node], call: DbCallContext) -> None:
-    model_info = _resolve_sa_expr_model(first_pos[0], call.src, call.scope, call.index)
+    model_info = _resolve_sa_expr_model(
+        first_pos[0], call.src, call.scope, call.index, call.rel_path, call.imap
+    )
     if model_info is not None:
         _emit_table_or_unresolved(model_info.table, "write", call)
     else:
@@ -447,9 +559,9 @@ def _handle_sa_session_write(first_pos: list[Node], call: DbCallContext) -> None
 
 
 def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
-    model_name = node_text(first_pos[0], call.src)
-    if model_name in call.index.sa_models:
-        model_info = call.index.sa_models[model_name]
+    model_ref = node_text(first_pos[0], call.src)
+    model_info = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
+    if model_info is not None:
         _emit_table_or_unresolved(
             model_info.table, "read", call, filter_columns=[model_info.pk_column]
         )
@@ -464,7 +576,7 @@ def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
                 line=call.line,
                 kind="db_access",
                 reason=(
-                    f"Dynamic SQLAlchemy model '{model_name}' could not be statically resolved"
+                    f"Dynamic SQLAlchemy model '{model_ref}' could not be statically resolved"
                 ),
             )
         )
@@ -472,19 +584,30 @@ def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
 
 def _handle_sa_bulk(first_method: str, first_pos: list[Node], call: DbCallContext) -> None:
     if first_method in ("bulk_save_objects", "add_all"):
-        model_info = _resolve_sa_collection_model(first_pos[0], call.src, call.scope, call.index)
+        model_info = _resolve_sa_collection_model(
+            first_pos[0], call.src, call.scope, call.index, call.rel_path, call.imap
+        )
         if model_info is not None:
             _emit_table_or_unresolved(model_info.table, "write", call)
     else:
-        model_name = node_text(first_pos[0], call.src).split(".")[-1]
-        if model_name in call.index.sa_models:
-            _emit_table_or_unresolved(call.index.sa_models[model_name].table, "write", call)
+        model_ref = node_text(first_pos[0], call.src)
+        model_info = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
+        if model_info is not None:
+            _emit_table_or_unresolved(model_info.table, "write", call)
 
 
 def _handle_sa_execute(first_pos: list[Node], call: DbCallContext) -> None:
     if _try_sqlalchemy_v2(first_pos[0], call):
         return
-    sql_str = resolve_sql_expr(first_pos[0], call.src, call.scope, call.consts, call.index)
+    sql_str = resolve_sql_expr(
+        first_pos[0],
+        call.src,
+        call.scope,
+        call.consts,
+        call.index,
+        rel_path=call.rel_path,
+        imap=call.imap,
+    )
     if sql_str and SQL_KEYWORDS.search(sql_str):
         extract_sql(
             sql_str,

@@ -34,6 +34,7 @@ class ScopeBindingContext:
     index: RepoIndex
     specs: dict[str, SdkSpec]
     config_names: set[str]
+    config_objects: dict[str, set[str]]
     consts: Mapping[str, str]
     sdk_url_consts: dict[str, str]
 
@@ -46,6 +47,7 @@ class ScopeBindings:
     redis_vars: dict[str, str] = field(default_factory=dict)
     kafka_vars: dict[str, str] = field(default_factory=dict)
     amqp_vars: dict[str, str] = field(default_factory=dict)
+    local_config_objects: dict[str, set[str]] = field(default_factory=dict)
 
 
 _GRPC_CHANNEL_CTORS = (
@@ -72,6 +74,7 @@ def _extract_config_base_from_node(
     node: Node | None,
     src: bytes,
     config_names: set[str],
+    config_objects: Mapping[str, set[str]],
     consts: Mapping[str, str],
     sdk_url_consts: dict[str, str],
 ) -> str:
@@ -81,7 +84,13 @@ def _extract_config_base_from_node(
         ident = node_text(node, src)
         return ident if ident in config_names else ""
     candidates = resolve_url_candidates(
-        node, src, FunctionScope(), consts, config_names, sdk_url_consts
+        node,
+        src,
+        FunctionScope(),
+        consts,
+        config_names,
+        sdk_url_consts,
+        config_objects=config_objects,
     )
     return candidates[0][0] if candidates and candidates[0][0] else ""
 
@@ -120,6 +129,7 @@ def _bind_http_or_grpc_ctor(
                 bctx.consts,
                 bctx.config_names,
                 bctx.sdk_url_consts,
+                config_objects={**bctx.config_objects, **bindings.local_config_objects},
             )
             if base_candidates:
                 base_pair = base_candidates[0]
@@ -160,6 +170,11 @@ def _bind_param_clients(
                         break
                 if not matched_sdk and is_http_client_ctor(tname, bctx.imap):
                     bindings.local_http_clients[pname] = ("", "")
+                cfg_hit = bctx.index.resolve_from_map(
+                    bctx.rel_path, tname, bctx.index.config_classes_by_file, bctx.imap
+                )
+                if cfg_hit is not None:
+                    bindings.local_config_objects[pname] = set(cfg_hit[1])
         if pname and (bctx.rel_path, bctx.fn_name, pname) in bctx.index.fn_param_sdks:
             bindings.sdk_vars.setdefault(
                 pname, bctx.index.fn_param_sdks[(bctx.rel_path, bctx.fn_name, pname)]
@@ -216,6 +231,13 @@ def _bind_assignment_client(
     callee_name = node_text(right.child_by_field_name("function"), bctx.src)
     callee_short = callee_name.split(".")[-1]
     pos_args, right_kwargs = call_args(right)
+    merged_cfg_objs = {**bctx.config_objects, **bindings.local_config_objects}
+
+    cfg_cls_hit = bctx.index.resolve_from_map(
+        bctx.rel_path, callee_name, bctx.index.config_classes_by_file, bctx.imap
+    )
+    if cfg_cls_hit is not None:
+        bindings.local_config_objects[target_name] = set(cfg_cls_hit[1])
 
     if _bind_http_or_grpc_ctor(target_name, right, callee_name, bctx, bindings, grpc_channels):
         return
@@ -250,7 +272,12 @@ def _bind_assignment_client(
             pos_args[0] if pos_args else (right_kwargs.get("url") or right_kwargs.get("host"))
         )
         bindings.redis_vars[target_name] = _extract_config_base_from_node(
-            base_node, bctx.src, bctx.config_names, bctx.consts, bctx.sdk_url_consts
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
         )
         return
 
@@ -261,7 +288,12 @@ def _bind_assignment_client(
     ) and callee_short in ("KafkaProducer", "AIOKafkaProducer", "Producer"):
         base_node = right_kwargs.get("bootstrap_servers") or (pos_args[0] if pos_args else None)
         bindings.kafka_vars[target_name] = _extract_config_base_from_node(
-            base_node, bctx.src, bctx.config_names, bctx.consts, bctx.sdk_url_consts
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
         )
         return
 
@@ -274,7 +306,12 @@ def _bind_assignment_client(
     ):
         base_node = pos_args[0] if pos_args else right_kwargs.get("url")
         bindings.amqp_vars[target_name] = _extract_config_base_from_node(
-            base_node, bctx.src, bctx.config_names, bctx.consts, bctx.sdk_url_consts
+            base_node,
+            bctx.src,
+            bctx.config_names,
+            merged_cfg_objs,
+            bctx.consts,
+            bctx.sdk_url_consts,
         )
         return
 
@@ -284,7 +321,9 @@ def _bind_assignment_client(
             bindings.amqp_vars[target_name] = bindings.amqp_vars[conn_obj]
             return
 
-    direct_factory = resolve_direct_sdk_factory(right, bctx.src, bctx.index)
+    direct_factory = resolve_direct_sdk_factory(
+        right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
+    )
     if direct_factory is not None:
         bindings.sdk_vars[target_name] = direct_factory
         return
@@ -315,7 +354,9 @@ def _bind_assignment_client(
 
     fn_call = right.child_by_field_name("function")
     if fn_call is not None and fn_call.type == "attribute":
-        chained_factory = resolve_chained_sdk_factory(right, bctx.src, bctx.index)
+        chained_factory = resolve_chained_sdk_factory(
+            right, bctx.rel_path, bctx.imap, bctx.src, bctx.index
+        )
         if chained_factory is not None:
             bindings.sdk_vars[target_name] = chained_factory
             return

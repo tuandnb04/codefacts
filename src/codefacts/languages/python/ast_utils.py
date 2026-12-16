@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import ChainMap
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -240,6 +240,8 @@ class ImportMap:
     symbols: dict[str, tuple[str, str]] = field(
         default_factory=dict
     )  # local -> (module, orig_name)
+    module_aliases: dict[str, str] = field(default_factory=dict)  # alias -> full_module
+    star_modules: list[str] = field(default_factory=list)
     all_modules: set[str] = field(default_factory=set)
     _pkg_prefixes: set[str] = field(default_factory=set)
 
@@ -263,6 +265,22 @@ class ImportMap:
 
     def has_package(self, pkg: str) -> bool:
         return pkg in self._pkg_prefixes
+
+
+def rel_path_to_modules(rel_path: str) -> tuple[str, ...]:
+    """Convert a repo-relative Python file path to candidate module import paths."""
+    p = Path(rel_path).with_suffix("")
+    parts = list(p.parts)
+    if not parts:
+        return ()
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts:
+        return ()
+    mods: list[str] = [".".join(parts)]
+    if len(parts) >= 2 and parts[0] == "src":
+        mods.append(".".join(parts[1:]))
+    return tuple(dict.fromkeys(m for m in mods if m))
 
 
 def _resolve_relative_module(rel_path: str, dots: int, mod_name: str) -> str:
@@ -301,11 +319,18 @@ _IMPORT_CONTAINERS = frozenset(
 def _add_import_statement(node: Node, src: bytes, imports: ImportMap) -> None:
     for child in node.named_children:
         if child.type == "dotted_name":
-            imports.all_modules.add(node_text(child, src))
+            mod = node_text(child, src)
+            imports.all_modules.add(mod)
+            if "." not in mod:
+                imports.module_aliases[mod] = mod
         elif child.type == "aliased_import":
             name_node = child.child_by_field_name("name")
+            alias_node = child.child_by_field_name("alias")
             if name_node is not None:
-                imports.all_modules.add(node_text(name_node, src))
+                mod = node_text(name_node, src)
+                imports.all_modules.add(mod)
+                if alias_node is not None:
+                    imports.module_aliases[node_text(alias_node, src)] = mod
 
 
 def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imports: ImportMap) -> None:
@@ -321,7 +346,10 @@ def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imports: I
     for child in node.named_children:
         if child == mod_node:
             continue
-        if child.type in ("dotted_name", "identifier"):
+        if child.type == "wildcard_import":
+            if full_mod and full_mod not in imports.star_modules:
+                imports.star_modules.append(full_mod)
+        elif child.type in ("dotted_name", "identifier"):
             sym = node_text(child, src)
             imports.symbols[sym] = (full_mod, sym)
         elif child.type == "aliased_import":
@@ -546,11 +574,11 @@ def _record_list_mutation(
 
 
 def collect_scope(
-    scope_node: Node, src: bytes, module_consts: MutableMapping[str, str]
+    scope_node: Node, src: bytes, module_consts: Mapping[str, str]
 ) -> FunctionScope:
     """Collect parameter type annotations and local variable assignments for a function/module."""
     scope = FunctionScope()
-    lookup: ChainMap[str, str] = ChainMap(scope.var_strings, module_consts)
+    lookup: ChainMap[str, str] = ChainMap(scope.var_strings, dict(module_consts))
     _collect_param_types(scope_node, src, scope)
 
     # Walk direct body (do not descend into nested function_definition bodies)
@@ -579,3 +607,40 @@ def collect_scope(
         for child in reversed(cur.children):
             stack.append(child)
     return scope
+
+
+class ScopeCache:
+    """Lazy per-function FunctionScope cache with module-level fallback bindings."""
+
+    def __init__(self, tree: Tree, src: bytes, consts: Mapping[str, str]) -> None:
+        self._tree = tree
+        self._src = src
+        self._consts = consts
+        self._mod_scope = collect_scope(tree.root_node, src, consts)
+        self._cache: dict[int, FunctionScope] = {tree.root_node.start_byte: self._mod_scope}
+
+    @property
+    def module_scope(self) -> FunctionScope:
+        return self._mod_scope
+
+    def get(self, node: Node) -> FunctionScope:
+        scope_node = enclosing_scope_node(node) or self._tree.root_node
+        scope_id = scope_node.start_byte
+        if scope_id in self._cache:
+            return self._cache[scope_id]
+        fn_scope = collect_scope(scope_node, self._src, self._consts)
+        pnames = set(param_names(scope_node, self._src))
+        for k, v in self._mod_scope.var_exprs.items():
+            if k not in pnames and k not in fn_scope.var_exprs:
+                fn_scope.var_exprs[k] = list(v)
+        for k, s in self._mod_scope.var_strings.items():
+            if k not in pnames and k not in fn_scope.var_strings and k not in fn_scope.var_exprs:
+                fn_scope.var_strings[k] = s
+        for k, items in self._mod_scope.list_strings.items():
+            if k not in pnames and k not in fn_scope.list_strings:
+                fn_scope.list_strings[k] = list(items)
+        for k, t in self._mod_scope.param_types.items():
+            if k not in pnames and k not in fn_scope.param_types:
+                fn_scope.param_types[k] = t
+        self._cache[scope_id] = fn_scope
+        return fn_scope

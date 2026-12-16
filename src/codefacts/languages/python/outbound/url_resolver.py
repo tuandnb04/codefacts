@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import FunctionScope, call_args, node_text, strip_quotes
+from codefacts.languages.python.indexing import RepoIndex
 
 
 @dataclass(frozen=True)
@@ -17,8 +18,10 @@ class _UrlResolveCtx:
     scope: FunctionScope
     consts: Mapping[str, str]
     config_names: set[str]
+    config_objects: Mapping[str, set[str]]
     sdk_url_consts: dict[str, str]
-    class_string_attrs: dict[tuple[str, str], str] | None
+    index: RepoIndex | None
+    rel_path: str
     cls_name: str
 
 
@@ -58,23 +61,38 @@ def _substitute_template(
     return [(base_out, built)] if base_out else [split_url(built, config_names)]
 
 
+def _lookup_self_string_attr(uctx: _UrlResolveCtx, attr: str) -> str | None:
+    if uctx.index is None or not uctx.cls_name:
+        return None
+    return uctx.index.resolve_class_member(
+        uctx.rel_path, uctx.cls_name, attr, uctx.index.class_string_attrs_by_file
+    )
+
+
+def _is_config_object_attr(obj_text: str, attr: str, uctx: _UrlResolveCtx) -> bool:
+    if obj_text in uctx.config_objects:
+        return attr in uctx.config_objects[obj_text]
+    if obj_text == "self" and attr in uctx.config_objects.get("self", ()):
+        return True
+    if obj_text == "django.conf.settings":
+        return attr in uctx.config_objects.get("django.conf.settings", ())
+    return False
+
+
 def _resolve_fstring_attr(
     expr: Node, uctx: _UrlResolveCtx, parts: list[str], *, can_set_base: bool
 ) -> str:
     attr = node_text(expr.child_by_field_name("attribute"), uctx.src)
     obj_text = node_text(expr.child_by_field_name("object"), uctx.src)
-    if attr in uctx.config_names and can_set_base:
+    if _is_config_object_attr(obj_text, attr, uctx) and can_set_base:
         return attr
-    if (
-        obj_text == "self"
-        and uctx.class_string_attrs
-        and (uctx.cls_name, attr) in uctx.class_string_attrs
-    ):
-        value = uctx.class_string_attrs[(uctx.cls_name, attr)]
-        if value in uctx.config_names and can_set_base:
-            return value
-        parts.append(value)
-        return ""
+    if obj_text == "self":
+        value = _lookup_self_string_attr(uctx, attr)
+        if value is not None:
+            if value in uctx.config_names and can_set_base:
+                return value
+            parts.append(value)
+            return ""
     parts.append(f"{{{attr}}}")
     return ""
 
@@ -132,17 +150,14 @@ def _resolve_attribute(node: Node, uctx: _UrlResolveCtx) -> list[tuple[str, str]
     obj_text = node_text(node.child_by_field_name("object"), uctx.src)
     if attr in uctx.sdk_url_consts:
         return [("", uctx.sdk_url_consts[attr])]
-    if attr in uctx.config_names:
+    if _is_config_object_attr(obj_text, attr, uctx):
         return [(attr, "")]
-    if (
-        obj_text == "self"
-        and uctx.class_string_attrs
-        and (uctx.cls_name, attr) in uctx.class_string_attrs
-    ):
-        value = uctx.class_string_attrs[(uctx.cls_name, attr)]
-        if value in uctx.config_names:
-            return [(value, "")]
-        return [split_url(value, uctx.config_names)]
+    if obj_text == "self":
+        value = _lookup_self_string_attr(uctx, attr)
+        if value is not None:
+            if value in uctx.config_names:
+                return [(value, "")]
+            return [split_url(value, uctx.config_names)]
     return []
 
 
@@ -247,7 +262,9 @@ def resolve_url_candidates(
     consts: Mapping[str, str],
     config_names: set[str],
     sdk_url_consts: dict[str, str],
-    class_string_attrs: dict[tuple[str, str], str] | None = None,
+    config_objects: Mapping[str, set[str]] | None = None,
+    index: RepoIndex | None = None,
+    rel_path: str = "",
     cls_name: str = "",
     depth: int = 0,
 ) -> list[tuple[str, str]]:
@@ -257,8 +274,10 @@ def resolve_url_candidates(
         scope=scope,
         consts=consts,
         config_names=config_names,
+        config_objects=config_objects or {},
         sdk_url_consts=sdk_url_consts,
-        class_string_attrs=class_string_attrs,
+        index=index,
+        rel_path=rel_path,
         cls_name=cls_name,
     )
     return _resolve_node(node, uctx, depth)

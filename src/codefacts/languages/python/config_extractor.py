@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,11 +12,13 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
     eval_string_expr,
+    iter_dict_literal_entries,
     node_text,
     strip_quotes,
     walk,
 )
 from codefacts.languages.python.indexing import RepoIndex
+from codefacts.languages.python.indexing.models import EnvWrapperSpec
 from codefacts.schema import ConfigRead
 
 _ENVIRONS_METHODS = frozenset(
@@ -51,6 +51,26 @@ _MOUNTED_PATH_PREFIXES = (
     "/var/secrets/",
     "/config/",
 )
+
+
+def _extract_default_str(
+    node: Node | None, src: bytes, consts: Mapping[str, str]
+) -> str:
+    """Extract a clean string representation for literal/constant config defaults."""
+    if node is None:
+        return ""
+    sval = eval_string_expr(node, src, consts)
+    if sval is not None:
+        return sval
+    if node.type in ("integer", "float", "true", "false", "none"):
+        return node_text(node, src)
+    if (
+        node.type == "unary_operator"
+        and node.named_children
+        and node.named_children[0].type in ("integer", "float")
+    ):
+        return node_text(node, src)
+    return ""
 
 
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
@@ -217,7 +237,9 @@ def _record_config_read(
     cfg.local_config_names.add(name)
 
 
-def _extract_pydantic_env_prefix(body: Node, src: bytes) -> str:
+def _extract_pydantic_env_prefix(
+    body: Node, src: bytes, consts: Mapping[str, str]
+) -> str:
     for stmt in body.named_children:
         if (
             stmt.type == "class_definition"
@@ -234,24 +256,36 @@ def _extract_pydantic_env_prefix(body: Node, src: bytes) -> str:
                     config_expr.type == "assignment"
                     and node_text(config_expr.child_by_field_name("left"), src) == "env_prefix"
                 ):
-                    return strip_quotes(node_text(config_expr.child_by_field_name("right"), src))
+                    val = eval_string_expr(config_expr.child_by_field_name("right"), src, consts)
+                    return val if val is not None else ""
         elif stmt.type == "expression_statement" and stmt.named_children:
             expr = stmt.named_children[0]
             if (
                 expr.type == "assignment"
                 and node_text(expr.child_by_field_name("left"), src) == "model_config"
             ):
-                match = re.search(
-                    r'env_prefix\s*=\s*["\']([^"\']+)["\']',
-                    node_text(expr.child_by_field_name("right"), src),
-                )
-                if match:
-                    return match.group(1)
+                rhs = expr.child_by_field_name("right")
+                if rhs is not None and rhs.type == "call":
+                    _, mc_kwargs = call_args(rhs)
+                    if "env_prefix" in mc_kwargs:
+                        val = eval_string_expr(mc_kwargs["env_prefix"], src, consts)
+                        if val is not None:
+                            return val
+                elif rhs is not None and rhs.type == "dictionary":
+                    for k, v in iter_dict_literal_entries(rhs, src):
+                        if k == "env_prefix":
+                            val = eval_string_expr(v, src, consts)
+                            if val is not None:
+                                return val
     return ""
 
 
 def _parse_pydantic_field(
-    stmt: Node, env_prefix: str, rel_path: str, src: bytes
+    stmt: Node,
+    env_prefix: str,
+    rel_path: str,
+    src: bytes,
+    consts: Mapping[str, str],
 ) -> ConfigRead | None:
     if stmt.type != "expression_statement" or not stmt.named_children:
         return None
@@ -288,23 +322,25 @@ def _parse_pydantic_field(
             name=field_name,
             variable=var_name,
             required=False,
-            default=strip_quotes(node_text(right, src)),
+            default=_extract_default_str(right, src, consts),
         )
 
     field_pos_args, field_kwargs = call_args(right)
-    if "alias" in field_kwargs:
-        var_name = strip_quotes(node_text(field_kwargs["alias"], src))
-    elif "validation_alias" in field_kwargs:
-        var_name = strip_quotes(node_text(field_kwargs["validation_alias"], src))
+    for alias_key in ("env", "validation_alias", "alias"):
+        if alias_key in field_kwargs:
+            alias_val = eval_string_expr(field_kwargs[alias_key], src, consts)
+            if alias_val:
+                var_name = alias_val
+                break
 
     default_val = ""
     if "default" in field_kwargs:
-        default_val = strip_quotes(node_text(field_kwargs["default"], src))
+        default_val = _extract_default_str(field_kwargs["default"], src, consts)
         required = False
     elif "default_factory" in field_kwargs:
         required = False
     elif field_pos_args and node_text(field_pos_args[0], src) != "...":
-        default_val = strip_quotes(node_text(field_pos_args[0], src))
+        default_val = _extract_default_str(field_pos_args[0], src, consts)
         required = False
     else:
         required = True
@@ -320,17 +356,22 @@ def _parse_pydantic_field(
 
 
 def _extract_pydantic_settings(tree: Tree, cfg: _ConfigExtractCtx) -> None:
+    indexed_settings = cfg.index.pydantic_settings_classes_by_file.get(cfg.rel_path, set())
     for node in walk(tree.root_node):
         if node.type != "class_definition":
             continue
-        if "BaseSettings" not in node_text(node.child_by_field_name("superclasses"), cfg.src):
+        cls_name = node_text(node.child_by_field_name("name"), cfg.src)
+        is_settings = cls_name in indexed_settings or "BaseSettings" in node_text(
+            node.child_by_field_name("superclasses"), cfg.src
+        )
+        if not is_settings:
             continue
         body = node.child_by_field_name("body")
         if body is None:
             continue
-        env_prefix = _extract_pydantic_env_prefix(body, cfg.src)
+        env_prefix = _extract_pydantic_env_prefix(body, cfg.src, cfg.consts)
         for stmt in body.named_children:
-            parsed = _parse_pydantic_field(stmt, env_prefix, cfg.rel_path, cfg.src)
+            parsed = _parse_pydantic_field(stmt, env_prefix, cfg.rel_path, cfg.src, cfg.consts)
             if parsed is not None:
                 cfg.out.append(parsed)
                 cfg.local_config_names.add(parsed.name)
@@ -380,10 +421,10 @@ def _extract_env_call(
     default = ""
     required = default_required
     if len(pos_args) > 1:
-        default = strip_quotes(node_text(pos_args[1], cfg.src))
+        default = _extract_default_str(pos_args[1], cfg.src, cfg.consts)
         required = False
     elif "default" in kw_args:
-        default = strip_quotes(node_text(kw_args["default"], cfg.src))
+        default = _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
         required = False
     name = _assigned_name(node, cfg.src, cfg.consts) or var
     _record_config_read(cfg, line, name, var, required=required, default=default)
@@ -392,12 +433,11 @@ def _extract_env_call(
 def _extract_env_wrapper_call(
     node: Node,
     line: int,
-    short_fn: str,
+    spec: EnvWrapperSpec,
     pos_args: list[Node],
     kw_args: dict[str, Node],
     cfg: _ConfigExtractCtx,
 ) -> None:
-    spec = cfg.index.env_wrappers[short_fn]
     var_node = (
         pos_args[spec.var_param_idx]
         if spec.var_param_idx < len(pos_args)
@@ -409,10 +449,10 @@ def _extract_env_wrapper_call(
     default = ""
     required = True
     if spec.default_param_idx is not None and spec.default_param_idx < len(pos_args):
-        default = strip_quotes(node_text(pos_args[spec.default_param_idx], cfg.src))
+        default = _extract_default_str(pos_args[spec.default_param_idx], cfg.src, cfg.consts)
         required = False
     elif spec.default_param_name and spec.default_param_name in kw_args:
-        default = strip_quotes(node_text(kw_args[spec.default_param_name], cfg.src))
+        default = _extract_default_str(kw_args[spec.default_param_name], cfg.src, cfg.consts)
         required = False
     name = _assigned_name(node, cfg.src, cfg.consts) or var
     _record_config_read(cfg, line, name, var, required=required, default=default)
@@ -452,9 +492,11 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
         )
         return
 
-    short_fn = func_text.split(".")[-1]
-    if short_fn in cfg.index.env_wrappers:
-        _extract_env_wrapper_call(node, line, short_fn, pos_args, kw_args, cfg)
+    env_hit = cfg.index.resolve_from_map(
+        cfg.rel_path, func_text, cfg.index.env_wrappers_by_file, cfg.imports
+    )
+    if env_hit is not None:
+        _extract_env_wrapper_call(node, line, env_hit[1], pos_args, kw_args, cfg)
         return
 
     if func_text in ("dj_database_url.config", "django_cache_url.config"):
@@ -464,7 +506,9 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
             if env_var:
                 var = env_var
         default = (
-            strip_quotes(node_text(kw_args["default"], cfg.src)) if "default" in kw_args else ""
+            _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
+            if "default" in kw_args
+            else ""
         )
         name = _assigned_name(node, cfg.src, cfg.consts) or var
         _record_config_read(
@@ -483,7 +527,9 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
         ):
             var = strip_quotes(node_text(pos_args[0], cfg.src))
             default = (
-                strip_quotes(node_text(kw_args["default"], cfg.src)) if "default" in kw_args else ""
+                _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
+                if "default" in kw_args
+                else ""
             )
             name = _assigned_name(node, cfg.src, cfg.consts) or var
             _record_config_read(
@@ -512,8 +558,7 @@ def extract_config_reads(
 ) -> list[ConfigRead]:
     """Extract all config_reads from a Python file."""
     out: list[ConfigRead] = []
-    mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
-    consts = ChainMap(mod_consts, index.global_constants)
+    consts = index.resolve_consts_for_file(rel_path, imap)
     starlette_vars, environs_vars = _collect_config_clients(tree, src, imap)
     cfg = _ConfigExtractCtx(
         rel_path=rel_path,

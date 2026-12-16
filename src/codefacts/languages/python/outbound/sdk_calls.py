@@ -44,14 +44,26 @@ def _make_sdk_call(call_ctx: SdkCallContext, path: str) -> OutboundCall:
     )
 
 
-def _resolve_method_arg(arg_node: Node, src: bytes, index: RepoIndex) -> str:
+def _resolve_method_arg(arg_node: Node, call_ctx: SdkCallContext) -> str:
     if arg_node.type == "string":
-        return strip_quotes(node_text(arg_node, src))
+        return strip_quotes(node_text(arg_node, call_ctx.src))
     if arg_node.type == "attribute":
-        cls_name = node_text(arg_node.child_by_field_name("object"), src).split(".")[-1]
-        attr_name = node_text(arg_node.child_by_field_name("attribute"), src)
-        return index.enum_values.get((cls_name, attr_name), attr_name)
-    return node_text(arg_node, src)
+        cls_ref = node_text(arg_node.child_by_field_name("object"), call_ctx.src)
+        attr_name = node_text(arg_node.child_by_field_name("attribute"), call_ctx.src)
+        cls_target = call_ctx.index.resolve_dotted_target(
+            call_ctx.rel_path,
+            cls_ref,
+            call_ctx.imports,
+            predicate=lambda f, s: s in call_ctx.index.defined_classes_by_file.get(f, ()),
+        )
+        if cls_target is not None:
+            val = call_ctx.index.resolve_class_member(
+                cls_target[0], cls_target[1], attr_name, call_ctx.index.enum_values_by_file
+            )
+            if val is not None:
+                return val
+        return attr_name
+    return node_text(arg_node, call_ctx.src)
 
 
 def _dispatch_call_target(
@@ -92,7 +104,19 @@ def _dispatch_ref_target(
     obj_name = node_text(obj_arg.child_by_field_name("object"), call_ctx.src)
     attr_name = node_text(obj_arg.child_by_field_name("attribute"), call_ctx.src)
     cls_name = call_ctx.scope.param_types.get(obj_name, "")
-    attr_type = call_ctx.index.class_attr_types.get((cls_name, attr_name), "")
+    if not cls_name:
+        return None
+    cls_target = call_ctx.index.resolve_symbol_target(
+        call_ctx.rel_path,
+        cls_name,
+        call_ctx.imports,
+        predicate=lambda f, s: s in call_ctx.index.defined_classes_by_file.get(f, ()),
+    )
+    if cls_target is None:
+        return None
+    attr_type = call_ctx.index.resolve_class_member(
+        cls_target[0], cls_target[1], attr_name, call_ctx.index.class_attr_types_by_file
+    )
     if not attr_type:
         return None
     for sdk_name, spec in call_ctx.specs.items():
@@ -103,19 +127,20 @@ def _dispatch_ref_target(
 
 def try_dispatch_wrapper(node: Node, call_ctx: SdkCallContext) -> OutboundCall | None:
     """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
-    fn_short = node_text(node.child_by_field_name("function"), call_ctx.src).split(".")[-1]
-    wrapper_spec = call_ctx.index.dispatch_wrappers.get(fn_short)
-    if wrapper_spec is None:
+    fn_ref = node_text(node.child_by_field_name("function"), call_ctx.src)
+    hit = call_ctx.index.resolve_from_map(
+        call_ctx.rel_path, fn_ref, call_ctx.index.dispatch_wrappers_by_file, call_ctx.imports
+    )
+    if hit is None:
         return None
+    wrapper_spec = hit[1]
     pos_args, _ = call_args(node)
     if wrapper_spec.obj_param_idx >= len(pos_args) or wrapper_spec.method_param_idx >= len(
         pos_args
     ):
         return None
     obj_arg = pos_args[wrapper_spec.obj_param_idx]
-    method_name = _resolve_method_arg(
-        pos_args[wrapper_spec.method_param_idx], call_ctx.src, call_ctx.index
-    )
+    method_name = _resolve_method_arg(pos_args[wrapper_spec.method_param_idx], call_ctx)
     if not method_name:
         return None
     if obj_arg.type == "call":
@@ -154,7 +179,7 @@ def try_sdk_var_call(
 
     sdk_name, service_hint = call_ctx.sdk_vars[root_base]
     spec = call_ctx.specs[sdk_name]
-    if fn_short_scope in call_ctx.index.dispatch_wrappers:
+    if (call_ctx.rel_path, fn_short_scope) in call_ctx.index.dispatch_wrappers_by_file:
         return True
 
     if sdk_name == "googleapiclient":

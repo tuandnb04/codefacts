@@ -12,6 +12,7 @@ from tree_sitter import Node
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
+    ImportMap,
     call_args,
     eval_string_expr,
     node_text,
@@ -28,6 +29,9 @@ def resolve_sql_expr(
     scope: FunctionScope,
     consts: Mapping[str, str],
     index: RepoIndex,
+    *,
+    rel_path: str = "",
+    imap: ImportMap | None = None,
     depth: int = 0,
 ) -> str | None:
     """Resolve a SQL string expression across constants, locals, f-strings, and sql_builders."""
@@ -40,14 +44,32 @@ def resolve_sql_expr(
         var_name = node_text(node, src)
         augments = scope.var_augments.get(var_name, [])
         for rhs in reversed(scope.var_exprs.get(var_name, [])):
-            base_res = resolve_sql_expr(rhs, src, scope, consts, index, depth=depth + 1)
+            base_res = resolve_sql_expr(
+                rhs,
+                src,
+                scope,
+                consts,
+                index,
+                rel_path=rel_path,
+                imap=imap,
+                depth=depth + 1,
+            )
             if base_res is None:
                 continue
             if not augments:
                 return base_res
             sql_parts = [base_res]
             for aug_node in augments:
-                aug_res = resolve_sql_expr(aug_node, src, scope, consts, index, depth=depth + 1)
+                aug_res = resolve_sql_expr(
+                    aug_node,
+                    src,
+                    scope,
+                    consts,
+                    index,
+                    rel_path=rel_path,
+                    imap=imap,
+                    depth=depth + 1,
+                )
                 if aug_res is not None:
                     sql_parts.append(aug_res)
             return "".join(sql_parts)
@@ -73,13 +95,27 @@ def resolve_sql_expr(
                     parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":
-        fn_name = node_text(node.child_by_field_name("function"), src).split(".")[-1]
-        if fn_name in index.sql_builders:
-            return index.sql_builders[fn_name]
-        if fn_name == "text":
+        fn_ref = node_text(node.child_by_field_name("function"), src)
+        fn_short = fn_ref.split(".")[-1]
+        if rel_path:
+            builder_hit = index.resolve_from_map(
+                rel_path, fn_ref, index.sql_builders_by_file, imap
+            )
+            if builder_hit is not None:
+                return builder_hit[1]
+        if fn_short == "text":
             pos, _ = call_args(node)
             if pos:
-                return resolve_sql_expr(pos[0], src, scope, consts, index, depth=depth + 1)
+                return resolve_sql_expr(
+                    pos[0],
+                    src,
+                    scope,
+                    consts,
+                    index,
+                    rel_path=rel_path,
+                    imap=imap,
+                    depth=depth + 1,
+                )
     return None
 
 

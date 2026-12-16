@@ -10,15 +10,15 @@ from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
+    ScopeCache,
     call_args,
-    collect_scope,
     enclosing_function,
-    enclosing_scope_node,
     is_outermost_chain_call,
     node_text,
     unwind_call_chain,
     walk,
 )
+from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.db.django import extract_django_chain
 from codefacts.languages.python.db.django_resolve import (
     DjangoCallContext,
@@ -35,17 +35,19 @@ from codefacts.schema import DbAccess, UnresolvedItem
 __all__ = ["extract_db_accesses"]
 
 
-def _is_sql_receiver(root_text: str, scope: FunctionScope, src: bytes) -> bool:
-    if any(
-        tok in root_text.lower() for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
-    ):
-        return True
+def _is_sql_receiver(
+    root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes
+) -> bool:
     for rhs in scope.var_exprs.get(root_text, []):
         if rhs.type == "call":
             fn_text = node_text(rhs.child_by_field_name("function"), src)
+            if is_http_client_ctor(fn_text, imap):
+                return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
                 return True
-    return False
+    return any(
+        tok in root_text.lower() for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
+    )
 
 
 def _extract_prefetch_related_objects(
@@ -55,6 +57,7 @@ def _extract_prefetch_related_objects(
     fn: str,
     src: bytes,
     scope: FunctionScope,
+    imap: ImportMap,
     consts: ChainMap[str, str],
     index: RepoIndex,
     ctx: AnalyzerContext,
@@ -66,7 +69,9 @@ def _extract_prefetch_related_objects(
     obj_node = pos_args[0]
     if obj_node.type == "list" and obj_node.named_children:
         obj_node = obj_node.named_children[0]
-    base_model = resolve_expr_model(obj_node, src, scope, index, allow_guess=False)
+    base_model = resolve_expr_model(
+        obj_node, src, scope, index, allow_guess=False, rel_path=rel_path, imap=imap
+    )
     if base_model is None:
         return
     for lookup_path in extract_lookup_strings(pos_args[1:], src, scope, consts):
@@ -110,29 +115,21 @@ def extract_db_accesses(
     accesses: list[DbAccess] = []
     unresolved: list[UnresolvedItem] = []
 
-    mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
-    consts = ChainMap(mod_consts, index.global_constants)
-    scope_cache: dict[int, FunctionScope] = {}
-
-    def get_scope(node: Node) -> FunctionScope:
-        scope_node = enclosing_scope_node(node) or tree.root_node
-        scope_id = scope_node.start_byte
-        if scope_id not in scope_cache:
-            scope_cache[scope_id] = collect_scope(scope_node, src, consts)
-        return scope_cache[scope_id]
+    consts = index.resolve_consts_for_file(rel_path, imap)
+    scopes = ScopeCache(tree, src, consts)
 
     for node in walk(tree.root_node):
         if not is_outermost_chain_call(node):
             continue
         line = node.start_point[0] + 1
         fn = enclosing_function(node, src)
-        scope = get_scope(node)
+        scope = scopes.get(node)
         root, steps = unwind_call_chain(node, src)
         if not steps:
             fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
             if fn_short == "prefetch_related_objects":
                 _extract_prefetch_related_objects(
-                    node, rel_path, line, fn, src, scope, consts, index, ctx, accesses
+                    node, rel_path, line, fn, src, scope, imap, consts, index, ctx, accesses
                 )
             continue
 
@@ -165,8 +162,10 @@ def extract_db_accesses(
 
         if len(steps) == 1 and step_names[0] in _RAW_SQL_METHODS:
             pos_args = steps[0][2]
-            if pos_args and _is_sql_receiver(root_text, scope, src):
-                sql_str = resolve_sql_expr(pos_args[0], src, scope, consts, index)
+            if pos_args and _is_sql_receiver(root_text, scope, imap, src):
+                sql_str = resolve_sql_expr(
+                    pos_args[0], src, scope, consts, index, rel_path=rel_path, imap=imap
+                )
                 is_fetch = step_names[0].startswith("fetch")
                 if sql_str and SQL_KEYWORDS.search(sql_str):
                     extract_sql(sql_str, rel_path, line, fn, ctx, index, accesses, unresolved)

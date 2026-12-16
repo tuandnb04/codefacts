@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -12,9 +11,9 @@ from tree_sitter import Node, Tree
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
+    ScopeCache,
     call_args,
     camel_to_snake,
-    collect_scope,
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
@@ -82,6 +81,8 @@ class _OutboundFileCtx:
     specs: dict[str, SdkSpec]
     consts: Mapping[str, str]
     config_names: set[str]
+    config_objects: dict[str, set[str]]
+    local_http_symbols: set[str]
     sdk_url_consts: dict[str, str]
     has_locust: bool
     calls: list[OutboundCall]
@@ -95,6 +96,22 @@ class _CallSite:
     cls_name: str
     scope: FunctionScope
     bindings: ScopeBindings
+
+
+def _effective_config_objects(
+    file_ctx: _OutboundFileCtx, site: _CallSite
+) -> dict[str, set[str]]:
+    merged = {
+        **file_ctx.config_objects,
+        **site.bindings.local_config_objects,
+    }
+    if site.cls_name:
+        self_attrs: set[str] = set(merged.get("self", set()))
+        for cls_key in file_ctx.index.iter_class_mro(file_ctx.rel_path, site.cls_name):
+            self_attrs.update(file_ctx.index.config_classes_by_file.get(cls_key, ()))
+        if self_attrs:
+            merged["self"] = self_attrs
+    return merged
 
 
 def _emit_resolved_http_calls(
@@ -115,8 +132,10 @@ def _emit_resolved_http_calls(
         file_ctx.consts,
         file_ctx.config_names,
         file_ctx.sdk_url_consts,
-        file_ctx.index.class_string_attrs,
-        site.cls_name,
+        config_objects=_effective_config_objects(file_ctx, site),
+        index=file_ctx.index,
+        rel_path=file_ctx.rel_path,
+        cls_name=site.cls_name,
     )
     if candidates:
         for cand_base, cand_path in candidates:
@@ -208,11 +227,13 @@ def _try_standalone_call(
         file_ctx.calls.append(wrapped)
         return
     fn_text = node_text(node.child_by_field_name("function"), file_ctx.src)
-    fn_short = fn_text.split(".")[-1]
-    if fn_short in file_ctx.index.http_wrappers:
+    wrapper_hit = file_ctx.index.resolve_from_map(
+        file_ctx.rel_path, fn_text, file_ctx.index.http_wrappers_by_file, file_ctx.imap
+    )
+    if wrapper_hit is not None:
         pos_args, kw_args = call_args(node)
         _emit_http_wrapper_call(
-            file_ctx.index.http_wrappers[fn_short],
+            wrapper_hit[1],
             pos_args,
             kw_args,
             file_ctx,
@@ -232,13 +253,16 @@ def _try_class_http_wrapper(
     file_ctx: _OutboundFileCtx,
     site: _CallSite,
 ) -> bool:
-    if not (
-        root_text == "self"
-        and len(steps) >= 1
-        and (site.cls_name, steps[0][0]) in file_ctx.index.class_http_wrappers
-    ):
+    if root_text != "self" or not steps or not site.cls_name:
         return False
-    wrapper_spec = file_ctx.index.class_http_wrappers[(site.cls_name, steps[0][0])]
+    wrapper_spec = file_ctx.index.resolve_class_member(
+        file_ctx.rel_path,
+        site.cls_name,
+        steps[0][0],
+        file_ctx.index.class_http_wrappers_by_file,
+    )
+    if wrapper_spec is None:
+        return False
     _, _, call_pos_args, call_kwargs = steps[0]
     _emit_http_wrapper_call(
         wrapper_spec,
@@ -257,15 +281,18 @@ def _try_http_client_call(
     file_ctx: _OutboundFileCtx,
     site: _CallSite,
 ) -> bool:
-    self_client_key = (
-        (site.cls_name, root_text.split(".", 1)[1]) if root_text.startswith("self.") else None
+    self_attr = root_text.split(".", 1)[1] if root_text.startswith("self.") else ""
+    self_client_pair = (
+        file_ctx.index.resolve_class_member(
+            file_ctx.rel_path, site.cls_name, self_attr, file_ctx.index.class_http_clients_by_file
+        )
+        if self_attr and site.cls_name
+        else None
     )
-    is_self_http_client = (
-        self_client_key is not None and self_client_key in file_ctx.index.class_http_clients
-    )
+    is_self_http_client = self_client_pair is not None
     is_http_receiver = (
         root_text in _HTTP_LIBS
-        or root_text in file_ctx.index.http_client_symbols
+        or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
         or (file_ctx.has_locust and (root_text == "self.client" or root_text.endswith(".client")))
@@ -286,8 +313,8 @@ def _try_http_client_call(
             method = strip_quotes(node_text(method_node, file_ctx.src)).upper() or "GET"
         url_node = step_pos_args[1] if len(step_pos_args) >= 2 else step_kwargs.get("url")
 
-    if is_self_http_client and self_client_key is not None:
-        base_cfg, base_pfx = file_ctx.index.class_http_clients[self_client_key]
+    if self_client_pair is not None:
+        base_cfg, base_pfx = self_client_pair
     else:
         base_cfg, base_pfx = site.bindings.local_http_clients.get(root_text, ("", ""))
 
@@ -399,6 +426,20 @@ def _try_messaging_call(
         )
 
 
+def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex) -> set[str]:
+    syms = set(index.http_client_symbols_by_file.get(rel_path, ()))
+    for local_name in imap.symbols:
+        target = index.resolve_symbol_target(
+            rel_path,
+            local_name,
+            imap,
+            predicate=lambda f, s: s in index.http_client_symbols_by_file.get(f, ()),
+        )
+        if target is not None:
+            syms.add(local_name)
+    return syms
+
+
 def extract_outbound_calls(
     rel_path: str,
     tree: Tree,
@@ -421,9 +462,11 @@ def extract_outbound_calls(
         k: v for sdk_spec in active_specs.values() for k, v in sdk_spec.url_constants
     }
 
-    config_names = index.config_names | local_config_names
-    mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
-    consts = ChainMap(mod_consts, index.global_constants)
+    config_names, config_objects = index.resolve_config_scope(rel_path, imap, local_config_names)
+    if imap.has_package("django.conf"):
+        config_objects["django.conf.settings"] = set(index.django_settings_vars)
+    consts = index.resolve_consts_for_file(rel_path, imap)
+    local_http_symbols = _collect_local_http_symbols(rel_path, imap, index)
 
     def _binding_ctx(fn_name: str) -> ScopeBindingContext:
         return ScopeBindingContext(
@@ -434,11 +477,13 @@ def extract_outbound_calls(
             index=index,
             specs=specs,
             config_names=config_names,
+            config_objects=config_objects,
             consts=consts,
             sdk_url_consts=sdk_url_consts,
         )
 
     mod_bindings = bind_scope_vars(tree.root_node, _binding_ctx("<module>"))
+    scopes = ScopeCache(tree, src, consts)
     file_ctx = _OutboundFileCtx(
         rel_path=rel_path,
         src=src,
@@ -447,20 +492,22 @@ def extract_outbound_calls(
         specs=specs,
         consts=consts,
         config_names=config_names,
+        config_objects=config_objects,
+        local_http_symbols=local_http_symbols,
         sdk_url_consts=sdk_url_consts,
         has_locust=imap.has_package("locust"),
         calls=calls,
         unresolved=unresolved,
     )
-    scope_cache: dict[int, tuple[FunctionScope, ScopeBindings]] = {}
+    bindings_cache: dict[int, ScopeBindings] = {tree.root_node.start_byte: mod_bindings}
 
     def get_ctx(node: Node, fn_name: str) -> tuple[FunctionScope, ScopeBindings]:
+        fn_scope = scopes.get(node)
         scope_node = enclosing_scope_node(node) or tree.root_node
         scope_id = scope_node.start_byte
-        if scope_id not in scope_cache:
-            fn_scope = collect_scope(scope_node, src, consts)
+        if scope_id not in bindings_cache:
             local_bindings = bind_scope_vars(scope_node, _binding_ctx(fn_name))
-            merged = ScopeBindings(
+            bindings_cache[scope_id] = ScopeBindings(
                 sdk_vars={**mod_bindings.sdk_vars, **local_bindings.sdk_vars},
                 grpc_stubs={**mod_bindings.grpc_stubs, **local_bindings.grpc_stubs},
                 local_http_clients={
@@ -470,9 +517,12 @@ def extract_outbound_calls(
                 redis_vars={**mod_bindings.redis_vars, **local_bindings.redis_vars},
                 kafka_vars={**mod_bindings.kafka_vars, **local_bindings.kafka_vars},
                 amqp_vars={**mod_bindings.amqp_vars, **local_bindings.amqp_vars},
+                local_config_objects={
+                    **mod_bindings.local_config_objects,
+                    **local_bindings.local_config_objects,
+                },
             )
-            scope_cache[scope_id] = (fn_scope, merged)
-        return scope_cache[scope_id]
+        return fn_scope, bindings_cache[scope_id]
 
     for node in walk(tree.root_node):
         if not is_outermost_chain_call(node):
