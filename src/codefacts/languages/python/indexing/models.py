@@ -40,7 +40,6 @@ class HttpWrapperSpec:
     method_param_idx: int | None = None
     url_param_idx: int = 0
     base_config: str = ""
-    base_prefix: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,7 +86,6 @@ class RepoIndex:
     http_client_symbols: set[str] = field(default_factory=set)
     sdk_factories: dict[str, SdkFactorySpec] = field(default_factory=dict)
     dispatch_wrappers: dict[str, DispatchWrapperSpec] = field(default_factory=dict)
-    dispatch_wrapper_names: set[str] = field(default_factory=set)
     http_wrappers: dict[str, HttpWrapperSpec] = field(default_factory=dict)
     class_http_wrappers: dict[tuple[str, str], HttpWrapperSpec] = field(default_factory=dict)
     class_http_clients: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)

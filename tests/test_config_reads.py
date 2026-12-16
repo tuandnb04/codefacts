@@ -152,3 +152,25 @@ class SvcSettings(BaseSettings):
     by_var = {c["variable"]: c for c in data["config_reads"]}
     assert by_var["DIRECT_ENV_VAR"]["name"] == "DIRECT"
     assert by_var["TAGS"]["required"] is False
+
+
+def test_environ_guard_with_get_and_const_dict_key(tmp_path: Path) -> None:
+    (tmp_path / "cfg.py").write_text(
+        """import os
+
+AUTH_KEY = "auth"
+SECRETS = {AUTH_KEY: os.environ["API_SECRET"]}
+
+if "FEATURE_FLAG" in os.environ:
+    FLAG = os.environ.get("FEATURE_FLAG", "off")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    reads = json.loads(out.read_text(encoding="utf-8"))["config_reads"]
+    by_var = [c for c in reads if c["variable"] == "FEATURE_FLAG"]
+    assert len(by_var) == 1
+    assert by_var[0]["name"] == "FLAG"
+    secret = [c for c in reads if c["variable"] == "API_SECRET"][0]
+    assert secret["name"] == "SECRETS.auth"

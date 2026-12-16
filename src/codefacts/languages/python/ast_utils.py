@@ -373,6 +373,7 @@ class FunctionScope:
     param_types: dict[str, str] = field(default_factory=dict)
     var_exprs: dict[str, list[Node]] = field(default_factory=dict)
     var_strings: dict[str, str] = field(default_factory=dict)
+    var_augments: dict[str, list[Node]] = field(default_factory=dict)
     for_iterables: dict[str, Node] = field(default_factory=dict)
     with_exprs: dict[str, Node] = field(default_factory=dict)
     list_strings: dict[str, list[str]] = field(default_factory=dict)
@@ -422,13 +423,17 @@ def _record_assignment(
         if right is None:
             return
         scope.var_exprs.setdefault(var_name, []).append(right)
+        scope.var_augments.pop(var_name, None)
         string_val = eval_string_expr(right, src, lookup)
         if string_val is not None:
             scope.var_strings[var_name] = string_val
         elif right.type in ("list", "tuple"):
+            scope.var_strings.pop(var_name, None)
             items = _extract_str_list(right, src, lookup)
             if items:
                 scope.list_strings[var_name] = items
+        else:
+            scope.var_strings.pop(var_name, None)
         return
 
     # Track the first unpacked identifier (e.g. `obj, created = Model.objects.get_or_create(...)`).
@@ -443,18 +448,6 @@ def _record_assignment(
             scope.var_exprs.setdefault(node_text(first, src), []).append(right)
 
 
-def _eval_augmented_fstring(node: Node, src: bytes) -> str:
-    """Render f-string interpolations as SQL-safe placeholders so sqlglot can still parse."""
-    parts: list[str] = []
-    for child in node.children:
-        if child.type == "string_content":
-            parts.append(node_text(child, src))
-        elif child.type == "interpolation":
-            # Inside quotes keep an unprefixed token; elsewhere use a bind-parameter marker.
-            parts.append("__param__" if "".join(parts).endswith(("'", '"')) else ":__param__")
-    return "".join(parts)
-
-
 def _record_augmented_assignment(
     node: Node, src: bytes, scope: FunctionScope, lookup: ChainMap[str, str]
 ) -> None:
@@ -465,12 +458,14 @@ def _record_augmented_assignment(
     op_node = node.child_by_field_name("operator")
     op_text = node_text(op_node, src) if op_node is not None else "+="
     var_name = node_text(left, src)
-    if op_text == "+=" and var_name in scope.var_strings:
-        added_str = eval_string_expr(right, src, lookup)
-        if added_str is not None:
-            scope.var_strings[var_name] += added_str
-        elif right.type == "string" and any(c.type == "interpolation" for c in right.children):
-            scope.var_strings[var_name] += _eval_augmented_fstring(right, src)
+    if op_text == "+=":
+        scope.var_augments.setdefault(var_name, []).append(right)
+        if var_name in scope.var_strings:
+            added_str = eval_string_expr(right, src, lookup)
+            if added_str is not None:
+                scope.var_strings[var_name] += added_str
+            else:
+                scope.var_strings.pop(var_name, None)
     items = _extract_str_list(right, src, lookup)
     if items:
         scope.list_strings.setdefault(var_name, []).extend(items)

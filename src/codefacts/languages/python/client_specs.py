@@ -40,6 +40,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="boto3",
         imports=("boto3",),
         factory_funcs=("boto3.client", "boto3.resource"),
+        service_arg_idx=0,
         deny_methods=frozenset(
             {
                 "get_paginator",
@@ -93,11 +94,14 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         client_classes=("Resource",),
         factory_funcs=("build", "googleapiclient.discovery.build"),
         chained_resource_style=True,
+        service_arg_idx=0,
     ),
     SdkSpec(
         name="jira",
         imports=("jira",),
         client_classes=("JIRA",),
+        subresource_attrs=frozenset({"issue"}),
+        subresource_allow_methods=frozenset({"update", "delete"}),
     ),
     SdkSpec(
         name="pdpyras",

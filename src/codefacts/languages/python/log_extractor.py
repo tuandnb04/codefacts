@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import ChainMap
 from collections.abc import Mapping
 
@@ -9,6 +10,7 @@ from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
+    ImportMap,
     call_args,
     collect_scope,
     enclosing_function,
@@ -25,6 +27,9 @@ from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem
 _LOG_LEVELS = frozenset(
     {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
 )
+_LOGGER_NAME_TOKENS = frozenset({"log", "logger", "slog", "loguru", "logging"})
+_LOGGER_FACTORIES = frozenset({"getLogger", "get_logger", "get_task_logger"})
+_LOGGER_IMPORT_MODS = ("logging", "structlog", "loguru")
 
 
 def _resolve_column_lineage(
@@ -72,23 +77,48 @@ def _resolve_column_lineage(
     return ""
 
 
+def _resolve_attr_node_lineage(
+    attr_node: Node, src: bytes, scope: FunctionScope, index: RepoIndex
+) -> str:
+    obj_hint = node_text(attr_node.child_by_field_name("object"), src).split(".")[-1]
+    attr_name = node_text(attr_node.child_by_field_name("attribute"), src)
+    return _resolve_column_lineage(obj_hint, attr_name, scope, index)
+
+
 def _resolve_value_lineage(
     value_node: Node, src: bytes, scope: FunctionScope, index: RepoIndex
 ) -> str:
     if value_node.type == "attribute":
-        obj_hint = node_text(value_node.child_by_field_name("object"), src).split(".")[-1]
-        attr_name = node_text(value_node.child_by_field_name("attribute"), src)
-        return _resolve_column_lineage(obj_hint, attr_name, scope, index)
+        return _resolve_attr_node_lineage(value_node, src, scope, index)
     if value_node.type == "identifier":
         var_name = node_text(value_node, src)
         for rhs in reversed(scope.var_exprs.get(var_name, [])):
             if rhs.type == "attribute":
-                obj_hint = node_text(rhs.child_by_field_name("object"), src).split(".")[-1]
-                attr_name = node_text(rhs.child_by_field_name("attribute"), src)
-                lineage = _resolve_column_lineage(obj_hint, attr_name, scope, index)
+                lineage = _resolve_attr_node_lineage(rhs, src, scope, index)
                 if lineage:
                     return lineage
     return ""
+
+
+def _is_logger_receiver(
+    obj_text: str,
+    is_bound_logger: bool,
+    imap: ImportMap,
+    scope: FunctionScope,
+    src: bytes,
+) -> bool:
+    if is_bound_logger or obj_text == "logging":
+        return True
+    mod, _orig = imap.symbols.get(obj_text.split(".")[0], ("", ""))
+    if any(mod == m or mod.startswith(m + ".") for m in _LOGGER_IMPORT_MODS):
+        return True
+    for rhs in scope.var_exprs.get(obj_text, []):
+        if rhs.type == "call":
+            callee_short = node_text(rhs.child_by_field_name("function"), src).split(".")[-1]
+            if callee_short in _LOGGER_FACTORIES:
+                return True
+    tokens = [tok for tok in re.split(r"[._0-9]+", obj_text.lower()) if tok]
+    return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 
 
 def _get_bound_log_fields(
@@ -238,6 +268,7 @@ def extract_logs(
     log_formats: list[LogFormat] = []
     unresolved: list[UnresolvedItem] = []
 
+    imap = index.imports_by_file.get(rel_path) or ImportMap()
     mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
     consts = ChainMap(mod_consts, index.global_constants)
     scope_cache: dict[int, FunctionScope] = {}
@@ -290,8 +321,8 @@ def extract_logs(
             )
         else:
             is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, scope, src, index)
-        if attr not in _LOG_LEVELS or (
-            not is_bound_logger and "log" not in obj_text.lower() and obj_text != "logging"
+        if attr not in _LOG_LEVELS or not _is_logger_receiver(
+            obj_text, is_bound_logger, imap, scope, src
         ):
             continue
 

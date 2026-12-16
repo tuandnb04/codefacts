@@ -107,6 +107,32 @@ def _resolve_forwarded_method(
     return method_str, method_param_idx
 
 
+def _build_forwarded_wrapper_spec(
+    call_node: Node,
+    callee_spec: HttpWrapperSpec,
+    wrapper_name: str,
+    call_params: list[str],
+    src: bytes,
+) -> HttpWrapperSpec | None:
+    url_arg = _extract_forwarded_url_arg(call_node, callee_spec)
+    if url_arg is None:
+        return None
+    param_idx = _find_url_param_idx(node_text(url_arg, src), call_params)
+    if param_idx is None:
+        return None
+    call_pos_args, _ = call_args(call_node)
+    method_str, method_param_idx = _resolve_forwarded_method(
+        callee_spec, call_pos_args, call_params, src
+    )
+    return HttpWrapperSpec(
+        name=wrapper_name,
+        method=method_str,
+        method_param_idx=method_param_idx,
+        url_param_idx=param_idx,
+        base_config=callee_spec.base_config,
+    )
+
+
 def index_class_http_wrappers(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
     idx: RepoIndex,
@@ -199,23 +225,12 @@ def index_class_http_wrappers(
                     if (class_name, callee_name) not in idx.class_http_wrappers:
                         continue
                     wrapper_spec = idx.class_http_wrappers[(class_name, callee_name)]
-                    url_arg = _extract_forwarded_url_arg(call_node, wrapper_spec)
-                    if url_arg is None:
-                        continue
-                    param_idx = _find_url_param_idx(node_text(url_arg, src), call_params)
-                    if param_idx is None:
-                        continue
-                    call_pos_args, _ = call_args(call_node)
-                    method_str, method_param_idx = _resolve_forwarded_method(
-                        wrapper_spec, call_pos_args, call_params, src
+                    forwarded = _build_forwarded_wrapper_spec(
+                        call_node, wrapper_spec, method_name, call_params, src
                     )
-                    idx.class_http_wrappers[(class_name, method_name)] = HttpWrapperSpec(
-                        name=method_name,
-                        method=method_str,
-                        method_param_idx=method_param_idx,
-                        url_param_idx=param_idx,
-                        base_config=wrapper_spec.base_config,
-                    )
+                    if forwarded is None:
+                        continue
+                    idx.class_http_wrappers[(class_name, method_name)] = forwarded
                     added = True
         if not added:
             break
@@ -284,23 +299,12 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                     if callee not in idx.http_wrappers:
                         continue
                     wrapper_spec = idx.http_wrappers[callee]
-                    url_arg = _extract_forwarded_url_arg(call_node, wrapper_spec)
-                    if url_arg is None:
-                        continue
-                    param_idx = _find_url_param_idx(node_text(url_arg, src), raw_params)
-                    if param_idx is None:
-                        continue
-                    call_pos_args, _ = call_args(call_node)
-                    method_str, method_param_idx = _resolve_forwarded_method(
-                        wrapper_spec, call_pos_args, raw_params, src
+                    forwarded = _build_forwarded_wrapper_spec(
+                        call_node, wrapper_spec, fn_name, raw_params, src
                     )
-                    idx.http_wrappers[fn_name] = HttpWrapperSpec(
-                        name=fn_name,
-                        method=method_str,
-                        method_param_idx=method_param_idx,
-                        url_param_idx=param_idx,
-                        base_config=wrapper_spec.base_config,
-                    )
+                    if forwarded is None:
+                        continue
+                    idx.http_wrappers[fn_name] = forwarded
                     added = True
         if not added:
             break

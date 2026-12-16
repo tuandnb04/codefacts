@@ -28,16 +28,74 @@ SCHEMA_TRANSLATE_RE = re.compile(
     r'schema_translate_map\s*=\s*\{[^}]*None\s*:\s*f?["\']([^"\']+)["\']'
 )
 SCHEMA_PREFIX_SUB_RE = re.compile(r"\{[^}]+\}")
-_DJANGO_WRITE_BODY_TOKENS = (
-    "self.save(",
-    "super().save(",
-    ".create(",
-    ".bulk_create(",
-    ".update(",
-    ".bulk_update(",
-    ".delete(",
-    "._raw_delete(",
+_DJANGO_WRITE_ATTR_CALLS = frozenset(
+    {"create", "bulk_create", "update", "bulk_update", "delete", "_raw_delete"}
 )
+
+
+def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
+    if body is None:
+        return False
+    for stmt in body.named_children:
+        if stmt.type != "expression_statement" or not stmt.named_children:
+            continue
+        expr = stmt.named_children[0]
+        if expr.type != "assignment":
+            continue
+        left = expr.child_by_field_name("left")
+        right = expr.child_by_field_name("right")
+        if (
+            left is not None
+            and left.type == "identifier"
+            and node_text(left, src) == "__tablename__"
+        ):
+            return True
+        if right is not None and right.type == "call":
+            fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
+            if fn_short in ("Column", "mapped_column"):
+                return True
+    return False
+
+
+def _method_body_has_django_write(mbody: Node, src: bytes) -> bool:
+    for sub in walk(mbody):
+        if sub.type != "call":
+            continue
+        fn_node = sub.child_by_field_name("function")
+        if fn_node is None or fn_node.type != "attribute":
+            continue
+        attr = node_text(fn_node.child_by_field_name("attribute"), src)
+        if attr in _DJANGO_WRITE_ATTR_CALLS:
+            return True
+        if attr == "save":
+            obj_text = node_text(fn_node.child_by_field_name("object"), src)
+            if obj_text == "self" or obj_text.startswith("super("):
+                return True
+    return False
+
+
+def _register_reverse_relation(
+    pos: list[Node],
+    kw: dict[str, Node],
+    src: bytes,
+    info: DjangoModelInfo,
+    targets: dict[str, str],
+    fname: str,
+    reverse_rels: dict[tuple[str, str], str],
+) -> None:
+    if not pos:
+        return
+    target = strip_quotes(node_text(pos[0], src)).split(".")[-1]
+    if not target or target == "self":
+        return
+    targets[fname] = target
+    rel_name = (
+        strip_quotes(node_text(kw["related_name"], src))
+        if "related_name" in kw
+        else f"{info.name.lower()}_set"
+    )
+    if rel_name and rel_name != "+":
+        reverse_rels[(target, rel_name)] = info.name
 
 
 def infer_django_app_label(rel_path: str, app_dirs: set[str]) -> str:
@@ -171,30 +229,10 @@ def _parse_django_fields(
             )
             info.fk_columns[fname] = db_col
             info.fields.update((fname, db_col))
-            if pos:
-                target = strip_quotes(node_text(pos[0], src)).split(".")[-1]
-                if target and target != "self":
-                    info.fk_targets[fname] = target
-                    rel_name = (
-                        strip_quotes(node_text(kw["related_name"], src))
-                        if "related_name" in kw
-                        else f"{info.name.lower()}_set"
-                    )
-                    if rel_name and rel_name != "+":
-                        reverse_rels[(target, rel_name)] = info.name
+            _register_reverse_relation(pos, kw, src, info, info.fk_targets, fname, reverse_rels)
         elif short_fn == "ManyToManyField":
             info.fields.add(fname)
-            if pos:
-                target = strip_quotes(node_text(pos[0], src)).split(".")[-1]
-                if target and target != "self":
-                    info.m2m_targets[fname] = target
-                    rel_name = (
-                        strip_quotes(node_text(kw["related_name"], src))
-                        if "related_name" in kw
-                        else f"{info.name.lower()}_set"
-                    )
-                    if rel_name and rel_name != "+":
-                        reverse_rels[(target, rel_name)] = info.name
+            _register_reverse_relation(pos, kw, src, info, info.m2m_targets, fname, reverse_rels)
         elif short_fn == "MoneyField":
             info.fields.update((fname, f"{fname}_amount", f"{fname}_currency"))
         else:
@@ -214,13 +252,8 @@ def index_orm_models(
     sa_candidates: dict[str, tuple[str, Node, bytes, list[str]]] = {}
     for rel_path, cls_node, src, bases in raw_classes:
         cname = node_text(cls_node.child_by_field_name("name"), src)
-        body_text = node_text(cls_node.child_by_field_name("body"), src)
-        is_sa = (
-            any(b in SA_BASE_HINTS for b in bases)
-            or "__tablename__" in body_text
-            or "Column(" in body_text
-            or "mapped_column(" in body_text
-        )
+        body = cls_node.child_by_field_name("body")
+        is_sa = any(b in SA_BASE_HINTS for b in bases) or _body_has_sa_markers(body, src)
         is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in node_text(
             cls_node.child_by_field_name("superclasses"), src
         )
@@ -325,7 +358,11 @@ def index_orm_models(
                                     if fk_pos and fk_pos[0].type == "string":
                                         fk_target = strip_quotes(node_text(fk_pos[0], src))
                                         if fk_target:
-                                            fk_cols[fk_target.split(".")[0]] = field_name
+                                            fk_parts = fk_target.split(".")
+                                            fk_tbl = (
+                                                fk_parts[-2] if len(fk_parts) >= 2 else fk_parts[0]
+                                            )
+                                            fk_cols[fk_tbl] = field_name
                     elif fn_short == "relationship":
                         rel_pos_args, _ = call_args(right)
                         if rel_pos_args:
@@ -380,9 +417,7 @@ def index_orm_models(
             ):
                 mname = node_text(stmt.child_by_field_name("name"), src)
                 mbody = stmt.child_by_field_name("body")
-                if mbody is not None and any(
-                    tok in node_text(mbody, src) for tok in _DJANGO_WRITE_BODY_TOKENS
-                ):
+                if mbody is not None and _method_body_has_django_write(mbody, src):
                     idx.django_write_methods.setdefault(cname, set()).add(mname)
                     owner = idx.queryset_models.get(cname)
                     if owner:

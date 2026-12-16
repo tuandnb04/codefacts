@@ -31,7 +31,7 @@ _SILENT_MISS_KINDS = ("db_accesses", "config_reads", "outbound_calls", "log_writ
 def score_reports(
     facts_data: dict[str, Any], truth_data: dict[str, Any]
 ) -> dict[str, dict[str, float | int]]:
-    """Score extracted facts against ground-truth JSON per sections 6.2 & 6.3."""
+    """Score extracted facts against ground-truth JSON across precision, recall, and coverage."""
     results, matched = _score_fact_kinds(facts_data, truth_data)
     results["table_coverage"] = _score_table_coverage(facts_data, truth_data, matched)
     results["filter_columns"] = _score_filter_columns(facts_data, truth_data)

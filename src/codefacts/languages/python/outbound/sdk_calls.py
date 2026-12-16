@@ -154,7 +154,7 @@ def try_sdk_var_call(
 
     sdk_name, service_hint = call_ctx.sdk_vars[root_base]
     spec = call_ctx.specs[sdk_name]
-    if fn_short_scope in call_ctx.index.dispatch_wrapper_names:
+    if fn_short_scope in call_ctx.index.dispatch_wrappers:
         return True
 
     if sdk_name == "googleapiclient":
@@ -164,20 +164,22 @@ def try_sdk_var_call(
         return True
 
     call_attr = last_attr if spec.chained_resource_style else steps[0][0]
-    if call_attr in spec.deny_methods:
-        return True
-    is_jira_issue_mut = sdk_name == "jira" and service_hint == "issue" and call_attr in (
-        "update",
-        "delete",
-    )
-    if spec.allow_methods and call_attr not in spec.allow_methods and not is_jira_issue_mut:
-        return True
+    is_subresource = bool(service_hint and service_hint in spec.subresource_attrs)
+    if is_subresource:
+        if spec.subresource_allow_methods and call_attr not in spec.subresource_allow_methods:
+            return True
+    else:
+        if call_attr in spec.deny_methods:
+            return True
+        if spec.allow_methods and call_attr not in spec.allow_methods:
+            return True
 
-    if service_hint and (sdk_name in ("boto3", "jira") or spec.class_suffixes):
-        path = f"{sdk_name}/{service_hint}.{call_attr}"
-    elif spec.chained_resource_style and (root_attrs or len(steps) >= 2):
+    if spec.chained_resource_style and (root_attrs or len(steps) >= 2):
         chain_parts = root_attrs + [step[0] for step in steps]
-        path = f"{sdk_name}/{'.'.join(chain_parts)}"
+        joined = ".".join(chain_parts)
+        path = f"{sdk_name}/{service_hint}.{joined}" if service_hint else f"{sdk_name}/{joined}"
+    elif service_hint:
+        path = f"{sdk_name}/{service_hint}.{call_attr}"
     else:
         path = f"{sdk_name}/{call_attr}"
     calls.append(_make_sdk_call(call_ctx, path))

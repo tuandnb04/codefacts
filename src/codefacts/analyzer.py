@@ -34,7 +34,7 @@ PKG_VERSION = _get_pkg_version()
 
 
 def compute_analyzer_version(
-    rules_blob: bytes = b"m1-init",
+    rules_blob: bytes = b"empty",
     prompt_blob: bytes | None = None,
     tables_blob: bytes | None = None,
 ) -> str:

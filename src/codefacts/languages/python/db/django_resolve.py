@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from tree_sitter import Node
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
-    ImportMap,
     call_args,
     enclosing_class_name,
     eval_string_expr,
@@ -19,7 +17,7 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.db.common import snake_to_model
+from codefacts.languages.python.db.common import DbCallContext, snake_to_model
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
@@ -83,22 +81,7 @@ _NON_QS_RETURNING_METHODS = frozenset(
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
 
-
-@dataclass(frozen=True)
-class DjangoCallContext:
-    """Shared per-call-site state passed across Django target resolution and emission."""
-
-    rel_path: str
-    line: int
-    fn: str
-    src: bytes
-    scope: FunctionScope
-    imap: ImportMap
-    consts: Mapping[str, str]
-    index: RepoIndex
-    ctx: AnalyzerContext
-    accesses: list[DbAccess]
-    unresolved: list[UnresolvedItem]
+DjangoCallContext = DbCallContext
 
 
 def iter_q_calls(node: Node, src: bytes) -> list[Node]:

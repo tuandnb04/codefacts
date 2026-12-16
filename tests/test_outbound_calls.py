@@ -333,3 +333,33 @@ def test_custom_sdk_override_is_preserved_across_extract(tmp_path: Path) -> None
         assert [c["path"] for c in calls] == ["stripe/Charge.custom_charge"]
     finally:
         register_sdk_spec(orig_stripe)
+
+
+def test_url_augmented_fstring_and_declarative_subresource_sdk(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text(
+        """import requests
+import braintree
+from jira import JIRA
+
+def run(uid: str) -> None:
+    url = "https://api.example.com/v1/"
+    url += f"{uid}"
+    requests.get(url)
+
+    gw = braintree.BraintreeGateway()
+    tx = gw.transaction
+    tx.sale({"amount": "10"})
+
+    jira_client = JIRA("https://jira.example.com")
+    issue = jira_client.issue("PROJ-1")
+    issue.update(summary="fixed")
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    paths = [c["path"] for c in calls]
+    assert "braintree/transaction.sale" in paths
+    assert "jira/issue.update" in paths
+    assert all("__param__" not in p for p in paths)

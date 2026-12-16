@@ -23,6 +23,9 @@ class SdkSpec:
         False  # e.g. gateway.transaction.sale(...) or client.chat.completions.create(...)
     )
     class_suffixes: tuple[str, ...] = ()
+    service_arg_idx: int | None = None
+    subresource_attrs: frozenset[str] = field(default_factory=frozenset)
+    subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
     url_constants: tuple[tuple[str, str], ...] = ()
     allow_methods: frozenset[str] = field(default_factory=frozenset)
     deny_methods: frozenset[str] = field(

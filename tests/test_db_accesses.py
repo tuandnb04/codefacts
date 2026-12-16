@@ -476,3 +476,46 @@ def test_resolve_table_prefers_public_and_rejects_ambiguous_multi_schema(tmp_pat
     assert idx.resolve_table("tenant_b.users", ctx_ambiguous) == "tenant_b.users"
     assert idx.resolve_table("users", ctx_ambiguous, strict_whitelist=True) is None
     assert idx.resolve_table("users", ctx_ambiguous, strict_whitelist=False) == "users"
+
+
+def test_sa_comment_false_positive_schema_fk_and_sql_augments(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text(
+        """from sqlalchemy import Column, ForeignKey, Integer, String
+from sqlalchemy.orm import DeclarativeBase, Session, relationship
+
+class Base(DeclarativeBase):
+    pass
+
+class HelperOnly:
+    '''Docstring mentioning __tablename__ and Column("x") is not a model.'''
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = {"schema": "billing"}
+    id = Column(Integer, primary_key=True)
+
+class Order(Base):
+    __tablename__ = "orders"
+    __table_args__ = {"schema": "billing"}
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("billing.users.id"))
+    user = relationship("User")
+
+def run(session: Session, uid: int, cursor) -> None:
+    session.query(Order).join(Order.user).all()
+    q = "SELECT id FROM users "
+    q += f"WHERE id = {uid} "
+    q += "AND status = 'open'"
+    cursor.execute(q)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    dbs = json.loads(out.read_text(encoding="utf-8"))["db_accesses"]
+    assert not any("helper" in d["table"] for d in dbs)
+    assert any(d["table"] == "billing.orders" and d["join_columns"] == ["user_id"] for d in dbs)
+    assert any(
+        d["table"] == "users" and d["conditions"] == ["status = 'open'"] for d in dbs
+    )

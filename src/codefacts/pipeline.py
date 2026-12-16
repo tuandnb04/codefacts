@@ -108,4 +108,4 @@ def _load_rules_blob() -> bytes:
         rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
         content = py_file.read_bytes().replace(b"\r\n", b"\n")
         parts.append(rel + b"\0" + content + b"\0")
-    return b"".join(parts) if parts else b"m1-init"
+    return b"".join(parts) if parts else b"empty"

@@ -162,3 +162,23 @@ def emit(dynamic_var: dict, payload: dict) -> None:
     assert data["log_writes"] == []
     assert [u["kind"] for u in data["unresolved"]] == ["log_write", "log_write"]
     assert [u["line"] for u in data["unresolved"]] == [10, 11]
+
+
+def test_non_logger_substrings_like_catalog_are_ignored(tmp_path: Path) -> None:
+    (tmp_path / "svc.py").write_text(
+        """import logging
+
+task_logger = logging.getLogger(__name__)
+
+def run(catalog, dialog) -> None:
+    catalog.info("item", item_id=1)
+    dialog.warning("prompt", extra={"step": 2})
+    task_logger.info("done", extra={"ok": True})
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    lws = json.loads(out.read_text(encoding="utf-8"))["log_writes"]
+    assert len(lws) == 1
+    assert [f["name"] for f in lws[0]["fields"]] == ["ok"]

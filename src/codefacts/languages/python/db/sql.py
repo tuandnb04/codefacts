@@ -38,10 +38,19 @@ def resolve_sql_expr(
         return sval
     if node.type == "identifier":
         var_name = node_text(node, src)
+        augments = scope.var_augments.get(var_name, [])
         for rhs in reversed(scope.var_exprs.get(var_name, [])):
-            res = resolve_sql_expr(rhs, src, scope, consts, index, depth=depth + 1)
-            if res is not None:
-                return res
+            base_res = resolve_sql_expr(rhs, src, scope, consts, index, depth=depth + 1)
+            if base_res is None:
+                continue
+            if not augments:
+                return base_res
+            sql_parts = [base_res]
+            for aug_node in augments:
+                aug_res = resolve_sql_expr(aug_node, src, scope, consts, index, depth=depth + 1)
+                if aug_res is not None:
+                    sql_parts.append(aug_res)
+            return "".join(sql_parts)
         return None
     if node.type == "string" and any(c.type == "interpolation" for c in node.children):
         parts: list[str] = []

@@ -53,4 +53,4 @@ Manual test scripts such as `microservices-demo/src/emailservice/email_client.py
 
 ## Not implemented yet
 
-- Go and Java language analyzers (M3)
+- Go and Java language analyzers (planned)

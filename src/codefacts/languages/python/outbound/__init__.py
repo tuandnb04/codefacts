@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
     call_args,
+    camel_to_snake,
     collect_scope,
     enclosing_class_name,
     enclosing_function,
@@ -301,6 +303,14 @@ def _try_http_client_call(
     return True
 
 
+def _has_ident_token(text: str, candidates: tuple[str, ...]) -> bool:
+    tokens: set[str] = set()
+    for seg in re.split(r"[._0-9]+", text):
+        if seg:
+            tokens.update(p for p in camel_to_snake(seg).split("_") if p)
+    return any(cand in tokens for cand in candidates)
+
+
 def _try_messaging_call(
     root_text: str,
     last_attr: str,
@@ -314,7 +324,7 @@ def _try_messaging_call(
         and last_attr in _REDIS_CMDS
         and (
             root_text in site.bindings.redis_vars
-            or "redis" in root_text.lower()
+            or _has_ident_token(root_text, ("redis",))
             or any(
                 node_text(rhs, file_ctx.src).startswith(
                     ("redis.", "Redis(", "StrictRedis(", "from_url(")
@@ -344,8 +354,7 @@ def _try_messaging_call(
         and last_attr in ("send", "produce", "send_and_wait")
         and (
             root_text in site.bindings.kafka_vars
-            or "kafka" in root_text.lower()
-            or "producer" in root_text.lower()
+            or _has_ident_token(root_text, ("kafka", "producer"))
         )
     ):
         topic = strip_quotes(node_text(last_pos[0], file_ctx.src)) if last_pos else ""

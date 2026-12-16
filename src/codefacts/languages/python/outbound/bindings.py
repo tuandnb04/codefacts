@@ -166,6 +166,26 @@ def _bind_param_clients(
             )
 
 
+def _bind_sdk_subresource(
+    target_name: str,
+    obj_text: str,
+    res_text: str,
+    bctx: ScopeBindingContext,
+    bindings: ScopeBindings,
+) -> bool:
+    if obj_text not in bindings.sdk_vars:
+        return False
+    sdk_name, svc_hint = bindings.sdk_vars[obj_text]
+    cur_spec = bctx.specs.get(sdk_name)
+    if cur_spec is not None and (
+        cur_spec.chained_resource_style or res_text in cur_spec.subresource_attrs
+    ):
+        new_hint = f"{svc_hint}.{res_text}" if svc_hint else res_text
+        bindings.sdk_vars[target_name] = (sdk_name, new_hint)
+        return True
+    return False
+
+
 def _bind_assignment_client(
     node: Node,
     bctx: ScopeBindingContext,
@@ -174,12 +194,24 @@ def _bind_assignment_client(
 ) -> None:
     left = node.child_by_field_name("left")
     right = node.child_by_field_name("right")
-    if left is None or right is None or right.type != "call":
+    if left is None or right is None:
         return
     if left.type == "pattern_list" and left.named_children:
         target_name = node_text(left.named_children[0], bctx.src)
     else:
         target_name = node_text(left, bctx.src)
+
+    if right.type == "attribute":
+        _bind_sdk_subresource(
+            target_name,
+            node_text(right.child_by_field_name("object"), bctx.src),
+            node_text(right.child_by_field_name("attribute"), bctx.src),
+            bctx,
+            bindings,
+        )
+        return
+    if right.type != "call":
+        return
 
     callee_name = node_text(right.child_by_field_name("function"), bctx.src)
     callee_short = callee_name.split(".")[-1]
@@ -265,9 +297,12 @@ def _bind_assignment_client(
             or callee_name in sdk_spec.factory_funcs
             or callee_short in sdk_spec.factory_funcs
         ):
+            svc_idx = sdk_spec.service_arg_idx
             svc_hint = (
-                strip_quotes(node_text(pos_args[0], bctx.src))
-                if pos_args and sdk_name in ("boto3", "googleapiclient")
+                strip_quotes(node_text(pos_args[svc_idx], bctx.src))
+                if svc_idx is not None
+                and svc_idx < len(pos_args)
+                and pos_args[svc_idx].type == "string"
                 else ""
             )
             bindings.sdk_vars[target_name] = (sdk_name, svc_hint)
@@ -284,16 +319,13 @@ def _bind_assignment_client(
         if chained_factory is not None:
             bindings.sdk_vars[target_name] = chained_factory
             return
-        obj_text = node_text(fn_call.child_by_field_name("object"), bctx.src)
-        res_text = node_text(fn_call.child_by_field_name("attribute"), bctx.src)
-        if obj_text in bindings.sdk_vars:
-            sdk_name, svc_hint = bindings.sdk_vars[obj_text]
-            cur_spec = bctx.specs.get(sdk_name)
-            if (cur_spec is not None and cur_spec.chained_resource_style) or (
-                sdk_name == "jira" and res_text == "issue"
-            ):
-                new_hint = f"{svc_hint}.{res_text}" if svc_hint else res_text
-                bindings.sdk_vars[target_name] = (sdk_name, new_hint)
+        _bind_sdk_subresource(
+            target_name,
+            node_text(fn_call.child_by_field_name("object"), bctx.src),
+            node_text(fn_call.child_by_field_name("attribute"), bctx.src),
+            bctx,
+            bindings,
+        )
 
 
 def bind_scope_vars(scope_node: Node, bctx: ScopeBindingContext) -> ScopeBindings:

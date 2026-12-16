@@ -17,24 +17,24 @@ Adding a new programming language or outbound client SDK does not require editin
 1. Create a package under `src/codefacts/languages/<lang>/` (for example, `src/codefacts/languages/go/`).
 2. Implement `LanguageAnalyzer`:
 
-```python
-from pathlib import Path
-from codefacts.analyzer import AnalyzerContext, FileFacts
+   ```python
+   from pathlib import Path
+   from codefacts.analyzer import AnalyzerContext, FileFacts
 
 
-class GoAnalyzer:
-    suffixes: frozenset[str] = frozenset({".go"})
+   class GoAnalyzer:
+       suffixes: frozenset[str] = frozenset({".go"})
 
-    def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None:
-        # Parse Go files and index structs, interfaces, and wrappers.
-        ...
+       def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None:
+           # Parse Go files and index structs, interfaces, and wrappers.
+           ...
 
-    def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:
-        # Extract db_accesses, log_writes, log_formats, config_reads, outbound_calls, unresolved.
-        return FileFacts()
-```
+       def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:
+           # Extract db_accesses, log_writes, log_formats, config_reads, outbound_calls, unresolved.
+           return FileFacts()
+   ```
 
-1. Register the analyzer in `src/codefacts/languages/__init__.py`:
+3. Register the analyzer in `src/codefacts/languages/__init__.py`:
 
 ```python
 from codefacts.languages.go import GoAnalyzer

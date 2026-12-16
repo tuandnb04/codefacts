@@ -139,7 +139,7 @@ def extract_db_accesses(
         root_text = node_text(root, src)
         step_names = [step[0] for step in steps]
 
-        dj_ctx = DjangoCallContext(
+        db_call = DjangoCallContext(
             rel_path=rel_path,
             line=line,
             fn=fn,
@@ -152,30 +152,15 @@ def extract_db_accesses(
             accesses=accesses,
             unresolved=unresolved,
         )
-        dj_models, handled = resolve_django_target(root, steps, step_names, node, dj_ctx)
+        dj_models, handled = resolve_django_target(root, steps, step_names, node, db_call)
         if handled:
             continue
         if dj_models:
             for dj_model in dj_models:
-                extract_django_chain(dj_model, steps, step_names, dj_ctx)
+                extract_django_chain(dj_model, steps, step_names, db_call)
             continue
 
-        if try_sqlalchemy_chain(
-            root_text,
-            steps,
-            step_names,
-            rel_path,
-            line,
-            fn,
-            src,
-            scope,
-            imap,
-            consts,
-            index,
-            ctx,
-            accesses,
-            unresolved,
-        ):
+        if try_sqlalchemy_chain(root_text, steps, step_names, db_call):
             continue
 
         if len(steps) == 1 and step_names[0] in _RAW_SQL_METHODS:

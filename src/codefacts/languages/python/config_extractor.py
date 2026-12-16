@@ -114,8 +114,10 @@ def _is_os_environ(text: str, imap: ImportMap) -> bool:
     return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
 
 
-def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes) -> bool:
-    """Return True if an `if 'VAR' in os.environ:` immediately reads os.environ['VAR']."""
+def _if_body_reads_var(
+    cmp_node: Node, var_name: str, src: bytes, imports: ImportMap
+) -> bool:
+    """Return True if an `if 'VAR' in os.environ:` body reads os.environ['VAR'] or .get('VAR')."""
     cur: Node | None = cmp_node.parent
     while cur is not None and cur.type in (
         "boolean_operator",
@@ -128,13 +130,31 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes) -> bool:
     conseq = cur.child_by_field_name("consequence")
     if conseq is None:
         return False
-    body_text = node_text(conseq, src)
-    return (
-        f'os.environ["{var_name}"]' in body_text
-        or f"os.environ['{var_name}']" in body_text
-        or f'environ["{var_name}"]' in body_text
-        or f"environ['{var_name}']" in body_text
-    )
+    for sub in walk(conseq):
+        if sub.type == "subscript":
+            target_text = node_text(sub.child_by_field_name("value"), src)
+            key_node = sub.child_by_field_name("subscript")
+            if (
+                _is_os_environ(target_text, imports)
+                and key_node is not None
+                and key_node.type == "string"
+                and strip_quotes(node_text(key_node, src)) == var_name
+            ):
+                return True
+        elif sub.type == "call":
+            fn_node = sub.child_by_field_name("function")
+            if fn_node is not None and fn_node.type == "attribute":
+                obj_text = node_text(fn_node.child_by_field_name("object"), src)
+                attr_text = node_text(fn_node.child_by_field_name("attribute"), src)
+                if _is_os_environ(obj_text, imports) and attr_text in ("get", "setdefault"):
+                    pos_args, _ = call_args(sub)
+                    if (
+                        pos_args
+                        and pos_args[0].type == "string"
+                        and strip_quotes(node_text(pos_args[0], src)) == var_name
+                    ):
+                        return True
+    return False
 
 
 def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[set[str], set[str]]:
@@ -329,7 +349,7 @@ def _extract_subscript_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> 
         return
     var = strip_quotes(node_text(subscript_node, cfg.src))
     if var:
-        name = _assigned_name(node, cfg.src) or var
+        name = _assigned_name(node, cfg.src, cfg.consts) or var
         _record_config_read(cfg, line, name, var, required=True)
 
 
@@ -340,8 +360,8 @@ def _extract_membership_config(node: Node, line: int, cfg: _ConfigExtractCtx) ->
     if not _is_os_environ(node_text(rhs, cfg.src), cfg.imports) or lhs.type != "string":
         return
     var = strip_quotes(node_text(lhs, cfg.src))
-    if var and not _if_body_reads_var(node, var, cfg.src):
-        name = _assigned_name(node, cfg.src) or var
+    if var and not _if_body_reads_var(node, var, cfg.src, cfg.imports):
+        name = _assigned_name(node, cfg.src, cfg.consts) or var
         _record_config_read(cfg, line, name, var, required=False)
 
 

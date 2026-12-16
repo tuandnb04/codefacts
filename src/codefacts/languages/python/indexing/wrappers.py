@@ -111,7 +111,6 @@ def _index_dispatch_wrapper(
                             obj_param_idx=param_list.index(obj_text),
                             method_param_idx=param_list.index(method_text),
                         )
-                        idx.dispatch_wrapper_names.add(fn_name)
         elif callee_node is not None and callee_node.type == "attribute":
             attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
             obj_name = node_text(callee_node.child_by_field_name("object"), src)
@@ -125,7 +124,6 @@ def _index_dispatch_wrapper(
                             obj_param_idx=param_list.index(obj_name),
                             method_param_idx=param_list.index(endpoint_text),
                         )
-                        idx.dispatch_wrapper_names.add(fn_name)
 
 
 def _extract_dict_log_templates(dict_node: Node, src: bytes) -> list[LogFieldTemplate]:
@@ -300,11 +298,12 @@ def _index_return_artifacts(
             pos_args, _ = call_args(ret_call)
             svc_hint = ""
             svc_param_idx: int | None = None
-            if pos_args and matched_sdk in ("boto3", "googleapiclient"):
-                if pos_args[0].type == "string":
-                    svc_hint = strip_quotes(node_text(pos_args[0], src))
-                elif pos_args[0].type == "identifier":
-                    arg_id = node_text(pos_args[0], src)
+            svc_idx = active_specs[matched_sdk].service_arg_idx
+            if svc_idx is not None and svc_idx < len(pos_args):
+                if pos_args[svc_idx].type == "string":
+                    svc_hint = strip_quotes(node_text(pos_args[svc_idx], src))
+                elif pos_args[svc_idx].type == "identifier":
+                    arg_id = node_text(pos_args[svc_idx], src)
                     if arg_id in param_list:
                         svc_param_idx = param_list.index(arg_id)
             idx.sdk_factories[fn_name] = SdkFactorySpec(
