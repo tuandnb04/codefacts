@@ -164,41 +164,6 @@ class UnresolvedItem:
         )
 
 
-def _canonical_json(item: dict[str, Any]) -> str:
-    return json.dumps(item, sort_keys=True, ensure_ascii=False)
-
-
-def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
-    return (
-        str(item.get("file", "")),
-        int(item.get("line", 0)),
-        _canonical_json(item),
-    )
-
-
-def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
-    for item in items:
-        key = _canonical_json(item)
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    unique.sort(key=_sort_key)
-    return unique
-
-
-def _validate_files(raw: object) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        raise TypeError("files must be a mapping of str to str")
-    out: dict[str, str] = {}
-    for k, v in cast(dict[object, object], raw).items():
-        if not isinstance(k, str) or not isinstance(v, str):
-            raise TypeError("files must be a mapping of str to str")
-        out[k] = v
-    return out
-
-
 @dataclass
 class CodeFactsReport:
     analyzer_version: str
@@ -232,39 +197,61 @@ class CodeFactsReport:
         """Rebuild a CodeFactsReport from a saved facts.json dict."""
         if not isinstance(data, dict):
             raise TypeError("Report data must be a mapping")
+        raw = cast(dict[str, Any], data)
 
-        analyzer_version = cast(dict[str, Any], data)["analyzer_version"]
+        analyzer_version = raw["analyzer_version"]
         if not isinstance(analyzer_version, str):
             raise TypeError("analyzer_version must be a string")
 
-        complete = cast(dict[str, Any], data).get("complete", True)
+        complete = raw.get("complete", True)
         if not isinstance(complete, bool):
             raise TypeError("complete must be a boolean")
 
-        files = _validate_files(cast(dict[str, Any], data).get("files", {}))
+        files = _validate_files(raw.get("files", {}))
 
         return cls(
             analyzer_version=analyzer_version,
             complete=complete,
             files=files,
-            db_accesses=[
-                DbAccess.from_dict(x) for x in cast(dict[str, Any], data).get("db_accesses", [])
-            ],
-            log_writes=[
-                LogWrite.from_dict(x) for x in cast(dict[str, Any], data).get("log_writes", [])
-            ],
-            log_formats=[
-                LogFormat.from_dict(x) for x in cast(dict[str, Any], data).get("log_formats", [])
-            ],
-            config_reads=[
-                ConfigRead.from_dict(x) for x in cast(dict[str, Any], data).get("config_reads", [])
-            ],
-            outbound_calls=[
-                OutboundCall.from_dict(x)
-                for x in cast(dict[str, Any], data).get("outbound_calls", [])
-            ],
-            unresolved=[
-                UnresolvedItem.from_dict(x)
-                for x in cast(dict[str, Any], data).get("unresolved", [])
-            ],
+            db_accesses=[DbAccess.from_dict(x) for x in raw.get("db_accesses", [])],
+            log_writes=[LogWrite.from_dict(x) for x in raw.get("log_writes", [])],
+            log_formats=[LogFormat.from_dict(x) for x in raw.get("log_formats", [])],
+            config_reads=[ConfigRead.from_dict(x) for x in raw.get("config_reads", [])],
+            outbound_calls=[OutboundCall.from_dict(x) for x in raw.get("outbound_calls", [])],
+            unresolved=[UnresolvedItem.from_dict(x) for x in raw.get("unresolved", [])],
         )
+
+
+def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        key = _canonical_json(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    unique.sort(key=_sort_key)
+    return unique
+
+
+def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
+    return (
+        str(item.get("file", "")),
+        int(item.get("line", 0)),
+        _canonical_json(item),
+    )
+
+
+def _canonical_json(item: dict[str, Any]) -> str:
+    return json.dumps(item, sort_keys=True, ensure_ascii=False)
+
+
+def _validate_files(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise TypeError("files must be a mapping of str to str")
+    out: dict[str, str] = {}
+    for k, v in cast(dict[object, object], raw).items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError("files must be a mapping of str to str")
+        out[k] = v
+    return out

@@ -445,3 +445,20 @@ async def run(cursor, conn, uid: int) -> None:
     assert any(d["table"] == "users" and d["conditions"] == ["status = 'active'"] for d in dbs)
     assert any(d["table"] == "users" and d["join_columns"] == ["id"] for d in dbs)
     assert any(d["table"] == "audit_logs" and d["join_columns"] == ["id"] for d in dbs)
+
+
+def test_sqlalchemy_bulk_cyclic_assignment_does_not_recurse(tmp_path: Path) -> None:
+    (tmp_path / "cyclic_sa.py").write_text(
+        """from sqlalchemy.orm import Session
+
+def save_cyclic(session: Session) -> None:
+    a = b
+    b = a
+    session.bulk_save_objects(a)
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["db_accesses"] == []

@@ -7,20 +7,17 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from tree_sitter import Node, Parser, Tree
-
 from codefacts.analyzer import AnalyzerContext, CompleteFn
-from codefacts.languages.python.ast_utils import PY_LANGUAGE, enclosing_function, walk
 from codefacts.llm.prompts import DB_RESOLVE_PROMPT, LOG_LINEAGE_PROMPT, SYSTEM_PROMPT
+from codefacts.llm.snippets import SnippetCutter
 from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, UnresolvedItem
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
-MAX_SNIPPET_LINES = 120
-MAX_IMPORT_LINES = 30
 MAX_SCHEMA_TABLES = 40
+
+_SnippetCutter = SnippetCutter
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -42,8 +39,93 @@ class LlmStats:
         return self.estimated_input_tokens + self.estimated_output_tokens
 
 
-def estimate_tokens(text: str) -> int:
-    return len(text) // 4
+def resolve_with_llm(
+    report: CodeFactsReport,
+    ctx: AnalyzerContext,
+    complete: CompleteFn,
+    *,
+    changed_files: set[str] | None = None,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
+) -> LlmStats:
+    """Resolve db_access/log_write unresolved items and missing log_write lineage via LLM."""
+    stats = LlmStats()
+    scope_files = set(report.files) if changed_files is None else changed_files
+    allowed = _build_allowed_schema(ctx)
+    cutter = _SnippetCutter(ctx.root)
+
+    existing_db = {(d.file, d.line, d.op, d.table) for d in report.db_accesses}
+    existing_log_locs = {(lw.file, lw.line) for lw in report.log_writes}
+    tasks = _collect_tasks(report, scope_files)
+    resolved_unresolved: set[tuple[str, int, str, str]] = set()
+
+    for task in tasks:
+        fn_name, snippet = cutter.cut(task.file, task.line)
+        schema_str = _format_relevant_schema(allowed, task.file, snippet)
+        user_prompt = _build_user_prompt(task, fn_name, snippet, schema_str)
+        if user_prompt is None:
+            continue
+
+        in_tokens = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(user_prompt)
+        if stats.estimated_total_tokens + in_tokens > token_budget:
+            stats.budget_exceeded = True
+            break
+
+        stats.prompts_sent += 1
+        stats.estimated_input_tokens += in_tokens
+        try:
+            raw_resp = complete(SYSTEM_PROMPT, user_prompt)
+        except Exception:
+            stats.errors += 1
+            continue
+        if not isinstance(raw_resp, str):
+            stats.errors += 1
+            continue
+        stats.estimated_output_tokens += estimate_tokens(raw_resp)
+
+        parsed = _parse_json_array(raw_resp)
+        if not parsed:
+            continue
+
+        if task.kind == "db_access" and task.unresolved is not None:
+            added = _apply_db_items(
+                parsed, task.file, task.line, fn_name, allowed, report, existing_db
+            )
+            if added > 0:
+                stats.resolved_db += added
+                resolved_unresolved.add(
+                    (
+                        task.unresolved.file,
+                        task.unresolved.line,
+                        task.unresolved.kind,
+                        task.unresolved.reason,
+                    )
+                )
+        elif task.kind == "log_write" and task.unresolved is not None:
+            if _apply_log_write(
+                parsed, task.file, task.line, fn_name, allowed, report, existing_log_locs
+            ):
+                stats.resolved_logs += 1
+                resolved_unresolved.add(
+                    (
+                        task.unresolved.file,
+                        task.unresolved.line,
+                        task.unresolved.kind,
+                        task.unresolved.reason,
+                    )
+                )
+        elif task.kind == "log_lineage" and task.log_write is not None:
+            stats.enriched_log_fields += _enrich_log_lineage(
+                parsed, task.log_write, allowed, report
+            )
+
+    if resolved_unresolved:
+        report.unresolved = [
+            u
+            for u in report.unresolved
+            if (u.file, u.line, u.kind, u.reason) not in resolved_unresolved
+        ]
+
+    return stats
 
 
 def load_complete_fn_hook(hook_spec: str | None = None) -> CompleteFn | None:
@@ -65,108 +147,64 @@ def load_complete_fn_hook(hook_spec: str | None = None) -> CompleteFn | None:
     return obj  # type: ignore[no-any-return]
 
 
-class _SnippetCutter:
-    def __init__(self, root: Path) -> None:
-        self._root = root
-        self._parser = Parser(PY_LANGUAGE)
-        self._cache: dict[str, tuple[bytes, Tree | None, list[str]]] = {}
+def estimate_tokens(text: str) -> int:
+    """Estimate token count using ~4 characters per token."""
+    return len(text) // 4
 
-    def _load(self, rel_path: str) -> tuple[bytes, Tree | None, list[str]]:
-        if rel_path in self._cache:
-            return self._cache[rel_path]
-        abs_path = self._root / rel_path
-        try:
-            src = abs_path.read_bytes()
-        except OSError:
-            entry: tuple[bytes, Tree | None, list[str]] = (b"", None, [])
-            self._cache[rel_path] = entry
-            return entry
-        lines = src.decode("utf-8", errors="ignore").splitlines()
-        tree = self._parser.parse(src) if abs_path.suffix == ".py" else None
-        entry = (src, tree, lines)
-        self._cache[rel_path] = entry
-        return entry
 
-    def cut(self, rel_path: str, target_line: int) -> tuple[str, str]:
-        """Return (enclosing_function_name, numbered_snippet_within_budget)."""
-        src, tree, lines = self._load(rel_path)
-        if not lines:
-            return "<module>", ""
+@dataclass(frozen=True)
+class _Task:
+    file: str
+    line: int
+    kind: str  # "db_access" | "log_write" | "log_lineage"
+    unresolved: UnresolvedItem | None = None
+    log_write: LogWrite | None = None
 
-        if tree is None:
-            half = MAX_SNIPPET_LINES // 2
-            start = max(1, target_line - half)
-            end = min(len(lines), start + MAX_SNIPPET_LINES - 1)
-            return "<module>", self._format_lines(lines, [(start, end)])
 
-        import_ranges: list[tuple[int, int]] = []
-        import_count = 0
-        for child in tree.root_node.named_children:
-            if child.type in ("import_statement", "import_from_statement"):
-                s_ln = child.start_point[0] + 1
-                e_ln = child.end_point[0] + 1
-                span = e_ln - s_ln + 1
-                if import_count + span > MAX_IMPORT_LINES:
-                    break
-                import_ranges.append((s_ln, e_ln))
-                import_count += span
+def _collect_tasks(report: CodeFactsReport, scope_files: set[str]) -> list[_Task]:
+    tasks: list[_Task] = []
+    for item in report.unresolved:
+        if item.file in scope_files and item.kind in ("db_access", "log_write"):
+            tasks.append(_Task(file=item.file, line=item.line, kind=item.kind, unresolved=item))
+    for lw in report.log_writes:
+        if lw.file in scope_files and any(not f.from_ for f in lw.fields):
+            tasks.append(_Task(file=lw.file, line=lw.line, kind="log_lineage", log_write=lw))
+    tasks.sort(key=lambda t: (t.file, t.line, t.kind))
+    return tasks
 
-        fn_node = self._find_enclosing_function(tree.root_node, target_line - 1)
-        if fn_node is not None:
-            fn_name = enclosing_function(fn_node.child_by_field_name("body") or fn_node, src)
-            outer = (
-                fn_node.parent
-                if fn_node.parent is not None and fn_node.parent.type == "decorated_definition"
-                else fn_node
-            )
-            fn_start = outer.start_point[0] + 1
-            fn_end = outer.end_point[0] + 1
-        else:
-            fn_name = "<module>"
-            fn_start = max(1, target_line - 40)
-            fn_end = min(len(lines), target_line + 40)
 
-        remaining = max(20, MAX_SNIPPET_LINES - import_count)
-        if fn_end - fn_start + 1 > remaining:
-            half = remaining // 2
-            fn_start = max(fn_start, target_line - half)
-            fn_end = min(fn_end, fn_start + remaining - 1)
-
-        ranges = self._merge_ranges(import_ranges + [(fn_start, fn_end)])
-        return fn_name, self._format_lines(lines, ranges)
-
-    @staticmethod
-    def _find_enclosing_function(root: Node, zero_line: int) -> Node | None:
-        best: Node | None = None
-        for node in walk(root):
-            if node.type == "function_definition":
-                if node.start_point[0] <= zero_line <= node.end_point[0]:
-                    best = node
-        return best
-
-    @staticmethod
-    def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        if not ranges:
-            return []
-        ordered = sorted(ranges)
-        merged: list[tuple[int, int]] = [ordered[0]]
-        for start, end in ordered[1:]:
-            prev_s, prev_e = merged[-1]
-            if start <= prev_e + 1:
-                merged[-1] = (prev_s, max(prev_e, end))
-            else:
-                merged.append((start, end))
-        return merged
-
-    @staticmethod
-    def _format_lines(lines: list[str], ranges: list[tuple[int, int]]) -> str:
-        out: list[str] = []
-        for idx, (start, end) in enumerate(ranges):
-            if idx > 0:
-                out.append("...")
-            for ln in range(max(1, start), min(len(lines), end) + 1):
-                out.append(f"{ln}: {lines[ln - 1]}")
-        return "\n".join(out)
+def _build_user_prompt(task: _Task, fn_name: str, snippet: str, schema_str: str) -> str | None:
+    if task.kind == "db_access" and task.unresolved is not None:
+        return DB_RESOLVE_PROMPT.format(
+            file=task.file,
+            line=task.line,
+            function=fn_name,
+            reason=task.unresolved.reason,
+            schema=schema_str,
+            snippet=snippet,
+        )
+    if task.kind == "log_write" and task.unresolved is not None:
+        return LOG_LINEAGE_PROMPT.format(
+            file=task.file,
+            line=task.line,
+            function=fn_name,
+            task_detail=task.unresolved.reason,
+            existing_fields="[]",
+            schema=schema_str,
+            snippet=snippet,
+        )
+    if task.kind == "log_lineage" and task.log_write is not None:
+        missing = [f.name for f in task.log_write.fields if not f.from_]
+        return LOG_LINEAGE_PROMPT.format(
+            file=task.file,
+            line=task.line,
+            function=task.log_write.function,
+            task_detail="Infer table.column lineage for existing log fields",
+            existing_fields=json.dumps(missing),
+            schema=schema_str,
+            snippet=snippet,
+        )
+    return None
 
 
 def _build_allowed_schema(ctx: AnalyzerContext) -> dict[str, set[str]]:
@@ -175,36 +213,7 @@ def _build_allowed_schema(ctx: AnalyzerContext) -> dict[str, set[str]]:
     return {tbl: set(cols) for tbl, cols in ctx.table_schemas.items()}
 
 
-def _resolve_table_name(raw_table: str, allowed: dict[str, set[str]]) -> str | None:
-    if not raw_table:
-        return None
-    if raw_table in allowed:
-        return raw_table
-    bare = raw_table.split(".")[-1]
-    matches = [t for t in allowed if t.split(".")[-1] == bare]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def _resolve_column_lineage(raw_from: str, allowed: dict[str, set[str]]) -> str:
-    if not raw_from or "." not in raw_from:
-        return ""
-    raw_table, col = raw_from.rsplit(".", 1)
-    if not col:
-        return ""
-    resolved_table = _resolve_table_name(raw_table, allowed)
-    if resolved_table is None:
-        return ""
-    cols = allowed[resolved_table]
-    if cols and col not in cols:
-        return ""
-    return f"{resolved_table}.{col}"
-
-
-def _format_relevant_schema(
-    allowed: dict[str, set[str]], rel_path: str, snippet: str
-) -> str:
+def _format_relevant_schema(allowed: dict[str, set[str]], rel_path: str, snippet: str) -> str:
     if not allowed:
         return "(no schema available)"
     tokens = {tok.lower() for tok in _IDENT_RE.findall(rel_path + " " + snippet)}
@@ -223,6 +232,36 @@ def _format_relevant_schema(
         cols = sorted(allowed[tbl])
         lines.append(f"{tbl}({', '.join(cols)})" if cols else tbl)
     return "\n".join(lines)
+
+
+def _resolve_table_name(raw_table: str, allowed: dict[str, set[str]]) -> str | None:
+    cleaned = raw_table.strip()
+    if not cleaned:
+        return None
+    if cleaned in allowed:
+        return cleaned
+    bare = cleaned.split(".")[-1]
+    matches = [t for t in allowed if t.split(".")[-1] == bare]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _resolve_column_lineage(raw_from: str, allowed: dict[str, set[str]]) -> str:
+    cleaned = raw_from.strip()
+    if not cleaned or "." not in cleaned:
+        return ""
+    raw_table, col = cleaned.rsplit(".", 1)
+    col = col.strip()
+    if not col:
+        return ""
+    resolved_table = _resolve_table_name(raw_table, allowed)
+    if resolved_table is None:
+        return ""
+    cols = allowed[resolved_table]
+    if cols and col not in cols:
+        return ""
+    return f"{resolved_table}.{col}"
 
 
 def _parse_json_array(raw_text: str) -> list[dict[str, Any]]:
@@ -248,6 +287,18 @@ def _parse_json_array(raw_text: str) -> list[dict[str, Any]]:
     return [item for item in parsed if isinstance(item, dict)]
 
 
+def _valid_columns(raw: object, known_cols: set[str]) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            col = item.strip()
+            if col and (not known_cols or col in known_cols):
+                out.append(col)
+    return out
+
+
 def _apply_db_items(
     items: list[dict[str, Any]],
     rel_path: str,
@@ -270,17 +321,14 @@ def _apply_db_items(
         if key in existing_keys:
             continue
         known_cols = allowed[table]
-        filter_cols = [
-            c
-            for c in item.get("filter_columns", [])
-            if isinstance(c, str) and (not known_cols or c in known_cols)
-        ]
-        join_cols = [
-            c
-            for c in item.get("join_columns", [])
-            if isinstance(c, str) and (not known_cols or c in known_cols)
-        ]
-        conditions = [c for c in item.get("conditions", []) if isinstance(c, str) and c]
+        filter_cols = _valid_columns(item.get("filter_columns"), known_cols)
+        join_cols = _valid_columns(item.get("join_columns"), known_cols)
+        raw_conds = item.get("conditions")
+        conditions = (
+            [c.strip() for c in raw_conds if isinstance(c, str) and c.strip()]
+            if isinstance(raw_conds, list)
+            else []
+        )
         report.db_accesses.append(
             DbAccess(
                 file=rel_path,
@@ -314,11 +362,11 @@ def _apply_log_write(
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
-        if isinstance(name, str) and name:
+        if isinstance(name, str) and name.strip():
             lineage = (
                 _resolve_column_lineage(raw_from, allowed) if isinstance(raw_from, str) else ""
             )
-            new_fields.append(LogField(name=name, from_=lineage))
+            new_fields.append(LogField(name=name.strip(), from_=lineage))
     if not new_fields:
         return False
     report.log_writes.append(
@@ -338,10 +386,10 @@ def _enrich_log_lineage(
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
-        if isinstance(name, str) and isinstance(raw_from, str) and raw_from:
+        if isinstance(name, str) and name.strip() and isinstance(raw_from, str) and raw_from:
             resolved = _resolve_column_lineage(raw_from, allowed)
             if resolved:
-                lineage_map[name] = resolved
+                lineage_map[name.strip()] = resolved
     if not lineage_map:
         return 0
     enriched = 0
@@ -352,6 +400,8 @@ def _enrich_log_lineage(
             enriched += 1
         else:
             updated_fields.append(f)
+    if enriched == 0:
+        return 0
     idx = report.log_writes.index(log_write)
     report.log_writes[idx] = LogWrite(
         file=log_write.file,
@@ -361,116 +411,3 @@ def _enrich_log_lineage(
         found_by=log_write.found_by,
     )
     return enriched
-
-
-def resolve_with_llm(
-    report: CodeFactsReport,
-    ctx: AnalyzerContext,
-    complete: CompleteFn,
-    *,
-    changed_files: set[str] | None = None,
-    token_budget: int = DEFAULT_TOKEN_BUDGET,
-) -> LlmStats:
-    """Resolve db_access/log_write unresolved items and missing log_write lineage via LLM."""
-    stats = LlmStats()
-    scope_files = set(report.files) if changed_files is None else changed_files
-    allowed = _build_allowed_schema(ctx)
-    cutter = _SnippetCutter(ctx.root)
-
-    existing_db = {(d.file, d.line, d.op, d.table) for d in report.db_accesses}
-    existing_log_locs = {(lw.file, lw.line) for lw in report.log_writes}
-
-    tasks: list[tuple[str, int, str, UnresolvedItem | None, LogWrite | None]] = []
-    for item in report.unresolved:
-        if item.file in scope_files and item.kind in ("db_access", "log_write"):
-            tasks.append((item.file, item.line, item.kind, item, None))
-    for lw in report.log_writes:
-        if lw.file in scope_files and any(not f.from_ for f in lw.fields):
-            tasks.append((lw.file, lw.line, "log_lineage", None, lw))
-    tasks.sort(key=lambda t: (t[0], t[1], t[2]))
-
-    resolved_unresolved: set[tuple[str, int, str, str]] = set()
-
-    for rel_path, line, task_kind, unres_item, log_write in tasks:
-        fn_name, snippet = cutter.cut(rel_path, line)
-        schema_str = _format_relevant_schema(allowed, rel_path, snippet)
-
-        if task_kind == "db_access" and unres_item is not None:
-            user_prompt = DB_RESOLVE_PROMPT.format(
-                file=rel_path,
-                line=line,
-                function=fn_name,
-                reason=unres_item.reason,
-                schema=schema_str,
-                snippet=snippet,
-            )
-        elif task_kind == "log_write" and unres_item is not None:
-            user_prompt = LOG_LINEAGE_PROMPT.format(
-                file=rel_path,
-                line=line,
-                function=fn_name,
-                task_detail=unres_item.reason,
-                existing_fields="[]",
-                schema=schema_str,
-                snippet=snippet,
-            )
-        elif task_kind == "log_lineage" and log_write is not None:
-            missing = [f.name for f in log_write.fields if not f.from_]
-            user_prompt = LOG_LINEAGE_PROMPT.format(
-                file=rel_path,
-                line=line,
-                function=log_write.function,
-                task_detail="Infer table.column lineage for existing log fields",
-                existing_fields=json.dumps(missing),
-                schema=schema_str,
-                snippet=snippet,
-            )
-        else:
-            continue
-
-        in_tokens = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(user_prompt)
-        if stats.estimated_total_tokens + in_tokens > token_budget:
-            stats.budget_exceeded = True
-            break
-
-        stats.prompts_sent += 1
-        stats.estimated_input_tokens += in_tokens
-        try:
-            raw_resp = complete(SYSTEM_PROMPT, user_prompt)
-        except Exception:
-            stats.errors += 1
-            continue
-        stats.estimated_output_tokens += estimate_tokens(raw_resp)
-
-        parsed = _parse_json_array(raw_resp)
-        if not parsed:
-            continue
-
-        if task_kind == "db_access" and unres_item is not None:
-            added = _apply_db_items(
-                parsed, rel_path, line, fn_name, allowed, report, existing_db
-            )
-            if added > 0:
-                stats.resolved_db += added
-                resolved_unresolved.add(
-                    (unres_item.file, unres_item.line, unres_item.kind, unres_item.reason)
-                )
-        elif task_kind == "log_write" and unres_item is not None:
-            if _apply_log_write(
-                parsed, rel_path, line, fn_name, allowed, report, existing_log_locs
-            ):
-                stats.resolved_logs += 1
-                resolved_unresolved.add(
-                    (unres_item.file, unres_item.line, unres_item.kind, unres_item.reason)
-                )
-        elif task_kind == "log_lineage" and log_write is not None:
-            stats.enriched_log_fields += _enrich_log_lineage(parsed, log_write, allowed, report)
-
-    if resolved_unresolved:
-        report.unresolved = [
-            u
-            for u in report.unresolved
-            if (u.file, u.line, u.kind, u.reason) not in resolved_unresolved
-        ]
-
-    return stats

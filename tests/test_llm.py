@@ -379,3 +379,73 @@ def test_score_stability_levels() -> None:
     assert score_stability(r1, make_report(cols20)) == 1.0
     assert score_stability(r1, make_report(cols20[:19])) == pytest.approx(0.95)
     assert score_stability(r1, make_report(cols20[:18])) == pytest.approx(0.90)
+
+
+def test_resolve_db_handles_null_and_non_list_fields(tmp_path: Path) -> None:
+    (tmp_path / "svc.py").write_text(
+        "def load_orders(sql):\n    return db.execute(sql)\n", encoding="utf-8"
+    )
+    ctx = AnalyzerContext(root=tmp_path, tables=["public.orders"])
+    report = CodeFactsReport(
+        analyzer_version="v1",
+        files={"svc.py": "sha256:1"},
+        unresolved=[
+            UnresolvedItem(file="svc.py", line=2, kind="db_access", reason="dynamic sql")
+        ],
+    )
+
+    def null_fields_llm(system: str, user: str) -> str:
+        return json.dumps(
+            [
+                {
+                    "op": "read",
+                    "table": " public.orders ",
+                    "filter_columns": None,
+                    "join_columns": "id",
+                    "conditions": [None, "", " status = 'open' "],
+                }
+            ]
+        )
+
+    stats = resolve_with_llm(report, ctx, null_fields_llm)
+    assert stats.resolved_db == 1
+    assert report.unresolved == []
+    assert len(report.db_accesses) == 1
+    assert report.db_accesses[0].table == "public.orders"
+    assert report.db_accesses[0].filter_columns == []
+    assert report.db_accesses[0].join_columns == []
+    assert report.db_accesses[0].conditions == ["status = 'open'"]
+
+
+def test_llm_non_string_response_marks_report_incomplete(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "svc.py").write_text(
+        "from django.db import connection\n"
+        "def run(sql: str) -> None:\n"
+        "    with connection.cursor() as cur:\n"
+        "        cur.execute(sql)\n",
+        encoding="utf-8",
+    )
+
+    def none_llm(system: str, user: str) -> str:
+        return None  # type: ignore[return-value]
+
+    report = extract_repo(repo, llm_complete=none_llm)
+    assert report.complete is False
+    assert len(report.unresolved) == 1
+
+
+def test_snippet_cutter_preserves_full_budget_near_function_end(tmp_path: Path) -> None:
+    body_lines = "\n".join(f"    x_{i} = {i}" for i in range(160))
+    (tmp_path / "big.py").write_text(
+        f"import os\n\ndef big_fn():\n{body_lines}\n    return x_159\n",
+        encoding="utf-8",
+    )
+    cutter = _SnippetCutter(tmp_path)
+    fn_name, snippet = cutter.cut("big.py", 164)
+    assert fn_name == "big_fn"
+    assert "164:" in snippet
+    # Should keep full remaining budget (119 body lines + 1 import line) rather than half window.
+    assert "46:" in snippet
+    assert len(snippet.splitlines()) <= 122

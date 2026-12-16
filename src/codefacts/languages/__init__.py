@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from codefacts.config_files import ConfigFileAnalyzer
+from codefacts.languages.config_files import ConfigFileAnalyzer
 from codefacts.languages.python import PythonAnalyzer
 from codefacts.registry import register_analyzer
 

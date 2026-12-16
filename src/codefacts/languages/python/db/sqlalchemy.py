@@ -24,7 +24,7 @@ from codefacts.schema import DbAccess, UnresolvedItem
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class _SaCallCtx:
     rel_path: str
     line: int
@@ -37,6 +37,32 @@ class _SaCallCtx:
     ctx: AnalyzerContext
     accesses: list[DbAccess]
     unresolved: list[UnresolvedItem]
+
+    def __init__(
+        self,
+        rel_path: str,
+        line: int,
+        fn: str,
+        src: bytes,
+        scope: FunctionScope,
+        imap: ImportMap,
+        consts: Mapping[str, str],
+        index: RepoIndex,
+        ctx: AnalyzerContext,
+        accesses: list[DbAccess],
+        unresolved: list[UnresolvedItem],
+    ) -> None:
+        object.__setattr__(self, "rel_path", rel_path)
+        object.__setattr__(self, "line", line)
+        object.__setattr__(self, "fn", fn)
+        object.__setattr__(self, "src", src)
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "imap", imap)
+        object.__setattr__(self, "consts", consts)
+        object.__setattr__(self, "index", index)
+        object.__setattr__(self, "ctx", ctx)
+        object.__setattr__(self, "accesses", accesses)
+        object.__setattr__(self, "unresolved", unresolved)
 
 
 def is_sqlalchemy_session_var(
@@ -105,8 +131,10 @@ def _resolve_sa_expr_model(
 
 
 def _resolve_sa_collection_model(
-    expr: Node, src: bytes, scope: FunctionScope, index: RepoIndex
+    expr: Node, src: bytes, scope: FunctionScope, index: RepoIndex, depth: int = 0
 ) -> SqlAlchemyModelInfo | None:
+    if depth > 5:
+        return None
     if expr.type in ("list_comprehension", "list", "tuple") and expr.named_children:
         for child in walk(expr.named_children[0]):
             if child.type == "call":
@@ -118,7 +146,7 @@ def _resolve_sa_collection_model(
         if var_name in scope.param_types and scope.param_types[var_name] in index.sa_models:
             return index.sa_models[scope.param_types[var_name]]
         for rhs in scope.var_exprs.get(var_name, []):
-            resolved = _resolve_sa_collection_model(rhs, src, scope, index)
+            resolved = _resolve_sa_collection_model(rhs, src, scope, index, depth + 1)
             if resolved is not None:
                 return resolved
         guessed = snake_to_model(var_name, index.sa_models)

@@ -47,6 +47,8 @@ def register_builtin_analyzers() -> None:
     register_analyzer(GoAnalyzer)
 ```
 
+To enable tree-sitter function-level snippet cutting for `--llm` on a new language, also register a `SnippetLanguageSpec` via `register_snippet_language(...)` (`src/codefacts/llm/snippets.py`).
+
 ## Plugging in an LLM provider
 
 `codefacts` never hard-codes an LLM provider or makes direct network calls. Supply a `CompleteFn` (`Callable[[str, str], str]`) either via Python or via `CODEFACTS_LLM_HOOK`:

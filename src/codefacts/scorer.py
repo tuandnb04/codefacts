@@ -9,13 +9,152 @@ from codefacts.schema import CodeFactsReport
 
 _PLACEHOLDER_RE = re.compile(r"\{[^}]+}")
 
+_KIND_TO_UNRESOLVED = {
+    "db_accesses": "db_access",
+    "config_reads": "config_read",
+    "outbound_calls": "outbound_call",
+    "log_writes": "log_write",
+}
 
-def _norm_path(path: str) -> str:
-    return path.split("?", 1)[0].rstrip("/")
+_FACT_SPECS = (
+    ("db_accesses", "db_accesses"),
+    ("config_reads", "config_reads"),
+    ("outbound_calls", "outbound_calls"),
+    ("outbound_target", "outbound_calls"),
+    ("log_writes", "log_writes"),
+    ("log_formats", "log_formats"),
+)
+
+_SILENT_MISS_KINDS = ("db_accesses", "config_reads", "outbound_calls", "log_writes")
 
 
-def _norm_path_placeholders(path: str) -> str:
-    return _PLACEHOLDER_RE.sub("{}", _norm_path(path))
+def score_reports(
+    facts_data: dict[str, Any], truth_data: dict[str, Any]
+) -> dict[str, dict[str, float | int]]:
+    """Score extracted facts against ground-truth JSON per sections 6.2 & 6.3."""
+    results, matched = _score_fact_kinds(facts_data, truth_data)
+    results["table_coverage"] = _score_table_coverage(facts_data, truth_data, matched)
+    results["filter_columns"] = _score_filter_columns(facts_data, truth_data)
+    results["silent_miss"] = _score_silent_miss(
+        truth_data, facts_data.get("unresolved", []), matched
+    )
+    return results
+
+
+def score_stability(
+    report1: CodeFactsReport | dict[str, Any],
+    report2: CodeFactsReport | dict[str, Any],
+) -> float:
+    """Compute Jaccard similarity of (table, column) pairs between two reports."""
+    d1 = report1.to_dict() if isinstance(report1, CodeFactsReport) else report1
+    d2 = report2.to_dict() if isinstance(report2, CodeFactsReport) else report2
+    s1 = _extract_table_columns(d1)
+    s2 = _extract_table_columns(d2)
+    if not s1 and not s2:
+        return 1.0
+    return len(s1 & s2) / len(s1 | s2)
+
+
+def _score_fact_kinds(
+    facts_data: dict[str, Any], truth_data: dict[str, Any]
+) -> tuple[dict[str, dict[str, float | int]], dict[str, set[int]]]:
+    results: dict[str, dict[str, float | int]] = {}
+    matched_golds_by_kind: dict[str, set[int]] = {}
+    for out_key, data_key in _FACT_SPECS:
+        preds: list[dict[str, Any]] = facts_data.get(data_key, [])
+        golds: list[dict[str, Any]] = truth_data.get(data_key, [])
+        matched_g: set[int] = set()
+        tp = 0
+        for p in preds:
+            for idx, g in enumerate(golds):
+                if idx not in matched_g and _match_fact(out_key, p, g):
+                    matched_g.add(idx)
+                    tp += 1
+                    break
+        matched_golds_by_kind[out_key] = matched_g
+        prec = tp / len(preds) if preds else (1.0 if not golds else 0.0)
+        rec = tp / len(golds) if golds else 1.0
+        results[out_key] = {
+            "tp": tp,
+            "pred": len(preds),
+            "gold": len(golds),
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+        }
+    return results, matched_golds_by_kind
+
+
+def _score_table_coverage(
+    facts_data: dict[str, Any],
+    truth_data: dict[str, Any],
+    matched_golds_by_kind: dict[str, set[int]],
+) -> dict[str, float | int]:
+    gold_tables = {
+        str(x.get("table", "")) for x in truth_data.get("db_accesses", []) if x.get("table")
+    }
+    pred_tables = {
+        str(x.get("table", "")) for x in facts_data.get("db_accesses", []) if x.get("table")
+    }
+    covered_tables = {
+        str(truth_data["db_accesses"][idx].get("table", ""))
+        for idx in matched_golds_by_kind.get("db_accesses", set())
+    }
+    return {
+        "covered": len(covered_tables),
+        "overlap": len(gold_tables & pred_tables),
+        "pred_tables": len(pred_tables),
+        "gold_tables": len(gold_tables),
+        "coverage": round(len(covered_tables) / len(gold_tables), 4) if gold_tables else 1.0,
+    }
+
+
+def _score_filter_columns(
+    facts_data: dict[str, Any], truth_data: dict[str, Any]
+) -> dict[str, float | int]:
+    db_preds: list[dict[str, Any]] = facts_data.get("db_accesses", [])
+    db_golds: list[dict[str, Any]] = truth_data.get("db_accesses", [])
+    fc_tp = 0
+    fc_pred = 0
+    fc_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
+    fc_matched_g: set[int] = set()
+    for p in db_preds:
+        p_fc = set(p.get("filter_columns", []))
+        if not p_fc:
+            continue
+        fc_pred += len(p_fc)
+        for idx, g in enumerate(db_golds):
+            if idx not in fc_matched_g and _match_fact("db_accesses", p, g):
+                fc_matched_g.add(idx)
+                fc_tp += len(p_fc & set(g.get("filter_columns", [])))
+                break
+    return {
+        "tp": fc_tp,
+        "pred": fc_pred,
+        "gold": fc_gold,
+        "precision": round(fc_tp / fc_pred, 4) if fc_pred else 1.0,
+        "recall": round(fc_tp / fc_gold, 4) if fc_gold else 1.0,
+    }
+
+
+def _score_silent_miss(
+    truth_data: dict[str, Any],
+    unresolved: list[dict[str, Any]],
+    matched_golds_by_kind: dict[str, set[int]],
+) -> dict[str, float | int]:
+    total_gold = 0
+    total_silent = 0
+    for kind in _SILENT_MISS_KINDS:
+        golds = truth_data.get(kind, [])
+        matched = matched_golds_by_kind.get(kind, set())
+        total_gold += len(golds)
+        for idx, g in enumerate(golds):
+            if idx not in matched and not _has_unresolved(kind, g, unresolved):
+                total_silent += 1
+    return {
+        "missed": total_silent,
+        "gold": total_gold,
+        "rate": round(total_silent / total_gold, 4) if total_gold else 0.0,
+    }
 
 
 def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
@@ -56,14 +195,6 @@ def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
     return False
 
 
-_KIND_TO_UNRESOLVED = {
-    "db_accesses": "db_access",
-    "config_reads": "config_read",
-    "outbound_calls": "outbound_call",
-    "log_writes": "log_write",
-}
-
-
 def _has_unresolved(kind: str, gold: dict[str, Any], unresolved: list[dict[str, Any]]) -> bool:
     g_file = gold.get("file")
     g_line = int(gold.get("line", 0))
@@ -76,104 +207,12 @@ def _has_unresolved(kind: str, gold: dict[str, Any], unresolved: list[dict[str, 
     )
 
 
-def score_reports(
-    facts_data: dict[str, Any], truth_data: dict[str, Any]
-) -> dict[str, dict[str, float | int]]:
-    """Score extracted facts against ground-truth JSON per sections 6.2 & 6.3."""
-    results: dict[str, dict[str, float | int]] = {}
-    specs = (
-        ("db_accesses", "db_accesses"),
-        ("config_reads", "config_reads"),
-        ("outbound_calls", "outbound_calls"),
-        ("outbound_target", "outbound_calls"),
-        ("log_writes", "log_writes"),
-        ("log_formats", "log_formats"),
-    )
-    matched_golds_by_kind: dict[str, set[int]] = {}
-    for out_key, data_key in specs:
-        preds: list[dict[str, Any]] = facts_data.get(data_key, [])
-        golds: list[dict[str, Any]] = truth_data.get(data_key, [])
-        matched_g: set[int] = set()
-        tp = 0
-        for p in preds:
-            for idx, g in enumerate(golds):
-                if idx not in matched_g and _match_fact(out_key, p, g):
-                    matched_g.add(idx)
-                    tp += 1
-                    break
-        matched_golds_by_kind[out_key] = matched_g
-        prec = tp / len(preds) if preds else (1.0 if not golds else 0.0)
-        rec = tp / len(golds) if golds else 1.0
-        results[out_key] = {
-            "tp": tp,
-            "pred": len(preds),
-            "gold": len(golds),
-            "precision": round(prec, 4),
-            "recall": round(rec, 4),
-        }
+def _norm_path(path: str) -> str:
+    return path.split("?", 1)[0].rstrip("/")
 
-    # Table coverage
-    gold_tables = {
-        str(x.get("table", "")) for x in truth_data.get("db_accesses", []) if x.get("table")
-    }
-    pred_tables = {
-        str(x.get("table", "")) for x in facts_data.get("db_accesses", []) if x.get("table")
-    }
-    covered_tables = {
-        str(truth_data["db_accesses"][idx].get("table", ""))
-        for idx in matched_golds_by_kind.get("db_accesses", set())
-    }
-    results["table_coverage"] = {
-        "covered": len(covered_tables),
-        "overlap": len(gold_tables & pred_tables),
-        "pred_tables": len(pred_tables),
-        "gold_tables": len(gold_tables),
-        "coverage": round(len(covered_tables) / len(gold_tables), 4) if gold_tables else 1.0,
-    }
 
-    # filter_columns precision & recall across matched db_accesses
-    db_preds: list[dict[str, Any]] = facts_data.get("db_accesses", [])
-    db_golds: list[dict[str, Any]] = truth_data.get("db_accesses", [])
-    fc_tp = 0
-    fc_pred = 0
-    fc_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
-    fc_matched_g: set[int] = set()
-    for p in db_preds:
-        p_fc = set(p.get("filter_columns", []))
-        if not p_fc:
-            continue
-        fc_pred += len(p_fc)
-        for idx, g in enumerate(db_golds):
-            if idx not in fc_matched_g and _match_fact("db_accesses", p, g):
-                fc_matched_g.add(idx)
-                fc_tp += len(p_fc & set(g.get("filter_columns", [])))
-                break
-    results["filter_columns"] = {
-        "tp": fc_tp,
-        "pred": fc_pred,
-        "gold": fc_gold,
-        "precision": round(fc_tp / fc_pred, 4) if fc_pred else 1.0,
-        "recall": round(fc_tp / fc_gold, 4) if fc_gold else 1.0,
-    }
-
-    # Silent miss rate across the 4 primary fact kinds
-    unres: list[dict[str, Any]] = facts_data.get("unresolved", [])
-    total_gold = 0
-    total_silent = 0
-    for kind in ("db_accesses", "config_reads", "outbound_calls", "log_writes"):
-        golds = truth_data.get(kind, [])
-        matched = matched_golds_by_kind.get(kind, set())
-        total_gold += len(golds)
-        for idx, g in enumerate(golds):
-            if idx not in matched and not _has_unresolved(kind, g, unres):
-                total_silent += 1
-    results["silent_miss"] = {
-        "missed": total_silent,
-        "gold": total_gold,
-        "rate": round(total_silent / total_gold, 4) if total_gold else 0.0,
-    }
-
-    return results
+def _norm_path_placeholders(path: str) -> str:
+    return _PLACEHOLDER_RE.sub("{}", _norm_path(path))
 
 
 def _extract_table_columns(report: dict[str, Any]) -> set[tuple[str, str]]:
@@ -202,17 +241,3 @@ def _extract_table_columns(report: dict[str, Any]) -> set[tuple[str, str]]:
                 if tbl and col:
                     pairs.add((tbl, col))
     return pairs
-
-
-def score_stability(
-    report1: CodeFactsReport | dict[str, Any],
-    report2: CodeFactsReport | dict[str, Any],
-) -> float:
-    """Compute Jaccard similarity of (table, column) pairs between two reports."""
-    d1 = report1.to_dict() if isinstance(report1, CodeFactsReport) else report1
-    d2 = report2.to_dict() if isinstance(report2, CodeFactsReport) else report2
-    s1 = _extract_table_columns(d1)
-    s2 = _extract_table_columns(d2)
-    if not s1 and not s2:
-        return 1.0
-    return len(s1 & s2) / len(s1 | s2)

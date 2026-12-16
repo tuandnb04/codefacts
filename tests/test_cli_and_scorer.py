@@ -50,3 +50,15 @@ def test_scorer_checks_unresolved_kind() -> None:
     }
     sc = score_reports(pred, gold)
     assert sc["silent_miss"]["missed"] == 1
+
+
+def test_scanner_handles_uppercase_yaml_suffix(tmp_path: Path) -> None:
+    (tmp_path / "LOGGING.YAML").write_text(
+        "version: 1\nformatters:\n  s:\n    format: '%(levelname)s %(message)s'\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "facts.json"
+    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert list(data["files"].keys()) == ["LOGGING.YAML"]
+    assert len(data["log_formats"]) == 1

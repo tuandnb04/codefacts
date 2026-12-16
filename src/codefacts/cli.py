@@ -15,6 +15,28 @@ from codefacts.scorer import score_reports
 
 __all__ = ["build_parser", "main", "score_reports"]
 
+_SCORE_KINDS = (
+    "db_accesses",
+    "config_reads",
+    "outbound_calls",
+    "outbound_target",
+    "log_writes",
+    "log_formats",
+    "filter_columns",
+)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch to the selected subcommand."""
+    args = build_parser().parse_args(argv)
+    if args.command == "version":
+        return _cmd_version()
+    if args.command == "extract":
+        return _cmd_extract(args)
+    if args.command == "score":
+        return _cmd_score(args)
+    return 1
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Configure CLI subcommands: extract, version, and score."""
@@ -36,65 +58,62 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def _cmd_version() -> int:
+    print(get_analyzer_version())
+    return 0
 
-    if args.command == "version":
-        print(get_analyzer_version())
-        return 0
 
-    if args.command == "extract":
-        llm_complete: CompleteFn | None = None
-        if args.llm:
-            try:
-                llm_complete = load_complete_fn_hook()
-            except (ImportError, AttributeError, TypeError, ValueError) as exc:
-                print(f"Error: failed to load CODEFACTS_LLM_HOOK: {exc}", file=sys.stderr)
-                return 2
-            if llm_complete is None:
-                print(
-                    "Error: --llm requires CODEFACTS_LLM_HOOK=module:callable.",
-                    file=sys.stderr,
-                )
-                return 2
-        report = extract_repo(
-            args.dir,
-            tables_path=args.tables,
-            previous_path=args.previous,
-            llm_complete=llm_complete,
-        )
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(report.to_json(), encoding="utf-8", newline="\n")
-        return 0
+def _cmd_extract(args: argparse.Namespace) -> int:
+    llm_complete: CompleteFn | None = None
+    if args.llm:
+        llm_complete = _load_llm_hook()
+        if llm_complete is None:
+            return 2
 
-    if args.command == "score":
-        facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
-        truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
-        scores = score_reports(facts_data, truth_data)
-        for kind in (
-            "db_accesses",
-            "config_reads",
-            "outbound_calls",
-            "outbound_target",
-            "log_writes",
-            "log_formats",
-            "filter_columns",
-        ):
-            s = scores[kind]
-            print(
-                f"{kind:16s} | TP={int(s['tp']):4d} pred={int(s['pred']):4d} "
-                f"gold={int(s['gold']):4d} | P={s['precision']:.1%} R={s['recall']:.1%}"
-            )
-        tc = scores["table_coverage"]
+    report = extract_repo(
+        args.dir,
+        tables_path=args.tables,
+        previous_path=args.previous,
+        llm_complete=llm_complete,
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(report.to_json(), encoding="utf-8", newline="\n")
+    return 0
+
+
+def _load_llm_hook() -> CompleteFn | None:
+    try:
+        llm_complete = load_complete_fn_hook()
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        print(f"Error: failed to load CODEFACTS_LLM_HOOK: {exc}", file=sys.stderr)
+        return None
+    if llm_complete is None:
         print(
-            f"{'table_coverage':16s} | covered={int(tc['covered']):3d}/{int(tc['gold_tables']):3d} "
-            f"overlap={int(tc['overlap']):3d} | cov={tc['coverage']:.1%}"
+            "Error: --llm requires CODEFACTS_LLM_HOOK=module:callable.",
+            file=sys.stderr,
         )
-        sm = scores["silent_miss"]
-        print(
-            f"{'silent_miss':16s} | missed={int(sm['missed']):4d}/{int(sm['gold']):4d} "
-            f"| rate={sm['rate']:.1%}"
-        )
-        return 0
+        return None
+    return llm_complete
 
-    return 1
+
+def _cmd_score(args: argparse.Namespace) -> int:
+    facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
+    truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
+    scores = score_reports(facts_data, truth_data)
+    for kind in _SCORE_KINDS:
+        s = scores[kind]
+        print(
+            f"{kind:16s} | TP={int(s['tp']):4d} pred={int(s['pred']):4d} "
+            f"gold={int(s['gold']):4d} | P={s['precision']:.1%} R={s['recall']:.1%}"
+        )
+    tc = scores["table_coverage"]
+    print(
+        f"{'table_coverage':16s} | covered={int(tc['covered']):3d}/{int(tc['gold_tables']):3d} "
+        f"overlap={int(tc['overlap']):3d} | cov={tc['coverage']:.1%}"
+    )
+    sm = scores["silent_miss"]
+    print(
+        f"{'silent_miss':16s} | missed={int(sm['missed']):4d}/{int(sm['gold']):4d} "
+        f"| rate={sm['rate']:.1%}"
+    )
+    return 0

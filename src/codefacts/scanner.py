@@ -58,7 +58,7 @@ def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tup
         base = Path(dirpath)
         for filename in filenames:
             path = base / filename
-            if path.suffix not in exts:
+            if path.suffix.lower() not in exts:
                 continue
             if should_skip(path, root):
                 continue
