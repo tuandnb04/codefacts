@@ -265,7 +265,7 @@ def index_class_http_wrappers(
     _index_direct_class_wrappers(raw_classes, idx)
     if not idx.class_http_wrappers_by_file:
         return
-    # Each pass only adds previously unindexed methods, so fixed-point closure always terminates.
+    # terminates because each pass can only insert previously unseen methods
     while True:
         added = False
         for rel_path, cls_node, src, _bases in raw_classes:

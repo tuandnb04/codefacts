@@ -40,6 +40,12 @@ def test_rules_blob_excludes_prompts() -> None:
     assert b"llm/prompts.py" not in _load_rules_blob()
 
 
+@pytest.mark.parametrize("spec", ["not_a_valid_spec", "tests.test_llm:__name__"])
+def test_load_complete_fn_hook_invalid(spec: str) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        load_complete_fn_hook(spec)
+
+
 def test_load_complete_fn_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODEFACTS_LLM_HOOK", raising=False)
     assert load_complete_fn_hook() is None
@@ -47,12 +53,6 @@ def test_load_complete_fn_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     fn = load_complete_fn_hook("tests.test_llm:fake_cli_hook")
     assert fn is not None
     assert fn("sys", "usr") == "[]"
-
-    with pytest.raises(ValueError):
-        load_complete_fn_hook("not_a_valid_spec")
-
-    with pytest.raises(TypeError):
-        load_complete_fn_hook("tests.test_llm:__name__")
 
 
 def test_snippet_cutter_caps_long_function(tmp_path: Path) -> None:
@@ -246,7 +246,7 @@ def test_extract_repo_with_llm_and_prompt_version(tmp_path: Path) -> None:
     assert any(lw.found_by == "llm" for lw in with_llm.log_writes)
 
 
-def test_llm_with_previous_only_calls_changed_file(tmp_path: Path) -> None:
+def test_llm_previous_skips_unchanged(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "models.py").write_text(
@@ -381,7 +381,7 @@ def test_score_stability_levels() -> None:
     assert score_stability(r1, make_report(cols20[:18])) == pytest.approx(0.90)
 
 
-def test_resolve_db_handles_null_and_non_list_fields(tmp_path: Path) -> None:
+def test_resolve_db_ignores_malformed_fields(tmp_path: Path) -> None:
     (tmp_path / "svc.py").write_text(
         "def load_orders(sql):\n    return db.execute(sql)\n", encoding="utf-8"
     )
@@ -417,7 +417,7 @@ def test_resolve_db_handles_null_and_non_list_fields(tmp_path: Path) -> None:
     assert report.db_accesses[0].conditions == ["status = 'open'"]
 
 
-def test_llm_non_string_response_marks_report_incomplete(tmp_path: Path) -> None:
+def test_llm_non_string_response_incomplete(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "svc.py").write_text(
@@ -436,7 +436,7 @@ def test_llm_non_string_response_marks_report_incomplete(tmp_path: Path) -> None
     assert len(report.unresolved) == 1
 
 
-def test_snippet_cutter_preserves_full_budget_near_function_end(tmp_path: Path) -> None:
+def test_snippet_cutter_window_near_eof(tmp_path: Path) -> None:
     body_lines = "\n".join(f"    x_{i} = {i}" for i in range(160))
     (tmp_path / "big.py").write_text(
         f"import os\n\ndef big_fn():\n{body_lines}\n    return x_159\n",
@@ -451,26 +451,14 @@ def test_snippet_cutter_preserves_full_budget_near_function_end(tmp_path: Path) 
     assert len(snippet.splitlines()) <= 122
 
 
-def test_llm_schema_prioritizes_same_file_and_validates_identifiers(tmp_path: Path) -> None:
-    from codefacts.analyzer import AnalyzerContext
-    from codefacts.llm import resolve_with_llm
-    from codefacts.schema import (
-        CodeFactsReport,
-        DbAccess,
-        LogField,
-        LogWrite,
-        UnresolvedItem,
-    )
-
+def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
     (tmp_path / "handler.py").write_text(
         "def run(qs, val):\n"
         "    return qs.filter(email=val)\n",
         encoding="utf-8",
     )
     extra_tables = [f"extra_{i:02d}" for i in range(25)]
-    table_schemas: dict[str, set[str]] = {
-        t: {"id", "email", "status"} for t in extra_tables
-    }
+    table_schemas: dict[str, set[str]] = {t: {"id", "email", "status"} for t in extra_tables}
     table_schemas["invoices"] = {"id", "email", "total_cents"}
 
     ctx = AnalyzerContext(
@@ -491,6 +479,39 @@ def test_llm_schema_prioritizes_same_file_and_validates_identifiers(tmp_path: Pa
                 filter_columns=["id"],
             )
         ],
+        unresolved=[
+            UnresolvedItem(
+                file="handler.py",
+                line=2,
+                kind="db_access",
+                reason="unknown queryset",
+            )
+        ],
+    )
+    prompts: list[str] = []
+
+    def fake_complete(_system: str, user_prompt: str) -> str:
+        prompts.append(user_prompt)
+        return "[]"
+
+    resolve_with_llm(report, ctx, fake_complete)
+    assert prompts and all("invoices" in p for p in prompts)
+
+
+def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:
+    (tmp_path / "handler.py").write_text(
+        "def run(qs, val):\n"
+        "    return qs.filter(email=val)\n",
+        encoding="utf-8",
+    )
+    ctx = AnalyzerContext(
+        root=tmp_path,
+        tables=["invoices"],
+        table_schemas={"invoices": {"id", "email", "total_cents"}},
+    )
+    report = CodeFactsReport(
+        analyzer_version="0.1.0",
+        files={"handler.py": "sha256"},
         log_writes=[
             LogWrite(
                 file="handler.py",
@@ -508,10 +529,8 @@ def test_llm_schema_prioritizes_same_file_and_validates_identifiers(tmp_path: Pa
             )
         ],
     )
-    prompts: list[str] = []
 
     def fake_complete(_system: str, user_prompt: str) -> str:
-        prompts.append(user_prompt)
         if "Infer table.column lineage" in user_prompt:
             return json.dumps(
                 [
@@ -534,11 +553,8 @@ def test_llm_schema_prioritizes_same_file_and_validates_identifiers(tmp_path: Pa
     stats = resolve_with_llm(report, ctx, fake_complete)
     assert stats.resolved_db == 1
     assert stats.enriched_log_fields == 1
-    assert prompts and all("invoices" in p for p in prompts)
 
-    resolved_rows = [
-        d for d in report.db_accesses if d.file == "handler.py" and d.line == 2
-    ]
+    resolved_rows = [d for d in report.db_accesses if d.file == "handler.py" and d.line == 2]
     assert len(resolved_rows) == 1
     row = resolved_rows[0]
     assert row.filter_columns == ["email", "id"]

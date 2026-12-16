@@ -7,7 +7,7 @@ from codefacts.languages.python import PythonAnalyzer
 from codefacts.scorer import score_reports
 
 
-def test_extract_python_all_four_facts_and_determinism(tmp_path: Path) -> None:
+def test_python_end_to_end_determinism(tmp_path: Path) -> None:
     app = tmp_path / "orders"
     app.mkdir()
     (app / "models.py").write_text(
@@ -82,7 +82,7 @@ def test_score_reports_self_match() -> None:
         assert scores[k]["recall"] == 1.0
 
 
-def test_index_repo_populates_table_schemas_skipping_abstract(tmp_path: Path) -> None:
+def test_index_repo_table_schemas(tmp_path: Path) -> None:
     models_py = tmp_path / "models.py"
     models_py.write_text(
         """from django.db import models

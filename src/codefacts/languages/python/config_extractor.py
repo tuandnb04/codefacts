@@ -491,7 +491,7 @@ def _is_os_env_call(func_node: Node | None, func_text: str, imap: ImportMap, src
     )
 
 
-def _try_url_config_lib(
+def _extract_url_config_lib(
     func_text: str,
     line: int,
     kw_args: dict[str, Node],
@@ -515,7 +515,7 @@ def _try_url_config_lib(
     return True
 
 
-def _try_environs_method(
+def _extract_environs_method(
     func_node: Node | None,
     line: int,
     pos_args: list[Node],
@@ -569,9 +569,9 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
         _extract_env_wrapper_call(node, line, env_hit[1], pos_args, kw_args, cfg)
         return
 
-    if _try_url_config_lib(func_text, line, kw_args, node, cfg):
+    if _extract_url_config_lib(func_text, line, kw_args, node, cfg):
         return
-    if _try_environs_method(func_node, line, pos_args, kw_args, node, cfg):
+    if _extract_environs_method(func_node, line, pos_args, kw_args, node, cfg):
         return
 
     is_file_open = (

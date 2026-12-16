@@ -285,36 +285,79 @@ def _extract_django_qs_factory_model(
     return (model_info.rel_path, model_info.name)
 
 
-def _index_return_artifacts(
-    rel_path: str,
-    file_consts: ChainMap[str, str],
-    fn_node: Node,
-    fn_name: str,
-    param_list: list[str],
-    body: Node,
-    active_specs: dict[str, SdkSpec],
-    is_method: bool,
-    cls_scope_name: str,
-    imap: ImportMap,
-    src: bytes,
-    idx: RepoIndex,
-) -> None:
-    returns = [ret for ret in walk(body) if ret.type == "return_statement" and ret.named_children]
-    if not returns:
-        return
-    scope_consts: ChainMap[str, str] | None = None
+class _FileWrapperIndexer:
+    def __init__(
+        self,
+        rel_path: str,
+        src: bytes,
+        imap: ImportMap,
+        file_consts: ChainMap[str, str],
+        active_specs: dict[str, SdkSpec],
+        idx: RepoIndex,
+    ) -> None:
+        self.rel_path = rel_path
+        self.src = src
+        self.imap = imap
+        self.file_consts = file_consts
+        self.active_specs = active_specs
+        self.idx = idx
 
-    for ret in returns:
-        ret_val = ret.named_children[0]
+    def index_function(self, node: Node) -> None:
+        fn_name = node_text(node.child_by_field_name("name"), self.src)
+        param_list = param_names(node, self.src)
+        body = node.child_by_field_name("body")
+        if body is None:
+            return
+
+        _index_env_wrapper(self.rel_path, fn_name, param_list, body, self.imap, self.src, self.idx)
+        _index_dispatch_wrapper(
+            self.rel_path, fn_name, param_list, body, self.active_specs, self.src, self.idx
+        )
+        _index_logger_factory(self.rel_path, fn_name, body, self.imap, self.src, self.idx)
+
+        ret_type_node = node.child_by_field_name("return_type")
+        is_method = bool(param_list and param_list[0] in ("self", "cls"))
+        cls_scope_name = enclosing_class_name(node, self.src) if is_method else ""
+        if ret_type_node is not None:
+            ret_type_str = node_text(ret_type_node, self.src)
+            if "QuerySet" in ret_type_str:
+                match_qs = re.search(
+                    r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", ret_type_str
+                )
+                if match_qs:
+                    model_info = self.idx.resolve_django_model(
+                        match_qs.group(1), self.rel_path, self.imap
+                    )
+                    if model_info is not None:
+                        m_key = (model_info.rel_path, model_info.name)
+                        if is_method and cls_scope_name:
+                            cls_key = (self.rel_path, cls_scope_name, fn_name)
+                            self.idx.class_qs_factories_by_file[cls_key] = m_key
+                        else:
+                            self.idx.qs_factories_by_file[(self.rel_path, fn_name)] = m_key
+
+        self._index_return_artifacts(node, fn_name, param_list, body, is_method, cls_scope_name)
+
+    def _index_return_qs_and_sql(
+        self,
+        ret_val: Node,
+        fn_node: Node,
+        fn_name: str,
+        is_method: bool,
+        cls_scope_name: str,
+        scope_consts: ChainMap[str, str] | None,
+    ) -> ChainMap[str, str] | None:
         if ret_val.type == "call":
-            qs_model_key = _extract_django_qs_factory_model(ret_val, rel_path, imap, src, idx)
+            qs_model_key = _extract_django_qs_factory_model(
+                ret_val, self.rel_path, self.imap, self.src, self.idx
+            )
             if qs_model_key is not None:
                 if is_method and cls_scope_name:
-                    idx.class_qs_factories_by_file.setdefault(
-                        (rel_path, cls_scope_name, fn_name), qs_model_key
+                    self.idx.class_qs_factories_by_file.setdefault(
+                        (self.rel_path, cls_scope_name, fn_name), qs_model_key
                     )
                 else:
-                    idx.qs_factories_by_file.setdefault((rel_path, fn_name), qs_model_key)
+                    self.idx.qs_factories_by_file.setdefault((self.rel_path, fn_name), qs_model_key)
 
         if ret_val.type in (
             "string",
@@ -324,41 +367,49 @@ def _index_return_artifacts(
             "parenthesized_expression",
         ):
             if scope_consts is None:
-                fn_scope = collect_scope(fn_node, src, file_consts)
-                scope_consts = ChainMap(fn_scope.var_strings, file_consts)
-            sql_val = eval_string_expr(ret_val, src, scope_consts)
+                fn_scope = collect_scope(fn_node, self.src, self.file_consts)
+                scope_consts = ChainMap(fn_scope.var_strings, self.file_consts)
+            sql_val = eval_string_expr(ret_val, self.src, scope_consts)
             if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
-                idx.sql_builders_by_file[(rel_path, fn_name)] = sql_val
+                self.idx.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
+        return scope_consts
 
+    def _index_return_log_and_sdk(
+        self,
+        ret_val: Node,
+        fn_name: str,
+        param_list: list[str],
+        body: Node,
+    ) -> None:
         if ret_val.type == "dictionary":
-            templates = _extract_dict_log_templates(ret_val, src)
+            templates = _extract_dict_log_templates(ret_val, self.src)
             if templates:
-                idx.log_helpers_by_file[(rel_path, fn_name)] = templates
-            continue
+                self.idx.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+            return
 
         if ret_val.type == "identifier":
-            rhs_node = _find_assigned_rhs(body, node_text(ret_val, src), src)
+            rhs_node = _find_assigned_rhs(body, node_text(ret_val, self.src), self.src)
             if rhs_node is not None and rhs_node.type == "dictionary":
-                templates = _extract_dict_log_templates(rhs_node, src)
+                templates = _extract_dict_log_templates(rhs_node, self.src)
                 if templates:
-                    idx.log_helpers_by_file[(rel_path, fn_name)] = templates
-            elif rhs_node is not None and rhs_node.type == "call" and active_specs:
-                matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
+                    self.idx.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+            elif rhs_node is not None and rhs_node.type == "call" and self.active_specs:
+                matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
                 if matched_sdk:
-                    idx.sdk_factories_by_file[(rel_path, fn_name)] = SdkFactorySpec(
+                    self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                         sdk_name=matched_sdk
                     )
-            continue
+            return
 
-        if ret_val.type in ("tuple", "expression_list") and active_specs:
+        if ret_val.type in ("tuple", "expression_list") and self.active_specs:
             for elem in ret_val.named_children:
                 if elem.type != "identifier":
                     continue
-                rhs_node = _find_assigned_rhs(body, node_text(elem, src), src)
+                rhs_node = _find_assigned_rhs(body, node_text(elem, self.src), self.src)
                 if rhs_node is not None and rhs_node.type == "call":
-                    matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
+                    matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
                     if matched_sdk:
-                        idx.sdk_factories_by_file[(rel_path, fn_name)] = SdkFactorySpec(
+                        self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                             sdk_name=matched_sdk
                         )
                         break
@@ -373,27 +424,49 @@ def _index_return_artifacts(
             ]
         )
         for ret_call in ret_calls:
-            if not active_specs:
+            if not self.active_specs:
                 break
-            matched_sdk = _match_sdk_factory(ret_call, active_specs, src)
+            matched_sdk = _match_sdk_factory(ret_call, self.active_specs, self.src)
             if not matched_sdk:
                 continue
             pos_args, _ = call_args(ret_call)
             svc_hint = ""
             svc_param_idx: int | None = None
-            svc_idx = active_specs[matched_sdk].service_arg_idx
+            svc_idx = self.active_specs[matched_sdk].service_arg_idx
             if svc_idx is not None and svc_idx < len(pos_args):
                 if pos_args[svc_idx].type == "string":
-                    svc_hint = strip_quotes(node_text(pos_args[svc_idx], src))
+                    svc_hint = strip_quotes(node_text(pos_args[svc_idx], self.src))
                 elif pos_args[svc_idx].type == "identifier":
-                    arg_id = node_text(pos_args[svc_idx], src)
+                    arg_id = node_text(pos_args[svc_idx], self.src)
                     if arg_id in param_list:
                         svc_param_idx = param_list.index(arg_id)
-            idx.sdk_factories_by_file[(rel_path, fn_name)] = SdkFactorySpec(
+            self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                 sdk_name=matched_sdk,
                 service_hint=svc_hint,
                 service_param_idx=svc_param_idx,
             )
+
+    def _index_return_artifacts(
+        self,
+        fn_node: Node,
+        fn_name: str,
+        param_list: list[str],
+        body: Node,
+        is_method: bool,
+        cls_scope_name: str,
+    ) -> None:
+        returns = [
+            ret for ret in walk(body) if ret.type == "return_statement" and ret.named_children
+        ]
+        if not returns:
+            return
+        scope_consts: ChainMap[str, str] | None = None
+        for ret in returns:
+            ret_val = ret.named_children[0]
+            scope_consts = self._index_return_qs_and_sql(
+                ret_val, fn_node, fn_name, is_method, cls_scope_name, scope_consts
+            )
+            self._index_return_log_and_sdk(ret_val, fn_name, param_list, body)
 
 
 def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> None:
@@ -407,52 +480,10 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> Non
             for sdk_name, sdk_spec in specs.items()
             if any(imap.has_package(imp) for imp in sdk_spec.imports)
         }
+        indexer = _FileWrapperIndexer(rel_path, src, imap, file_consts, active_specs, idx)
         for node in walk(tree.root_node):
-            if node.type != "function_definition":
-                continue
-            fn_name = node_text(node.child_by_field_name("name"), src)
-            param_list = param_names(node, src)
-            body = node.child_by_field_name("body")
-            if body is None:
-                continue
-
-            _index_env_wrapper(rel_path, fn_name, param_list, body, imap, src, idx)
-            _index_dispatch_wrapper(rel_path, fn_name, param_list, body, active_specs, src, idx)
-            _index_logger_factory(rel_path, fn_name, body, imap, src, idx)
-
-            ret_type_node = node.child_by_field_name("return_type")
-            is_method = bool(param_list and param_list[0] in ("self", "cls"))
-            cls_scope_name = enclosing_class_name(node, src) if is_method else ""
-            if ret_type_node is not None:
-                ret_type_str = node_text(ret_type_node, src)
-                if "QuerySet" in ret_type_str:
-                    match_qs = re.search(
-                        r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", ret_type_str
-                    )
-                    if match_qs:
-                        model_info = idx.resolve_django_model(match_qs.group(1), rel_path, imap)
-                        if model_info is not None:
-                            m_key = (model_info.rel_path, model_info.name)
-                            if is_method and cls_scope_name:
-                                cls_key = (rel_path, cls_scope_name, fn_name)
-                                idx.class_qs_factories_by_file[cls_key] = m_key
-                            else:
-                                idx.qs_factories_by_file[(rel_path, fn_name)] = m_key
-
-            _index_return_artifacts(
-                rel_path,
-                file_consts,
-                node,
-                fn_name,
-                param_list,
-                body,
-                active_specs,
-                is_method,
-                cls_scope_name,
-                imap,
-                src,
-                idx,
-            )
+            if node.type == "function_definition":
+                indexer.index_function(node)
 
 
 def _index_init_assignments(

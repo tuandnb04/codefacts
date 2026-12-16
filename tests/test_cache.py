@@ -86,29 +86,21 @@ def test_report_from_dict_round_trip() -> None:
     assert restored.to_dict() == report.to_dict()
 
 
-def test_load_previous_cache_missing_and_corrupt(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "payload",
+    ["{not valid json", "[]", '{"files": {}}', '{"analyzer_version": 123}'],
+)
+def test_load_previous_cache_corrupt_inputs(tmp_path: Path, payload: str) -> None:
     ver = "codefacts 0.1.0 rules deadbeef"
     assert load_previous_cache(None, ver) is None
     assert load_previous_cache(tmp_path / "missing.json", ver) is None
 
-    bad_json = tmp_path / "bad.json"
-    bad_json.write_text("{not valid json", encoding="utf-8")
-    assert load_previous_cache(bad_json, ver) is None
-
-    non_dict = tmp_path / "list.json"
-    non_dict.write_text("[]", encoding="utf-8")
-    assert load_previous_cache(non_dict, ver) is None
-
-    missing_ver = tmp_path / "no_ver.json"
-    missing_ver.write_text('{"files": {}}', encoding="utf-8")
-    assert load_previous_cache(missing_ver, ver) is None
-
-    bad_ver_type = tmp_path / "bad_ver.json"
-    bad_ver_type.write_text('{"analyzer_version": 123}', encoding="utf-8")
-    assert load_previous_cache(bad_ver_type, ver) is None
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(payload, encoding="utf-8")
+    assert load_previous_cache(bad_file, ver) is None
 
 
-def test_load_previous_cache_version_and_incomplete_invalidation(tmp_path: Path) -> None:
+def test_cache_invalidates_stale_or_incomplete(tmp_path: Path) -> None:
     ver = "codefacts 0.1.0 rules deadbeef"
     prev_path = tmp_path / "prev.json"
 
@@ -127,7 +119,7 @@ def test_load_previous_cache_version_and_incomplete_invalidation(tmp_path: Path)
     assert loaded.files == {"a.py": "sha256:111"}
 
 
-def test_partition_files_and_reuse_cached_facts(tmp_path: Path) -> None:
+def test_partition_files_by_digest(tmp_path: Path) -> None:
     keep_path = tmp_path / "keep.py"
     edit_path = tmp_path / "edit.py"
     added_path = tmp_path / "added.py"
@@ -141,6 +133,20 @@ def test_partition_files_and_reuse_cached_facts(tmp_path: Path) -> None:
     assert changed_none == current_files
     assert unchanged_none == set()
 
+    previous = CodeFactsReport(
+        analyzer_version="codefacts 0.1.0 rules deadbeef",
+        files={
+            "keep.py": "sha256:keep",
+            "edit.py": "sha256:edit-old",
+            "deleted.py": "sha256:deleted",
+        },
+    )
+    changed, unchanged = partition_files(current_files, previous)
+    assert [rel for rel, _, _ in changed] == ["edit.py", "added.py"]
+    assert unchanged == {"keep.py"}
+
+
+def test_reuse_cached_facts_filters_by_file() -> None:
     previous = CodeFactsReport(
         analyzer_version="codefacts 0.1.0 rules deadbeef",
         files={
@@ -197,11 +203,7 @@ def test_partition_files_and_reuse_cached_facts(tmp_path: Path) -> None:
         ],
     )
 
-    changed, unchanged = partition_files(current_files, previous)
-    assert [rel for rel, _, _ in changed] == ["edit.py", "added.py"]
-    assert unchanged == {"keep.py"}
-
-    reused = reuse_cached_facts(previous, unchanged)
+    reused = reuse_cached_facts(previous, {"keep.py"})
     assert [x.file for x in reused.db_accesses] == ["keep.py"]
     assert [x.file for x in reused.log_writes] == ["keep.py"]
     assert [x.file for x in reused.log_formats] == ["keep.py"]
@@ -211,7 +213,7 @@ def test_partition_files_and_reuse_cached_facts(tmp_path: Path) -> None:
     assert json.loads(previous.to_json())["files"]["deleted.py"] == "sha256:deleted"
 
 
-def test_extract_previous_reuses_unchanged_file_and_matches_fresh_run(
+def test_previous_skips_unchanged_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -276,7 +278,7 @@ def test_extract_previous_reuses_unchanged_file_and_matches_fresh_run(
     assert cached_out.read_bytes() == fresh_out.read_bytes()
 
 
-def test_extract_previous_invalidates_when_tables_change(tmp_path: Path) -> None:
+def test_previous_invalidates_on_tables_change(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "models.py").write_text(

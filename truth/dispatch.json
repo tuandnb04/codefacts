@@ -8333,15 +8333,6 @@
   "config_reads": [
     {
       "file": "src/dispatch/__init__.py",
-      "line": 101,
-      "name": "DISPATCH_BUILD",
-      "variable": "DISPATCH_BUILD",
-      "required": false,
-      "default": "",
-      "found_by": "rule"
-    },
-    {
-      "file": "src/dispatch/__init__.py",
       "line": 102,
       "name": "DISPATCH_BUILD",
       "variable": "DISPATCH_BUILD",

@@ -635,7 +635,9 @@ class ScopeCache:
         self._src = src
         self._consts = consts
         self._mod_scope = collect_scope(tree.root_node, src, consts)
-        self._cache: dict[int, FunctionScope] = {tree.root_node.start_byte: self._mod_scope}
+        self._cache: dict[tuple[str, int], FunctionScope] = {
+            (tree.root_node.type, tree.root_node.start_byte): self._mod_scope
+        }
 
     @property
     def module_scope(self) -> FunctionScope:
@@ -643,7 +645,7 @@ class ScopeCache:
 
     def get(self, node: Node) -> FunctionScope:
         scope_node = enclosing_scope_node(node) or self._tree.root_node
-        scope_id = scope_node.start_byte
+        scope_id = (scope_node.type, scope_node.start_byte)
         if scope_id in self._cache:
             return self._cache[scope_id]
         fn_scope = collect_scope(scope_node, self._src, self._consts)

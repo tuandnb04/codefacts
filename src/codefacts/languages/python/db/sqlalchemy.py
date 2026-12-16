@@ -106,6 +106,10 @@ def _has_explicit_sa_evidence(
     return False
 
 
+_EXPLICIT_SA_SESSION_VARS = frozenset({"db_session", "sa_session", "sql_session"})
+_CONTEXTUAL_SA_SESSION_VARS = frozenset({"session", "db", "async_session", "scoped_session"})
+
+
 def is_sqlalchemy_session_var(
     root_text: str,
     scope: FunctionScope,
@@ -121,9 +125,10 @@ def is_sqlalchemy_session_var(
     param_type = scope.param_types.get(root_text, "")
     if param_type and not _is_sa_session_type_name(param_type, imap):
         return False
-    if "db_session" in root_text:
+    leaf_name = root_text.rsplit(".", 1)[-1]
+    if leaf_name in _EXPLICIT_SA_SESSION_VARS:
         return True
-    if root_text in ("session", "db", "async_session"):
+    if root_text in _CONTEXTUAL_SA_SESSION_VARS:
         return imap.has_package("sqlalchemy")
     return False
 

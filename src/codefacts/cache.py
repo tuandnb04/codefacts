@@ -40,6 +40,7 @@ def partition_files(
     previous: CodeFactsReport | None,
 ) -> tuple[list[FileEntry], set[str]]:
     """Split current files into (changed_or_new, unchanged_rel_paths) using sha256."""
+    # TODO: track cross-file deps so editing a model/wrapper invalidates unchanged callers
     if previous is None:
         return list(files), set()
     changed: list[FileEntry] = []

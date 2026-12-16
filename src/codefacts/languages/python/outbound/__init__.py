@@ -43,6 +43,7 @@ __all__ = ["extract_outbound_calls"]
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request"})
 _HTTP_LIBS = frozenset({"requests", "httpx", "aiohttp", "urllib3"})
+_IMPLICIT_HTTP_CLIENT_FRAMEWORKS = frozenset({"locust"})
 _REDIS_CMDS = frozenset(
     {
         "get",
@@ -83,7 +84,6 @@ class _OutboundFileCtx:
     config_objects: dict[str, set[str]]
     local_http_symbols: set[str]
     sdk_url_consts: dict[str, str]
-    has_locust: bool
     calls: list[OutboundCall]
     unresolved: list[UnresolvedItem]
 
@@ -216,7 +216,7 @@ def _emit_http_wrapper_call(
     )
 
 
-def _try_standalone_call(
+def _handle_standalone_call(
     node: Node,
     file_ctx: _OutboundFileCtx,
     site: _CallSite,
@@ -246,7 +246,7 @@ def _try_standalone_call(
         _emit_resolved_http_calls(url_node, "GET", file_ctx, site)
 
 
-def _try_class_http_wrapper(
+def _handle_class_http_wrapper(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     file_ctx: _OutboundFileCtx,
@@ -274,7 +274,13 @@ def _try_class_http_wrapper(
     return True
 
 
-def _try_http_client_call(
+def _is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
+    return any(imap.has_package(fw) for fw in _IMPLICIT_HTTP_CLIENT_FRAMEWORKS) and (
+        root_text == "self.client" or root_text.endswith(".client")
+    )
+
+
+def _handle_http_client_call(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     file_ctx: _OutboundFileCtx,
@@ -294,8 +300,7 @@ def _try_http_client_call(
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
-        # Locust TaskSet functions receive a `user`/`l` parameter whose `.client` is HTTP.
-        or (file_ctx.has_locust and (root_text == "self.client" or root_text.endswith(".client")))
+        or _is_framework_http_client(root_text, file_ctx.imap)
     )
     http_step = next(
         (s for s in steps if s[0] in _HTTP_METHODS or s[0] == "send_request"),
@@ -335,7 +340,7 @@ def _has_ident_token(text: str, candidates: tuple[str, ...]) -> bool:
     return any(cand in tokens for cand in candidates)
 
 
-def _try_messaging_call(
+def _handle_messaging_call(
     root_text: str,
     last_attr: str,
     last_pos: list[Node],
@@ -445,7 +450,7 @@ def _dispatch_chain_call(
 ) -> None:
     root, steps = unwind_call_chain(node, file_ctx.src)
     if not steps:
-        _try_standalone_call(node, file_ctx, site)
+        _handle_standalone_call(node, file_ctx, site)
         return
 
     root_text = node_text(root, file_ctx.src)
@@ -474,11 +479,11 @@ def _dispatch_chain_call(
         return
     if try_module_sdk_call(root_text, steps, last_attr, sdk_ctx, active_specs, file_ctx.calls):
         return
-    if _try_class_http_wrapper(root_text, steps, file_ctx, site):
+    if _handle_class_http_wrapper(root_text, steps, file_ctx, site):
         return
-    if _try_http_client_call(root_text, steps, file_ctx, site):
+    if _handle_http_client_call(root_text, steps, file_ctx, site):
         return
-    _try_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
+    _handle_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
 
 
 def extract_outbound_calls(
@@ -536,16 +541,17 @@ def extract_outbound_calls(
         config_objects=config_objects,
         local_http_symbols=local_http_symbols,
         sdk_url_consts=sdk_url_consts,
-        has_locust=imap.has_package("locust"),
         calls=calls,
         unresolved=unresolved,
     )
-    bindings_cache: dict[int, ScopeBindings] = {tree.root_node.start_byte: mod_bindings}
+    bindings_cache: dict[tuple[str, int], ScopeBindings] = {
+        (tree.root_node.type, tree.root_node.start_byte): mod_bindings
+    }
 
     def get_ctx(node: Node, fn_name: str) -> tuple[FunctionScope, ScopeBindings]:
         fn_scope = scopes.get(node)
         scope_node = enclosing_scope_node(node) or tree.root_node
-        scope_id = scope_node.start_byte
+        scope_id = (scope_node.type, scope_node.start_byte)
         if scope_id not in bindings_cache:
             local_bindings = bind_scope_vars(scope_node, _binding_ctx(fn_name))
             bindings_cache[scope_id] = ScopeBindings(

@@ -98,7 +98,7 @@ def _map_django_field(
 
     if len(segments) == 1:
         field_name = segments[0]
-        # Skip aliases introduced by `.annotate(...)` unless they shadow an actual DB field.
+        # ignore .annotate() aliases unless they shadow a real model field
         if (
             state.annotated_aliases
             and field_name in state.annotated_aliases

@@ -28,6 +28,10 @@ SA_BASE_HINTS = frozenset({"Base", "DeclarativeBase", "DeclarativeBaseNoMeta"})
 _DJANGO_WRITE_ATTR_CALLS = frozenset(
     {"create", "bulk_create", "update", "bulk_update", "delete", "_raw_delete"}
 )
+_COMPOSITE_DJANGO_FIELDS: dict[str, tuple[str, ...]] = {
+    "MoneyField": ("_amount", "_currency"),
+    "TaxedMoneyField": ("_net_amount", "_gross_amount", "_currency"),
+}
 
 
 def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
@@ -235,9 +239,9 @@ def _parse_django_fields(
         elif short_fn == "ManyToManyField":
             info.fields.add(fname)
             _register_relation_raw(pos, kw, src, info, raw_m2m, fname, raw_reverse_specs)
-        elif short_fn == "MoneyField":
-            # django-prices expands MoneyField into `<name>_amount` and `<name>_currency` columns.
-            info.fields.update((fname, f"{fname}_amount", f"{fname}_currency"))
+        elif short_fn in _COMPOSITE_DJANGO_FIELDS:
+            info.fields.add(fname)
+            info.fields.update(f"{fname}{suffix}" for suffix in _COMPOSITE_DJANGO_FIELDS[short_fn])
         else:
             info.fields.add(fname)
 
@@ -416,6 +420,7 @@ def _resolve_django_relations(
 
 
 def _propagate_django_inheritance(idx: RepoIndex) -> None:
+    # TODO: support Django Meta.proxy and multi-table concrete model inheritance
     # Fixed-point propagation ensures multi-level abstract model fields reach leaf models.
     changed = True
     while changed:

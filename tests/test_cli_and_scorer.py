@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
 from codefacts.cli import main
 from codefacts.scorer import score_reports
+from tests.conftest import ExtractFn
 
 
-def test_scanner_skips_test_files_and_unsupported_langs(tmp_path: Path) -> None:
-    (tmp_path / "app.py").write_text("import os\nX = os.getenv('X')\n", encoding="utf-8")
-    (tmp_path / "foo_test.py").write_text("import os\nY = os.getenv('Y')\n", encoding="utf-8")
-    (tmp_path / "main.go").write_text("package main\n", encoding="utf-8")
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
+def test_scanner_skips_tests_and_inactive_langs(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": "import os\nX = os.getenv('X')\n",
+            "foo_test.py": "import os\nY = os.getenv('Y')\n",
+            "main.go": "package main\n",
+        }
+    )
     assert list(data["files"].keys()) == ["app.py"]
     assert [c["variable"] for c in data["config_reads"]] == ["X"]
 
@@ -27,17 +28,20 @@ def test_llm_flag_without_hook_returns_exit_2(tmp_path: Path) -> None:
     assert main(["extract", str(tmp_path), "--out", str(out), "--llm"]) == 2
 
 
-def test_previous_corrupt_cache_falls_back_and_version_matches_extract(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    out = tmp_path / "facts.json"
+def test_corrupt_previous_cache_falls_back(extract: ExtractFn, tmp_path: Path) -> None:
     prev = tmp_path / "prev.json"
     prev.write_text("{}", encoding="utf-8")
-    assert main(["extract", str(tmp_path), "--out", str(out), "--previous", str(prev)]) == 0
+    data = extract({}, extra_args=["--previous", str(prev)])
+    assert data["complete"] is True
+
+
+def test_cli_version_matches_report(
+    extract: ExtractFn,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = extract({})
     assert main(["version"]) == 0
     version_out = capsys.readouterr().out.strip()
-    data = json.loads(out.read_text(encoding="utf-8"))
     assert data["analyzer_version"] == version_out
 
 
@@ -52,19 +56,19 @@ def test_scorer_checks_unresolved_kind() -> None:
     assert sc["silent_miss"]["missed"] == 1
 
 
-def test_scanner_handles_uppercase_yaml_suffix(tmp_path: Path) -> None:
-    (tmp_path / "LOGGING.YAML").write_text(
-        "version: 1\nformatters:\n  s:\n    format: '%(levelname)s %(message)s'\n",
-        encoding="utf-8",
+def test_scanner_handles_uppercase_yaml_suffix(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "LOGGING.YAML": (
+                "version: 1\nformatters:\n  s:\n    format: '%(levelname)s %(message)s'\n"
+            )
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
     assert list(data["files"].keys()) == ["LOGGING.YAML"]
     assert len(data["log_formats"]) == 1
 
 
-def test_cli_missing_or_invalid_inputs_return_exit_2(
+def test_cli_extract_invalid_paths(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -87,14 +91,23 @@ def test_cli_missing_or_invalid_inputs_return_exit_2(
     )
     assert "tables file not found" in capsys.readouterr().err
 
+
+@pytest.mark.parametrize(
+    ("content", "expected_err"),
+    [
+        ("{", "failed to read score inputs"),
+        ("[]", "JSON objects"),
+    ],
+)
+def test_cli_score_invalid_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    content: str,
+    expected_err: str,
+) -> None:
     bad_json = tmp_path / "bad.json"
-    bad_json.write_text("{", encoding="utf-8")
+    bad_json.write_text(content, encoding="utf-8")
     truth = tmp_path / "truth.json"
     truth.write_text("{}", encoding="utf-8")
     assert main(["score", str(bad_json), "--truth", str(truth)]) == 2
-    assert "failed to read score inputs" in capsys.readouterr().err
-
-    list_json = tmp_path / "list.json"
-    list_json.write_text("[]", encoding="utf-8")
-    assert main(["score", str(list_json), "--truth", str(truth)]) == 2
-    assert "JSON objects" in capsys.readouterr().err
+    assert expected_err in capsys.readouterr().err

@@ -166,6 +166,40 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         chained_resource_style=True,
         allow_methods=frozenset({"create", "retrieve", "list", "delete", "stream", "parse"}),
     ),
+    SdkSpec(
+        name="anthropic",
+        imports=("anthropic",),
+        client_classes=("Anthropic", "AsyncAnthropic"),
+        chained_resource_style=True,
+        allow_methods=frozenset({"create", "stream", "count_tokens"}),
+    ),
+    SdkSpec(
+        name="twilio",
+        imports=("twilio", "twilio.rest"),
+        client_classes=("Client",),
+        chained_resource_style=True,
+        allow_methods=frozenset({"create", "fetch", "list", "update", "delete"}),
+    ),
+    SdkSpec(
+        name="google.cloud.storage",
+        imports=("google.cloud.storage",),
+        client_classes=("Client",),
+        allow_methods=frozenset({"get_bucket", "create_bucket", "list_buckets", "list_blobs"}),
+    ),
+    SdkSpec(
+        name="azure.storage.blob",
+        imports=("azure.storage.blob",),
+        client_classes=("BlobServiceClient", "ContainerClient", "BlobClient"),
+        allow_methods=frozenset(
+            {"upload_blob", "download_blob", "delete_blob", "list_blobs", "create_container"}
+        ),
+    ),
+    SdkSpec(
+        name="resend",
+        imports=("resend",),
+        module_call_style=True,
+        allow_methods=frozenset({"send", "get", "update", "cancel"}),
+    ),
 )
 
 
@@ -184,6 +218,8 @@ _DIRECT_HTTP_CLIENT_CTORS = frozenset(
         "httpx.AsyncClient",
         "aiohttp.ClientSession",
         "urllib3.PoolManager",
+        "urllib3.HTTPConnectionPool",
+        "urllib3.HTTPSConnectionPool",
     }
 )
 
@@ -192,7 +228,7 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
     """Return True if callee_name constructs an HTTP client (excluding SQLAlchemy Session)."""
     if callee_name in _DIRECT_HTTP_CLIENT_CTORS:
         return True
-    # Bare `Session()` is ambiguous with SQLAlchemy's `sqlalchemy.orm.Session`.
+    # bare Session() collides with sqlalchemy.orm.Session
     if callee_name == "Session":
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0

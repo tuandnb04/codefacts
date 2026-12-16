@@ -4,48 +4,42 @@ from __future__ import annotations
 
 from pathlib import Path
 
-SYSTEM_PROMPT = """You are a static code-facts resolver.
-Output ONLY a valid JSON array. No markdown fences, prose, or explanations.
-Use ONLY tables and columns listed in <schema>. Never invent table or column names.
-If you are uncertain or the evidence is insufficient, return []."""
+SYSTEM_PROMPT = (
+    "Return a JSON array only (no markdown fences or commentary). "
+    "Only reference tables and columns present in the provided schema; return [] if unsure."
+)
 
 DB_RESOLVE_PROMPT = """Resolve the unresolved database access at line {line} of {file}.
 
-<context>
-<function>{function}</function>
-<reason>{reason}</reason>
-</context>
+File: {file}:{line}
+Function: {function}
+Reason: {reason}
 
-<schema>
+Schema:
 {schema}
-</schema>
 
-<code>
+Code:
 {snippet}
-</code>
 
-Return a JSON array of objects with this exact flat shape:
+Return a JSON array of objects:
 [{{"op": "read" | "write", "table": "<schema.table from schema>",
   "filter_columns": ["col"], "join_columns": ["col"], "conditions": ["cond"]}}]
 Return [] if uncertain."""
 
 LOG_LINEAGE_PROMPT = """Resolve log fields and table.column lineage at line {line} of {file}.
 
-<context>
-<function>{function}</function>
-<detail>{task_detail}</detail>
-<existing_fields>{existing_fields}</existing_fields>
-</context>
+File: {file}:{line}
+Function: {function}
+Detail: {task_detail}
+Existing fields: {existing_fields}
 
-<schema>
+Schema:
 {schema}
-</schema>
 
-<code>
+Code:
 {snippet}
-</code>
 
-Return a JSON array of objects with this exact flat shape:
+Return a JSON array of objects:
 [{{"name": "<field_name>", "from": "<table.column from schema or empty string>"}}]
 Return [] if uncertain."""
 

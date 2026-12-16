@@ -41,10 +41,29 @@ _RAW_SQL_METHODS = frozenset(
     {"execute", "executemany", "executescript", "fetch", "fetchrow", "fetchval", "fetchmany"}
 )
 _VECTORSTORE_READ_METHODS = frozenset(
-    {"similarity_search", "asimilarity_search", "max_marginal_relevance_search"}
+    {
+        "similarity_search",
+        "asimilarity_search",
+        "similarity_search_with_score",
+        "max_marginal_relevance_search",
+    }
 )
-_VECTORSTORE_WRITE_METHODS = frozenset({"add_texts", "add_documents"})
+_VECTORSTORE_WRITE_METHODS = frozenset(
+    {"add_texts", "add_documents", "aadd_texts", "aadd_documents"}
+)
 _VECTORSTORE_METHODS = _VECTORSTORE_READ_METHODS | _VECTORSTORE_WRITE_METHODS
+_VECTORSTORE_PACKAGES = frozenset(
+    {
+        "langchain_google_alloydb_pg",
+        "langchain_postgres",
+        "langchain_chroma",
+        "langchain_qdrant",
+        "langchain_pinecone",
+        "pgvector",
+        "qdrant_client",
+        "chromadb",
+    }
+)
 
 
 def _is_sql_receiver(
@@ -57,7 +76,7 @@ def _is_sql_receiver(
                 return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
                 return True
-    # Match whole identifier/snake/camel tokens so words like `security` or `currency` avoid `cur`.
+    # token-level match so names like "security" or "currency" don't trip on "cur"
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 
@@ -100,7 +119,7 @@ def _extract_prefetch_related_objects(
                 )
 
 
-def _try_raw_sql_call(
+def _handle_raw_sql_call(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
@@ -165,7 +184,7 @@ def _resolve_vectorstore_table(
     return None, False
 
 
-def _try_vectorstore_call(
+def _handle_vectorstore_call(
     root_text: str,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
@@ -173,10 +192,7 @@ def _try_vectorstore_call(
 ) -> bool:
     if len(steps) != 1 or step_names[0] not in _VECTORSTORE_METHODS:
         return False
-    if not (
-        db_call.imap.has_package("langchain_google_alloydb_pg")
-        or db_call.imap.has_package("langchain_postgres")
-    ):
+    if not any(db_call.imap.has_package(pkg) for pkg in _VECTORSTORE_PACKAGES):
         return False
     static_tbl, from_cfg = _resolve_vectorstore_table(root_text, db_call)
     if static_tbl is not None:
@@ -263,8 +279,8 @@ def extract_db_accesses(
             continue
         if try_sqlalchemy_chain(root_text, steps, step_names, db_call):
             continue
-        if _try_raw_sql_call(root_text, steps, step_names, db_call):
+        if _handle_raw_sql_call(root_text, steps, step_names, db_call):
             continue
-        _try_vectorstore_call(root_text, steps, step_names, db_call)
+        _handle_vectorstore_call(root_text, steps, step_names, db_call)
 
     return accesses, unresolved

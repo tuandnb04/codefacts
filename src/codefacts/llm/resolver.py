@@ -50,7 +50,7 @@ def _apply_task_response(
     resolved_unresolved: set[tuple[str, int, str, str]],
     stats: LlmStats,
 ) -> None:
-    # Only accept LLM outputs whose tables/columns exist in `allowed` to prevent hallucinations.
+    # discard any table/column outside the indexed schema to block hallucinations
     if task.kind == "db_access" and task.unresolved is not None:
         added = _apply_db_items(
             parsed, task.file, task.line, fn_name, allowed, report, existing_db

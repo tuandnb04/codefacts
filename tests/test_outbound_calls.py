@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
+import pytest
 from scripts.demo_microservices import build_service_graph
 
-from codefacts.cli import main
 from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregister_sdk_spec
+from tests.conftest import ExtractFn
 
 
-def test_http_clients_and_url_expressions(tmp_path: Path) -> None:
-    app = tmp_path / "svc"
-    app.mkdir()
-    (app / "clients.py").write_text(
-        """import os
+def test_http_clients_and_url_expressions(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc/clients.py": """import os
 from urllib.parse import urljoin
 import requests
 import httpx
@@ -44,13 +43,10 @@ async def call_all() -> None:
     requests.get("%s/v1/items" % API_BASE)
     requests.put(urljoin(API_BASE, "/v1/sync"))
     api_post("/v1/events")
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-    paths = {(c["method"], c["base"], c["path"]) for c in calls}
+    paths = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
     assert ("GET", "PAYMENTS_URL", "/v1/charges") in paths
     assert ("POST", "API_BASE", "/v1/orders") in paths
     assert ("DELETE", "API_BASE", "/items/1") in paths
@@ -59,9 +55,10 @@ async def call_all() -> None:
     assert ("POST", "API_BASE", "/v1/events") in paths
 
 
-def test_class_http_wrapper_and_messaging(tmp_path: Path) -> None:
-    (tmp_path / "net.py").write_text(
-        """import os
+def test_class_http_wrapper_and_messaging(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
 import requests
 import httpx
 import grpc
@@ -101,12 +98,10 @@ async def messaging(ws) -> None:
 def grpc_inline() -> None:
     stub = BillingServiceStub(grpc.insecure_channel(GRPC_HOST))
     stub.CreateInvoice(None)
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    calls = data["outbound_calls"]
     assert all(c["method"] != "METHOD" for c in calls)
     assert any(
         c["function"] == "PaymentClient.refund"
@@ -134,7 +129,7 @@ def grpc_inline() -> None:
     )
 
 
-def test_grpc_kafka_redis_and_custom_sdk(tmp_path: Path) -> None:
+def test_grpc_kafka_redis_and_custom_sdk(extract: ExtractFn) -> None:
     register_sdk_spec(
         SdkSpec(
             name="mycustomsdk",
@@ -143,10 +138,9 @@ def test_grpc_kafka_redis_and_custom_sdk(tmp_path: Path) -> None:
         )
     )
     try:
-        app = tmp_path / "net"
-        app.mkdir()
-        (app / "client.py").write_text(
-            """import os
+        data = extract(
+            {
+                "net/client.py": """import os
 import grpc
 import redis
 from kafka import KafkaProducer
@@ -164,12 +158,9 @@ def call_all() -> None:
     p.send("orders.created", b"1")
     c = mycustomsdk.CustomClient()
     c.send_event(id=1)
-""",
-            encoding="utf-8",
+"""
+            }
         )
-        out = tmp_path / "facts.json"
-        assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-        data = json.loads(out.read_text(encoding="utf-8"))
         by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
         assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
         assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
@@ -180,11 +171,10 @@ def call_all() -> None:
         unregister_sdk_spec("mycustomsdk")
 
 
-def test_grpc_literal_host_and_chained_http(tmp_path: Path) -> None:
-    app = tmp_path / "svc"
-    app.mkdir()
-    (app / "client.py").write_text(
-        """import grpc
+def test_grpc_literal_host_and_chained_http(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc/client.py": """import grpc
 import requests
 from google.cloud import secretmanager_v1
 
@@ -196,12 +186,9 @@ def run() -> None:
     stub.Ping(None)
     requests.get("https://example.com/jwks").json()["keys"]
     sm.access_secret_version(request={"name": "x"})
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
     grpc_calls = [c for c in data["outbound_calls"] if c["protocol"] == "grpc"]
     assert len(grpc_calls) == 1
     assert grpc_calls[0]["base"] == ""
@@ -209,10 +196,10 @@ def run() -> None:
     assert any("access_secret_version" in c["path"] for c in data["outbound_calls"])
 
 
-def test_sdk_tuple_factory_and_keyword_request(tmp_path: Path) -> None:
-    (tmp_path / "pub.py").write_text(
-        """import requests
-from google.cloud import pubsub_v1
+def test_sdk_tuple_factory_unpacking(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "pub.py": """from google.cloud import pubsub_v1
 
 def get_client():
     client = pubsub_v1.PublisherClient()
@@ -222,48 +209,67 @@ def get_client():
 def publish_msg() -> None:
     client, _ = get_client()
     client.publish("projects/p/topics/t", b"hello")
+"""
+        }
+    )
+    assert any(c["path"] == "google.cloud.pubsub_v1/publish" for c in data["outbound_calls"])
+
+
+def test_requests_keyword_args(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "req.py": """import requests
+def call() -> None:
     requests.request(method="POST", url="https://api.example.com/v1/req")
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-    assert any(c["path"] == "google.cloud.pubsub_v1/publish" for c in calls)
     assert any(
-        c["method"] == "POST" and c["path"] == "https://api.example.com/v1/req" for c in calls
+        c["method"] == "POST" and c["path"] == "https://api.example.com/v1/req"
+        for c in data["outbound_calls"]
     )
 
 
-def test_httpx_absolute_url_and_grpc_context_manager(tmp_path: Path) -> None:
-    (tmp_path / "net.py").write_text(
-        """import os, grpc, httpx
+def test_httpx_base_url_override(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os, httpx
 
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
-GRPC_ADDR = os.getenv("GRPC_ADDR", "localhost:50051")
 
 def call_ctx() -> None:
     with httpx.Client(base_url=API_BASE) as client:
         client.get("/v1/orders")
         client.get("https://external.example.com/health")
-    with grpc.insecure_channel(GRPC_ADDR) as channel:
-        stub = PaymentServiceStub(channel)
-        stub.Charge(None)
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
+    calls = data["outbound_calls"]
     assert any(c["base"] == "API_BASE" and c["path"] == "/v1/orders" for c in calls)
     assert any(
         c["base"] == "" and c["path"] == "https://external.example.com/health" for c in calls
+    )
+
+
+def test_grpc_channel_context_manager(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os, grpc
+
+GRPC_ADDR = os.getenv("GRPC_ADDR", "localhost:50051")
+
+def call_ctx() -> None:
+    with grpc.insecure_channel(GRPC_ADDR) as channel:
+        stub = PaymentServiceStub(channel)
+        stub.Charge(None)
+"""
+        }
     )
     assert any(
         c["protocol"] == "grpc"
         and c["base"] == "GRPC_ADDR"
         and c["path"] == "PaymentService/Charge"
-        for c in calls
+        for c in data["outbound_calls"]
     )
 
 
@@ -312,7 +318,7 @@ metadata:
     assert ("recommendationservice", "productcatalogservice") in edges
 
 
-def test_custom_sdk_override_is_preserved_across_extract(tmp_path: Path) -> None:
+def test_custom_sdk_override_preserved(extract: ExtractFn) -> None:
     orig_stripe = get_sdk_specs()["stripe"]
     register_sdk_spec(
         SdkSpec(
@@ -323,32 +329,45 @@ def test_custom_sdk_override_is_preserved_across_extract(tmp_path: Path) -> None
         )
     )
     try:
-        (tmp_path / "pay.py").write_text(
-            "import stripe\n"
-            "def pay() -> None:\n"
-            "    stripe.Charge.custom_charge()\n"
-            "    stripe.Charge.create()\n",
-            encoding="utf-8",
+        data = extract(
+            {
+                "pay.py": (
+                    "import stripe\n"
+                    "def pay() -> None:\n"
+                    "    stripe.Charge.custom_charge()\n"
+                    "    stripe.Charge.create()\n"
+                )
+            }
         )
-        out = tmp_path / "facts.json"
-        assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-        calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-        assert [c["path"] for c in calls] == ["stripe/Charge.custom_charge"]
+        assert [c["path"] for c in data["outbound_calls"]] == ["stripe/Charge.custom_charge"]
     finally:
         register_sdk_spec(orig_stripe)
 
 
-def test_url_augmented_fstring_and_declarative_subresource_sdk(tmp_path: Path) -> None:
-    (tmp_path / "app.py").write_text(
-        """import requests
-import braintree
-from jira import JIRA
+def test_url_augmented_fstring(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """import requests
 
 def run(uid: str) -> None:
     url = "https://api.example.com/v1/"
     url += f"{uid}"
     requests.get(url)
+"""
+        }
+    )
+    paths = [c["path"] for c in data["outbound_calls"]]
+    assert all("__param__" not in p for p in paths)
+    assert paths == ["https://api.example.com/v1/"]
 
+
+def test_sdk_chained_and_subresource_calls(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """import braintree
+from jira import JIRA
+
+def run() -> None:
     gw = braintree.BraintreeGateway()
     tx = gw.transaction
     tx.sale({"amount": "10"})
@@ -356,92 +375,73 @@ def run(uid: str) -> None:
     jira_client = JIRA("https://jira.example.com")
     issue = jira_client.issue("PROJ-1")
     issue.update(summary="fixed")
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-    paths = [c["path"] for c in calls]
+    paths = [c["path"] for c in data["outbound_calls"]]
     assert "braintree/transaction.sale" in paths
     assert "jira/issue.update" in paths
-    assert all("__param__" not in p for p in paths)
 
 
-def test_cross_file_config_and_http_wrapper_scoping(tmp_path: Path) -> None:
-    (tmp_path / "svc_a").mkdir()
-    (tmp_path / "svc_b").mkdir()
-    (tmp_path / "svc_a" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "svc_b" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "svc_a" / "config.py").write_text(
-        "import os\n"
-        "\n"
-        "BILLING_URL = os.environ['BILLING_URL']\n"
-        "url = os.getenv('LEAKED_URL', 'http://ignored.local')\n",
-        encoding="utf-8",
+def test_cross_file_config_scoping(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc_a/__init__.py": "",
+            "svc_b/__init__.py": "",
+            "svc_a/config.py": (
+                "import os\n\n"
+                "BILLING_URL = os.environ['BILLING_URL']\n"
+                "url = os.getenv('LEAKED_URL', 'http://ignored.local')\n"
+            ),
+            "svc_a/settings.py": "import os\n\nWEBHOOK_URL = os.environ['WEBHOOK_URL']\n",
+            "svc_a/client.py": (
+                "import requests\n"
+                "from django.conf import settings\n"
+                "from svc_a import config as cfg\n\n"
+                "def send_events():\n"
+                "    requests.get(cfg.BILLING_URL)\n"
+                "    requests.post(settings.WEBHOOK_URL)\n"
+            ),
+            "svc_b/row_caller.py": (
+                "import requests\n\n"
+                "def call_row(row):\n"
+                "    return requests.post(row.url)\n"
+            ),
+        }
     )
-    (tmp_path / "svc_a" / "settings.py").write_text(
-        "import os\n"
-        "\n"
-        "WEBHOOK_URL = os.environ['WEBHOOK_URL']\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "svc_a" / "client.py").write_text(
-        "import requests\n"
-        "from django.conf import settings\n"
-        "from svc_a import config as cfg\n"
-        "\n"
-        "def send_events():\n"
-        "    requests.get(cfg.BILLING_URL)\n"
-        "    requests.post(settings.WEBHOOK_URL)\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "svc_b" / "row_caller.py").write_text(
-        "import requests\n"
-        "\n"
-        "def call_row(row):\n"
-        "    return requests.post(row.url)\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "svc_a" / "wrappers.py").write_text(
-        "import requests\n"
-        "\n"
-        "def dispatch_req(path: str):\n"
-        "    return requests.get(f'https://a.example.com/{path}')\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "svc_b" / "wrappers.py").write_text(
-        "def dispatch_req(path: str):\n"
-        "    return {'local': path}\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "svc_b" / "caller.py").write_text(
-        "from svc_b.wrappers import dispatch_req\n"
-        "\n"
-        "def run():\n"
-        "    return dispatch_req('ok')\n",
-        encoding="utf-8",
-    )
-
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-
-    a_calls = [c for c in calls if c["file"].endswith("svc_a/client.py")]
-    a_bases = {c["base"] for c in a_calls}
+    calls = data["outbound_calls"]
+    a_bases = {c["base"] for c in calls if c["file"].endswith("svc_a/client.py")}
     assert any("BILLING_URL" in b for b in a_bases)
     assert any("WEBHOOK_URL" in b for b in a_bases)
-
-    b_row = [c for c in calls if c["file"].endswith("svc_b/row_caller.py")]
-    assert b_row == []
+    assert [c for c in calls if c["file"].endswith("svc_b/row_caller.py")] == []
     assert not any("LEAKED_URL" in c["base"] for c in calls)
 
-    assert not any(c["file"].endswith("svc_b/caller.py") for c in calls)
+
+def test_cross_file_http_wrapper_isolation(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc_a/__init__.py": "",
+            "svc_b/__init__.py": "",
+            "svc_a/wrappers.py": (
+                "import requests\n\n"
+                "def dispatch_req(path: str):\n"
+                "    return requests.get(f'https://a.example.com/{path}')\n"
+            ),
+            "svc_b/wrappers.py": "def dispatch_req(path: str):\n    return {'local': path}\n",
+            "svc_b/caller.py": (
+                "from svc_b.wrappers import dispatch_req\n\n"
+                "def run():\n"
+                "    return dispatch_req('ok')\n"
+            ),
+        }
+    )
+    assert not any(c["file"].endswith("svc_b/caller.py") for c in data["outbound_calls"])
 
 
-def test_sdk_dispatch_method_from_spec_and_clean_unregister(tmp_path: Path) -> None:
-    (tmp_path / "slack_and_other.py").write_text(
-        """from slack_sdk import WebClient
+def test_sdk_dispatch_method_scoping(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "slack_and_other.py": """from slack_sdk import WebClient
 
 def make_call(client: WebClient, endpoint: str):
     return client.api_call(endpoint)
@@ -455,10 +455,31 @@ class CustomService:
 
 def call_custom(svc: CustomService) -> None:
     svc.api_call("local_only")
-""",
-        encoding="utf-8",
+"""
+        }
     )
-    out = tmp_path / "facts.json"
-    assert main(["extract", str(tmp_path), "--out", str(out)]) == 0
-    calls = json.loads(out.read_text(encoding="utf-8"))["outbound_calls"]
-    assert [c["path"] for c in calls] == ["slack_sdk/users.info"]
+    assert [c["path"] for c in data["outbound_calls"]] == ["slack_sdk/users.info"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_path"),
+    [
+        (
+            "import anthropic\n"
+            "client = anthropic.Anthropic()\n"
+            "def ask():\n"
+            "    return client.messages.create(model='claude', messages=[])\n",
+            "anthropic/messages.create",
+        ),
+        (
+            "from twilio.rest import Client\n"
+            "client = Client('sid', 'tok')\n"
+            "def send():\n"
+            "    return client.messages.create(to='+1', from_='+2', body='hi')\n",
+            "twilio/messages.create",
+        ),
+    ],
+)
+def test_builtin_general_sdks(extract: ExtractFn, code: str, expected_path: str) -> None:
+    data = extract({"sdk.py": code})
+    assert [c["path"] for c in data["outbound_calls"]] == [expected_path]

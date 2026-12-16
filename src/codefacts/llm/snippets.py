@@ -22,6 +22,7 @@ class SnippetLanguageSpec:
 
 
 _SNIPPET_SPECS: dict[str, SnippetLanguageSpec] = {}
+# TODO(M3): register Go and Java tree-sitter specs for snippet cutting
 
 
 def register_snippet_language(suffixes: tuple[str, ...], spec: SnippetLanguageSpec) -> None:

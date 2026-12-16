@@ -1,10 +1,10 @@
 # Known Limitations
 
-`codefacts` runs static analysis on source files without executing target code or importing project modules (with an optional `--llm` resolution step). The patterns below cannot be resolved statically and are recorded in `unresolved` or noted as known gaps.
+`codefacts` inspects source files statically without executing or importing target code. Anything whose destination is only decided at runtime is either recorded in `unresolved` or left out as noted below.
 
-## Dynamic table names from configuration
+## Config-driven table or collection names
 
-When a table or vector-store name comes from an environment variable or runtime config (for example, `microservices-demo/src/shoppingassistantservice/shoppingassistantservice.py`):
+When a table or vector-store collection is read from environment variables or runtime configuration, the static pass cannot know the concrete table name:
 
 ```python
 vectorstore = AlloyDBVectorStore.create_sync(
@@ -15,42 +15,28 @@ vectorstore = AlloyDBVectorStore.create_sync(
 vectorstore.similarity_search(query)
 ```
 
-`codefacts` records an `unresolved` entry with `kind: "db_access"` and reason `"VectorStore table_name comes from configuration variable"`.
+These sites are emitted as `unresolved` (`kind: "db_access"`) rather than guessed.
 
-## URLs passed as untyped arguments or loaded from the database
+## Dynamic HTTP targets
 
-When an HTTP call uses a URL parameter whose callers or values are not statically visible in scope (such as webhook targets loaded from the database in `saleor/webhook/transport/asynchronous/transport.py` or `dispatch/plugins/dispatch_zoom/client.py`):
+Calls whose URL comes from an untyped parameter, a database record (such as webhook subscriptions), or an external plugin configuration without in-scope callers are flagged under `unresolved` (`kind: "outbound_call"`).
 
-```python
-def send_webhook(target_url: str, payload: bytes) -> None:
-    requests.post(target_url, data=payload)
-```
+## Untyped Django models
 
-`codefacts` records an `unresolved` entry with `kind: "outbound_call"` instead of guessing a base or path.
+Helper functions that accept a bare `model_cls` parameter without type annotations (e.g. `model_cls.objects.count()`) cannot be tied to a concrete table statically and are logged as `unresolved` (`kind: "db_access"`).
 
-## Dynamic Django model parameters
+## Standalone scripts in monorepos
 
-When a helper accepts an untyped model class parameter:
-
-```python
-def count_rows(model_cls):
-    return model_cls.objects.count()
-```
-
-`codefacts` records an `unresolved` entry with `kind: "db_access"` and reason `"Dynamic Django model 'model_cls' cannot be statically resolved"`.
-
-## Standalone manual CLI scripts
-
-Manual test scripts such as `microservices-demo/src/emailservice/email_client.py` and `src/recommendationservice/client.py` open gRPC channels to `localhost:8080` or `[::]:8080`. `codefacts` reports them as `grpc` `outbound_calls`, even though they are excluded from `truth/microservices-demo.json`.
+Manual test scripts (for example `email_client.py` or `client.py` in `microservices-demo`) that open gRPC channels to `localhost:8080` or `[::]:8080` are still reported as `outbound_calls` because they are valid `.py` files outside `tests/`.
 
 ## Incremental cache (`--previous`)
 
 `--previous` skips Pass 2 extraction for files whose `sha256` digest is unchanged. If a callee or model definition changes in one file while an unchanged caller relies on it, run without `--previous` for a full re-extraction.
 
-## Optional `--llm` resolution
+## Optional `--llm` pass
 
-`--llm` only resolves `unresolved` items with `kind` `"db_access"` or `"log_write"` and enriches missing `from` lineage on `log_writes`. Any table or column not present in `--tables` or indexed ORM schemas is discarded to prevent hallucinations.
+`--llm` only resolves `unresolved` items with `kind` `"db_access"` or `"log_write"` and fills missing `from` lineage on `log_writes`. Any table or column not present in `--tables` or indexed ORM schemas is discarded.
 
-## Not implemented yet
+## Pending languages
 
-- Go and Java language analyzers (planned)
+Go and Java analyzers are not implemented yet (planned for M3).

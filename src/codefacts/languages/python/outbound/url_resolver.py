@@ -27,7 +27,7 @@ class _UrlResolveCtx:
 
 def split_url(raw: str, config_names: set[str]) -> tuple[str, str]:
     """Split a static URL string into (base_config_name, path)."""
-    # Strip query strings so path matching/normalization compares route templates stably.
+    # drop query strings so route templates normalize consistently
     cleaned = raw.split("?", 1)[0].strip()
     if not cleaned:
         return "", ""
@@ -172,6 +172,7 @@ def _resolve_call_url(node: Node, uctx: _UrlResolveCtx, depth: int) -> list[tupl
         attr = node_text(func_node.child_by_field_name("attribute"), uctx.src)
         obj_node = func_node.child_by_field_name("object")
         if attr == "format" and obj_node is not None and obj_node.type == "string":
+            # TODO: handle str.format(**kwargs) named placeholders in addition to positional args
             template = strip_quotes(node_text(obj_node, uctx.src))
             resolved_args: list[tuple[str, str]] = []
             for arg_node in call_pos_args:

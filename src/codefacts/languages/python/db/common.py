@@ -1,5 +1,3 @@
-"""Shared small helpers and context dataclasses for Python DB access extractors."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping

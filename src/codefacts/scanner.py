@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 
+# TODO: support .gitignore or repo-specific exclude lists for non-standard fixture dirs
 SKIP_DIRS = frozenset(
     {
         ".git",
