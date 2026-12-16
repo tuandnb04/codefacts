@@ -13,19 +13,21 @@ from codefacts.languages.python.ast_utils import (
     collect_scope,
     enclosing_class_name,
     eval_string_expr,
+    iter_dict_literal_entries,
     node_text,
+    param_names,
     parse_imports,
     strip_quotes,
     unwind_call_chain,
     walk,
 )
+from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.indexing.models import (
     DispatchWrapperSpec,
     EnvWrapperSpec,
+    LogFieldTemplate,
     RepoIndex,
     SdkFactorySpec,
-    extract_dict_log_templates,
-    param_names,
 )
 from codefacts.registry import SdkSpec, get_sdk_specs
 
@@ -126,6 +128,58 @@ def _index_dispatch_wrapper(
                         idx.dispatch_wrapper_names.add(fn_name)
 
 
+def _extract_dict_log_templates(dict_node: Node, src: bytes) -> list[LogFieldTemplate]:
+    templates: list[LogFieldTemplate] = []
+    for full_k, value_node in iter_dict_literal_entries(dict_node, src):
+        if value_node.type == "attribute":
+            obj_name = node_text(value_node.child_by_field_name("object"), src).split(".")[-1]
+            attr_name = node_text(value_node.child_by_field_name("attribute"), src)
+            templates.append(LogFieldTemplate(name=full_k, obj_hint=obj_name, attr_name=attr_name))
+        else:
+            templates.append(LogFieldTemplate(name=full_k, obj_hint="", attr_name=""))
+    return templates
+
+
+def _resolve_factory_hint(spec: SdkFactorySpec, pos_args: list[Node], src: bytes) -> str:
+    if (
+        not spec.service_hint
+        and spec.service_param_idx is not None
+        and spec.service_param_idx < len(pos_args)
+        and pos_args[spec.service_param_idx].type == "string"
+    ):
+        return strip_quotes(node_text(pos_args[spec.service_param_idx], src))
+    return spec.service_hint
+
+
+def resolve_direct_sdk_factory(
+    call_node: Node, src: bytes, idx: RepoIndex
+) -> tuple[str, str] | None:
+    """Resolve `factory(...)` against indexed Pass 1 `sdk_factories`."""
+    callee_short = node_text(call_node.child_by_field_name("function"), src).split(".")[-1]
+    factory_spec = idx.sdk_factories.get(callee_short)
+    if factory_spec is None:
+        return None
+    pos_args, _ = call_args(call_node)
+    return factory_spec.sdk_name, _resolve_factory_hint(factory_spec, pos_args, src)
+
+
+def resolve_chained_sdk_factory(
+    call_node: Node, src: bytes, idx: RepoIndex
+) -> tuple[str, str] | None:
+    """Resolve `factory(...).resource(...)` chains against indexed Pass 1 `sdk_factories`."""
+    root_expr, root_steps = unwind_call_chain(call_node, src)
+    if root_expr.type != "call" or not root_steps:
+        return None
+    root_fn = node_text(root_expr.child_by_field_name("function"), src).split(".")[-1]
+    factory_spec = idx.sdk_factories.get(root_fn)
+    if factory_spec is None:
+        return None
+    root_pos_args, _ = call_args(root_expr)
+    hint = _resolve_factory_hint(factory_spec, root_pos_args, src)
+    step_str = ".".join(step[0] for step in root_steps)
+    return factory_spec.sdk_name, f"{hint}.{step_str}" if hint else step_str
+
+
 def _match_sdk_factory(
     rhs_node: Node,
     active_specs: dict[str, SdkSpec],
@@ -143,6 +197,32 @@ def _match_sdk_factory(
     return None
 
 
+def _find_assigned_rhs(body: Node, var_name: str, src: bytes) -> Node | None:
+    for body_stmt in body.named_children:
+        if body_stmt.type != "expression_statement" or not body_stmt.named_children:
+            continue
+        expr_stmt = body_stmt.named_children[0]
+        if (
+            expr_stmt.type == "assignment"
+            and node_text(expr_stmt.child_by_field_name("left"), src) == var_name
+        ):
+            return expr_stmt.child_by_field_name("right")
+    return None
+
+
+def _extract_django_qs_factory_model(ret_val: Node, src: bytes, idx: RepoIndex) -> str | None:
+    root, steps = unwind_call_chain(ret_val, src)
+    if (
+        not steps
+        or root.type != "attribute"
+        or node_text(root.child_by_field_name("attribute"), src) != "objects"
+        or any(step[0] in _DJANGO_TERMINAL_OPS for step in steps)
+    ):
+        return None
+    model_name = node_text(root.child_by_field_name("object"), src).split(".")[-1].strip()
+    return model_name if model_name in idx.django_models else None
+
+
 def _index_return_artifacts(
     fn_node: Node,
     fn_name: str,
@@ -154,75 +234,54 @@ def _index_return_artifacts(
     src: bytes,
     idx: RepoIndex,
 ) -> None:
+    fn_scope = collect_scope(fn_node, src, idx.global_constants)
+    scope_consts = ChainMap(fn_scope.var_strings, idx.global_constants)
+
     for ret in walk(body):
         if ret.type != "return_statement" or not ret.named_children:
             continue
         ret_val = ret.named_children[0]
         if ret_val.type == "call":
-            ret_text = node_text(ret_val, src)
-            if ".objects." in ret_text:
-                after_obj = ret_text.split(".objects.", 1)[1]
-                if not any(f".{op}(" in f".{after_obj}" for op in _DJANGO_TERMINAL_OPS):
-                    model_name = ret_text.split(".objects.", 1)[0].split(".")[-1].strip()
-                    if model_name in idx.django_models:
-                        if is_method and cls_scope_name:
-                            idx.class_qs_factories.setdefault(
-                                (cls_scope_name, fn_name), model_name
-                            )
-                        else:
-                            idx.qs_factories.setdefault(fn_name, model_name)
-        fn_scope = collect_scope(fn_node, src, idx.global_constants)
-        sql_val = eval_string_expr(
-            ret_val, src, ChainMap(fn_scope.var_strings, idx.global_constants)
-        )
+            qs_model = _extract_django_qs_factory_model(ret_val, src, idx)
+            if qs_model is not None:
+                if is_method and cls_scope_name:
+                    idx.class_qs_factories.setdefault((cls_scope_name, fn_name), qs_model)
+                else:
+                    idx.qs_factories.setdefault(fn_name, qs_model)
+
+        sql_val = eval_string_expr(ret_val, src, scope_consts)
         if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
             idx.sql_builders[fn_name] = sql_val
+
         if ret_val.type == "dictionary":
-            templates = extract_dict_log_templates(ret_val, src)
+            templates = _extract_dict_log_templates(ret_val, src)
             if templates:
                 idx.log_helpers[fn_name] = templates
             continue
+
         if ret_val.type == "identifier":
-            ret_var = node_text(ret_val, src)
-            for body_stmt in body.named_children:
-                if body_stmt.type == "expression_statement" and body_stmt.named_children:
-                    expr_stmt = body_stmt.named_children[0]
-                    if (
-                        expr_stmt.type == "assignment"
-                        and node_text(expr_stmt.child_by_field_name("left"), src) == ret_var
-                    ):
-                        rhs_node = expr_stmt.child_by_field_name("right")
-                        if rhs_node is not None and rhs_node.type == "dictionary":
-                            templates = extract_dict_log_templates(rhs_node, src)
-                            if templates:
-                                idx.log_helpers[fn_name] = templates
-                            break
-                        if rhs_node is not None and rhs_node.type == "call" and active_specs:
-                            matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
-                            if matched_sdk:
-                                idx.sdk_factories[fn_name] = SdkFactorySpec(sdk_name=matched_sdk)
-                                break
+            rhs_node = _find_assigned_rhs(body, node_text(ret_val, src), src)
+            if rhs_node is not None and rhs_node.type == "dictionary":
+                templates = _extract_dict_log_templates(rhs_node, src)
+                if templates:
+                    idx.log_helpers[fn_name] = templates
+            elif rhs_node is not None and rhs_node.type == "call" and active_specs:
+                matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
+                if matched_sdk:
+                    idx.sdk_factories[fn_name] = SdkFactorySpec(sdk_name=matched_sdk)
             continue
+
         if ret_val.type in ("tuple", "expression_list") and active_specs:
             for elem in ret_val.named_children:
                 if elem.type != "identifier":
                     continue
-                elem_var = node_text(elem, src)
-                for body_stmt in body.named_children:
-                    if body_stmt.type == "expression_statement" and body_stmt.named_children:
-                        expr_stmt = body_stmt.named_children[0]
-                        if (
-                            expr_stmt.type == "assignment"
-                            and node_text(expr_stmt.child_by_field_name("left"), src) == elem_var
-                        ):
-                            rhs_node = expr_stmt.child_by_field_name("right")
-                            if rhs_node is not None and rhs_node.type == "call":
-                                matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
-                                if matched_sdk:
-                                    idx.sdk_factories[fn_name] = SdkFactorySpec(
-                                        sdk_name=matched_sdk
-                                    )
-                                    break
+                rhs_node = _find_assigned_rhs(body, node_text(elem, src), src)
+                if rhs_node is not None and rhs_node.type == "call":
+                    matched_sdk = _match_sdk_factory(rhs_node, active_specs, src)
+                    if matched_sdk:
+                        idx.sdk_factories[fn_name] = SdkFactorySpec(sdk_name=matched_sdk)
+                        break
+
         ret_calls = (
             [ret_val]
             if ret_val.type == "call"
@@ -318,31 +377,13 @@ def _index_init_assignments(
             continue
         attr_name = node_text(assign_left.child_by_field_name("attribute"), src)
         if attr_name == "extra" and assign_right.type == "dictionary":
-            templates = extract_dict_log_templates(assign_right, src)
+            templates = _extract_dict_log_templates(assign_right, src)
             if templates:
                 idx.class_extra_fields[class_name] = templates
         elif assign_right.type == "call":
             callee_name = node_text(assign_right.child_by_field_name("function"), src)
             callee_short = callee_name.split(".")[-1]
-            is_http_client = (
-                callee_name
-                in (
-                    "requests.Session",
-                    "requests_hardened.Manager",
-                    "httpx.Client",
-                    "httpx.AsyncClient",
-                    "aiohttp.ClientSession",
-                    "urllib3.PoolManager",
-                )
-                or (
-                    callee_short == "Session"
-                    and imap.has_package("requests")
-                    and not imap.symbols.get("Session", ("", ""))[0].startswith("sqlalchemy")
-                )
-                or (callee_short in ("Client", "AsyncClient") and imap.has_package("httpx"))
-                or (callee_short == "ClientSession" and imap.has_package("aiohttp"))
-            )
-            if is_http_client:
+            if is_http_client_ctor(callee_name, imap):
                 _, call_kwargs = call_args(assign_right)
                 base_cfg, base_pfx = "", ""
                 base_node = call_kwargs.get("base_url")
@@ -412,7 +453,7 @@ def index_class_attributes(
                         if sub.type == "return_statement" and sub.named_children:
                             ret_val = sub.named_children[0]
                             if ret_val.type == "dictionary":
-                                templates = extract_dict_log_templates(ret_val, src)
+                                templates = _extract_dict_log_templates(ret_val, src)
                                 if templates:
                                     idx.class_extra_fields[class_name] = templates
                                 break
@@ -441,41 +482,14 @@ def _collect_local_sdks(
         target_name = node_text(assign_left, src)
         callee_name = node_text(assign_right.child_by_field_name("function"), src)
         callee_short = callee_name.split(".")[-1]
-        pos_args, _ = call_args(assign_right)
-        if callee_short in idx.sdk_factories:
-            factory_spec = idx.sdk_factories[callee_short]
-            hint = factory_spec.service_hint
-            if (
-                not hint
-                and factory_spec.service_param_idx is not None
-                and factory_spec.service_param_idx < len(pos_args)
-                and pos_args[factory_spec.service_param_idx].type == "string"
-            ):
-                hint = strip_quotes(node_text(pos_args[factory_spec.service_param_idx], src))
-            local_sdks[target_name] = (factory_spec.sdk_name, hint)
+        direct_factory = resolve_direct_sdk_factory(assign_right, src, idx)
+        if direct_factory is not None:
+            local_sdks[target_name] = direct_factory
             continue
-        root_expr, root_steps = unwind_call_chain(assign_right, src)
-        if root_expr.type == "call" and root_steps:
-            root_fn = node_text(root_expr.child_by_field_name("function"), src).split(".")[-1]
-            if root_fn in idx.sdk_factories:
-                factory_spec = idx.sdk_factories[root_fn]
-                root_pos_args, _ = call_args(root_expr)
-                hint = factory_spec.service_hint
-                if (
-                    not hint
-                    and factory_spec.service_param_idx is not None
-                    and factory_spec.service_param_idx < len(root_pos_args)
-                    and root_pos_args[factory_spec.service_param_idx].type == "string"
-                ):
-                    hint = strip_quotes(
-                        node_text(root_pos_args[factory_spec.service_param_idx], src)
-                    )
-                step_str = ".".join(s[0] for s in root_steps)
-                local_sdks[target_name] = (
-                    factory_spec.sdk_name,
-                    f"{hint}.{step_str}" if hint else step_str,
-                )
-                continue
+        chained_factory = resolve_chained_sdk_factory(assign_right, src, idx)
+        if chained_factory is not None:
+            local_sdks[target_name] = chained_factory
+            continue
         for sdk_name, sdk_spec in specs.items():
             if any(imap.has_package(imp) for imp in sdk_spec.imports) and (
                 callee_short in sdk_spec.client_classes

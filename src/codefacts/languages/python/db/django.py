@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
-    FunctionScope,
     call_args,
     eval_string_expr,
     node_text,
@@ -19,7 +16,9 @@ from codefacts.languages.python.db.common import literal_str
 from codefacts.languages.python.db.django_resolve import (
     DJANGO_READ_OPS,
     DJANGO_WRITE_OPS,
+    DjangoCallContext,
     extract_lookup_strings,
+    iter_q_calls,
     resolve_relation_path_models,
 )
 from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
@@ -180,32 +179,31 @@ def _extract_q_filters(
     index: RepoIndex,
     state: _DjangoChainState,
 ) -> None:
-    for node in walk(q_node):
-        if (
-            node.type == "call"
-            and node_text(node.child_by_field_name("function"), src).split(".")[-1] == "Q"
-        ):
-            _, q_kwargs = call_args(node)
-            for key, value_node in q_kwargs.items():
-                _map_django_field(model, key, value_node, src, index, state)
+    for node in iter_q_calls(q_node, src):
+        _, q_kwargs = call_args(node)
+        for key, value_node in q_kwargs.items():
+            _map_django_field(model, key, value_node, src, index, state)
 
 
 def extract_django_chain(
     dj_model: DjangoModelInfo,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    consts: Mapping[str, str],
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
+    dj_ctx: DjangoCallContext,
 ) -> None:
     """Emit DbAccess facts for a resolved Django ORM call chain."""
+    rel_path, line, fn, src, scope, consts, index, ctx, accesses, unresolved = (
+        dj_ctx.rel_path,
+        dj_ctx.line,
+        dj_ctx.fn,
+        dj_ctx.src,
+        dj_ctx.scope,
+        dj_ctx.consts,
+        dj_ctx.index,
+        dj_ctx.ctx,
+        dj_ctx.accesses,
+        dj_ctx.unresolved,
+    )
     if dj_model.abstract or step_names == ["none"]:
         return
     if "raw" in step_names:

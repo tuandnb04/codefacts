@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from tree_sitter import Node
 
@@ -16,6 +17,7 @@ from codefacts.languages.python.ast_utils import (
     node_text,
     strip_quotes,
     unwind_call_chain,
+    walk,
 )
 from codefacts.languages.python.db.common import snake_to_model
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
@@ -80,6 +82,33 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
+
+
+@dataclass(frozen=True)
+class DjangoCallContext:
+    """Shared per-call-site state passed across Django target resolution and emission."""
+
+    rel_path: str
+    line: int
+    fn: str
+    src: bytes
+    scope: FunctionScope
+    imap: ImportMap
+    consts: Mapping[str, str]
+    index: RepoIndex
+    ctx: AnalyzerContext
+    accesses: list[DbAccess]
+    unresolved: list[UnresolvedItem]
+
+
+def iter_q_calls(node: Node, src: bytes) -> list[Node]:
+    """Return all `Q(...)` call AST nodes nested within `node`."""
+    return [
+        cur
+        for cur in walk(node)
+        if cur.type == "call"
+        and node_text(cur.child_by_field_name("function"), src).split(".")[-1] == "Q"
+    ]
 
 
 def is_non_queryset_rhs(rhs: Node, src: bytes) -> bool:
@@ -461,23 +490,34 @@ def extract_lookup_strings(
     return out
 
 
+def _emit_dynamic_model_unresolved(dj_ctx: DjangoCallContext, model_ref: str) -> None:
+    dj_ctx.unresolved.append(
+        UnresolvedItem(
+            file=dj_ctx.rel_path,
+            line=dj_ctx.line,
+            kind="db_access",
+            reason=f"Dynamic Django model '{model_ref}' cannot be statically resolved",
+        )
+    )
+
+
 def _resolve_manager_target(
     root: Node,
     step_names: list[str],
     node: Node,
-    rel_path: str,
-    line: int,
-    src: bytes,
-    scope: FunctionScope,
-    imap: ImportMap,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    unresolved: list[UnresolvedItem],
+    dj_ctx: DjangoCallContext,
 ) -> tuple[list[DjangoModelInfo], bool, bool]:
     """Resolve `Model.objects...` or `instance.rel_set...` attribute roots.
 
     Returns (models, is_dj_chain, handled).
     """
+    src, scope, imap, index, ctx = (
+        dj_ctx.src,
+        dj_ctx.scope,
+        dj_ctx.imap,
+        dj_ctx.index,
+        dj_ctx.ctx,
+    )
     dj_models: list[DjangoModelInfo] = []
     root_obj = root.child_by_field_name("object")
     root_attr = node_text(root.child_by_field_name("attribute"), src)
@@ -521,28 +561,10 @@ def _resolve_manager_target(
                     return [
                         DjangoModelInfo(name=root_obj_short, app_label="", table=table_guess)
                     ], True, False
-                unresolved.append(
-                    UnresolvedItem(
-                        file=rel_path,
-                        line=line,
-                        kind="db_access",
-                        reason=(
-                            f"Dynamic Django model '{root_obj_text}' cannot be statically resolved"
-                        ),
-                    )
-                )
+                _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
                 return [], False, True
             if root_obj.type == "identifier":
-                unresolved.append(
-                    UnresolvedItem(
-                        file=rel_path,
-                        line=line,
-                        kind="db_access",
-                        reason=(
-                            f"Dynamic Django model '{root_obj_text}' cannot be statically resolved"
-                        ),
-                    )
-                )
+                _emit_dynamic_model_unresolved(dj_ctx, root_obj_text)
                 return [], False, True
         return [], False, False
 
@@ -577,33 +599,35 @@ def _resolve_manager_target(
 def _try_instance_write(
     root: Node,
     step_names: list[str],
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
+    dj_ctx: DjangoCallContext,
 ) -> bool:
-    instance_model = resolve_expr_model(root, src, scope, index, ctx=ctx)
+    instance_model = resolve_expr_model(
+        root, dj_ctx.src, dj_ctx.scope, dj_ctx.index, ctx=dj_ctx.ctx
+    )
     if instance_model is None or instance_model.abstract:
         return False
     first_step = step_names[0]
     if first_step in ("save", "delete", "refresh_from_db") or (
-        first_step in index.django_write_methods.get(instance_model.name, ())
+        first_step in dj_ctx.index.django_write_methods.get(instance_model.name, ())
         and first_step.startswith(("save_", "delete_"))
     ):
-        table = index.resolve_table(instance_model.table, ctx)
+        table = dj_ctx.index.resolve_table(instance_model.table, dj_ctx.ctx)
         if table:
             op = "read" if first_step == "refresh_from_db" else "write"
-            accesses.append(DbAccess(file=rel_path, line=line, function=fn, op=op, table=table))
+            dj_ctx.accesses.append(
+                DbAccess(
+                    file=dj_ctx.rel_path,
+                    line=dj_ctx.line,
+                    function=dj_ctx.fn,
+                    op=op,
+                    table=table,
+                )
+            )
         else:
-            unresolved.append(
+            dj_ctx.unresolved.append(
                 UnresolvedItem(
-                    file=rel_path,
-                    line=line,
+                    file=dj_ctx.rel_path,
+                    line=dj_ctx.line,
                     kind="db_access",
                     reason=f"Table '{instance_model.table}' not in --tables whitelist",
                 )
@@ -617,32 +641,20 @@ def resolve_django_target(
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     step_names: list[str],
     node: Node,
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    imap: ImportMap,
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-    unresolved: list[UnresolvedItem],
+    dj_ctx: DjangoCallContext,
 ) -> tuple[list[DjangoModelInfo], bool]:
     """Resolve a chained call's root to Django model(s) or emit an unresolved/instance write."""
+    src, scope, index, ctx = dj_ctx.src, dj_ctx.scope, dj_ctx.index, dj_ctx.ctx
     dj_models: list[DjangoModelInfo] = []
     is_dj_chain = False
 
     if root.type == "attribute":
-        dj_models, is_dj_chain, handled = _resolve_manager_target(
-            root, step_names, node, rel_path, line, src, scope, imap, index, ctx, unresolved
-        )
+        dj_models, is_dj_chain, handled = _resolve_manager_target(root, step_names, node, dj_ctx)
         if handled:
             return [], True
 
     if not is_dj_chain and len(steps) == 1:
-        if _try_instance_write(
-            root, step_names, rel_path, line, fn, src, scope, index, ctx, accesses, unresolved
-        ):
+        if _try_instance_write(root, step_names, dj_ctx):
             return [], True
 
     if not is_dj_chain and root.type == "call":
@@ -673,7 +685,7 @@ def resolve_django_target(
             if len(steps) == 1:
                 step0_name, _, step0_pos, step0_kw = steps[0]
                 if step0_name == "get" and not step0_kw:
-                    if not step0_pos or not any("Q(" in node_text(a, src) for a in step0_pos):
+                    if not step0_pos or not any(iter_q_calls(a, src) for a in step0_pos):
                         return [], False
                 elif step0_name == "values" and not step0_pos and not step0_kw:
                     if root_ident.endswith(("_map", "map", "dict", "mapping")):

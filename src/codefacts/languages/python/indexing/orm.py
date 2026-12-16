@@ -13,6 +13,7 @@ from codefacts.languages.python.ast_utils import (
     camel_to_snake,
     node_text,
     strip_quotes,
+    walk,
 )
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
@@ -142,10 +143,20 @@ def _parse_django_fields(
             info.custom_managers.add(fname)
             if short_fn and short_fn not in ("Manager",):
                 mgr_cls = short_fn
-                if "from_queryset" in node_text(right, src) and pos:
+                fn_target = right.child_by_field_name("function")
+                if short_fn == "from_queryset" and pos:
                     qs_cls = node_text(pos[0], src).split(".")[-1]
                     if qs_cls:
                         mgr_cls = qs_cls
+                elif fn_target is not None and fn_target.type == "call":
+                    inner_short = node_text(fn_target.child_by_field_name("function"), src).split(
+                        "."
+                    )[-1]
+                    inner_pos, _ = call_args(fn_target)
+                    if inner_short == "from_queryset" and inner_pos:
+                        qs_cls = node_text(inner_pos[0], src).split(".")[-1]
+                        if qs_cls:
+                            mgr_cls = qs_cls
                 if mgr_cls:
                     info.custom_managers.add(mgr_cls)
             continue
@@ -295,13 +306,26 @@ def index_orm_models(
                     explicit_schema = _parse_sa_table_args_schema(right, src)
                 elif right.type == "call":
                     fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
-                    right_text = node_text(right, src)
                     if fn_short in ("Column", "mapped_column"):
-                        if "primary_key=True" in right_text:
+                        col_pos_args, col_kw_args = call_args(right)
+                        if (
+                            "primary_key" in col_kw_args
+                            and node_text(col_kw_args["primary_key"], src) == "True"
+                        ):
                             pk_col = field_name
-                        match_fk = re.search(r'ForeignKey\(\s*["\']([^"\']+)["\']', right_text)
-                        if match_fk:
-                            fk_cols[match_fk.group(1).split(".")[0]] = field_name
+                        for sub_arg in col_pos_args:
+                            for sub in walk(sub_arg):
+                                if sub.type != "call":
+                                    continue
+                                sub_fn = node_text(sub.child_by_field_name("function"), src).split(
+                                    "."
+                                )[-1]
+                                if sub_fn == "ForeignKey":
+                                    fk_pos, _ = call_args(sub)
+                                    if fk_pos and fk_pos[0].type == "string":
+                                        fk_target = strip_quotes(node_text(fk_pos[0], src))
+                                        if fk_target:
+                                            fk_cols[fk_target.split(".")[0]] = field_name
                     elif fn_short == "relationship":
                         rel_pos_args, _ = call_args(right)
                         if rel_pos_args:

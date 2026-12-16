@@ -9,6 +9,7 @@ from tree_sitter import Node, Tree
 from codefacts.languages.python.ast_utils import (
     call_args,
     node_text,
+    param_names,
     parse_imports,
     strip_quotes,
     walk,
@@ -16,7 +17,6 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.indexing.models import (
     HttpWrapperSpec,
     RepoIndex,
-    param_names,
 )
 
 _HTTP_WRAPPER_LIBS = frozenset({"requests", "httpx", "aiohttp"})
@@ -60,7 +60,7 @@ def _find_wrapper_base_config(
 ) -> str:
     if initial_base:
         return initial_base
-    for config_name in idx.config_names:
+    for config_name in sorted(idx.config_names):
         if re.search(rf"\b{re.escape(config_name)}\b", url_text):
             return config_name
     if class_name:
@@ -69,6 +69,22 @@ def _find_wrapper_base_config(
             if candidate in idx.config_names:
                 return candidate
     return ""
+
+
+def _find_url_param_idx(url_text: str, params: list[str], *, skip_self: bool = False) -> int | None:
+    for param_idx, param_name in enumerate(params):
+        if skip_self and param_name in ("self", "cls"):
+            continue
+        if re.search(rf"\b{re.escape(param_name)}\b", url_text):
+            return param_idx
+    return None
+
+
+def _extract_forwarded_url_arg(call_node: Node, spec: HttpWrapperSpec) -> Node | None:
+    call_pos_args, call_kwargs = call_args(call_node)
+    if spec.url_param_idx < len(call_pos_args):
+        return call_pos_args[spec.url_param_idx]
+    return call_kwargs.get("url")
 
 
 def _resolve_forwarded_method(
@@ -134,9 +150,8 @@ def index_class_http_wrappers(
                     continue
                 url_node, method_str, method_param_idx = parsed
                 url_text = node_text(url_node, src)
-                for param_idx, param_name in enumerate(call_params):
-                    if not re.search(rf"\b{re.escape(param_name)}\b", url_text):
-                        continue
+                param_idx = _find_url_param_idx(url_text, call_params)
+                if param_idx is not None:
                     client_base = (
                         idx.class_http_clients[(class_name, obj_text.split(".", 1)[1])][0]
                         if is_self_client
@@ -150,7 +165,6 @@ def index_class_http_wrappers(
                         url_param_idx=param_idx,
                         base_config=base_cfg,
                     )
-                    break
 
     if not idx.class_http_wrappers:
         return
@@ -185,30 +199,24 @@ def index_class_http_wrappers(
                     if (class_name, callee_name) not in idx.class_http_wrappers:
                         continue
                     wrapper_spec = idx.class_http_wrappers[(class_name, callee_name)]
-                    call_pos_args, call_kwargs = call_args(call_node)
-                    url_arg = (
-                        call_pos_args[wrapper_spec.url_param_idx]
-                        if wrapper_spec.url_param_idx < len(call_pos_args)
-                        else call_kwargs.get("url")
-                    )
+                    url_arg = _extract_forwarded_url_arg(call_node, wrapper_spec)
                     if url_arg is None:
                         continue
-                    url_text = node_text(url_arg, src)
-                    for param_idx, param_name in enumerate(call_params):
-                        if not re.search(rf"\b{re.escape(param_name)}\b", url_text):
-                            continue
-                        method_str, method_param_idx = _resolve_forwarded_method(
-                            wrapper_spec, call_pos_args, call_params, src
-                        )
-                        idx.class_http_wrappers[(class_name, method_name)] = HttpWrapperSpec(
-                            name=method_name,
-                            method=method_str,
-                            method_param_idx=method_param_idx,
-                            url_param_idx=param_idx,
-                            base_config=wrapper_spec.base_config,
-                        )
-                        added = True
-                        break
+                    param_idx = _find_url_param_idx(node_text(url_arg, src), call_params)
+                    if param_idx is None:
+                        continue
+                    call_pos_args, _ = call_args(call_node)
+                    method_str, method_param_idx = _resolve_forwarded_method(
+                        wrapper_spec, call_pos_args, call_params, src
+                    )
+                    idx.class_http_wrappers[(class_name, method_name)] = HttpWrapperSpec(
+                        name=method_name,
+                        method=method_str,
+                        method_param_idx=method_param_idx,
+                        url_param_idx=param_idx,
+                        base_config=wrapper_spec.base_config,
+                    )
+                    added = True
         if not added:
             break
 
@@ -241,19 +249,16 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                         continue
                     url_node, method_str, method_param_idx = parsed
                     url_text = node_text(url_node, src)
-                    for param_idx, param_name in enumerate(raw_params):
-                        if param_name in ("self", "cls"):
-                            continue
-                        if re.search(rf"\b{re.escape(param_name)}\b", url_text):
-                            base_cfg = _find_wrapper_base_config(url_text, idx)
-                            idx.http_wrappers[fn_name] = HttpWrapperSpec(
-                                name=fn_name,
-                                method=method_str,
-                                method_param_idx=method_param_idx,
-                                url_param_idx=param_idx,
-                                base_config=base_cfg,
-                            )
-                            break
+                    param_idx = _find_url_param_idx(url_text, raw_params, skip_self=True)
+                    if param_idx is not None:
+                        base_cfg = _find_wrapper_base_config(url_text, idx)
+                        idx.http_wrappers[fn_name] = HttpWrapperSpec(
+                            name=fn_name,
+                            method=method_str,
+                            method_param_idx=method_param_idx,
+                            url_param_idx=param_idx,
+                            base_config=base_cfg,
+                        )
 
     if not idx.http_wrappers:
         return
@@ -279,29 +284,23 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], idx: RepoIn
                     if callee not in idx.http_wrappers:
                         continue
                     wrapper_spec = idx.http_wrappers[callee]
-                    call_pos_args, call_kwargs = call_args(call_node)
-                    url_arg = (
-                        call_pos_args[wrapper_spec.url_param_idx]
-                        if wrapper_spec.url_param_idx < len(call_pos_args)
-                        else call_kwargs.get("url")
-                    )
+                    url_arg = _extract_forwarded_url_arg(call_node, wrapper_spec)
                     if url_arg is None:
                         continue
-                    url_text = node_text(url_arg, src)
-                    for param_idx, param_name in enumerate(raw_params):
-                        if not re.search(rf"\b{re.escape(param_name)}\b", url_text):
-                            continue
-                        method_str, method_param_idx = _resolve_forwarded_method(
-                            wrapper_spec, call_pos_args, raw_params, src
-                        )
-                        idx.http_wrappers[fn_name] = HttpWrapperSpec(
-                            name=fn_name,
-                            method=method_str,
-                            method_param_idx=method_param_idx,
-                            url_param_idx=param_idx,
-                            base_config=wrapper_spec.base_config,
-                        )
-                        added = True
-                        break
+                    param_idx = _find_url_param_idx(node_text(url_arg, src), raw_params)
+                    if param_idx is None:
+                        continue
+                    call_pos_args, _ = call_args(call_node)
+                    method_str, method_param_idx = _resolve_forwarded_method(
+                        wrapper_spec, call_pos_args, raw_params, src
+                    )
+                    idx.http_wrappers[fn_name] = HttpWrapperSpec(
+                        name=fn_name,
+                        method=method_str,
+                        method_param_idx=method_param_idx,
+                        url_param_idx=param_idx,
+                        base_config=wrapper_spec.base_config,
+                    )
+                    added = True
         if not added:
             break

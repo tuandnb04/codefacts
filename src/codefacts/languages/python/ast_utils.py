@@ -101,6 +101,54 @@ def call_args(call_node: Node) -> tuple[list[Node], dict[str, Node]]:
     return pos, kw
 
 
+def param_names(fn_node: Node, src: bytes) -> list[str]:
+    """Return ordered parameter names of a function_definition node."""
+    params_n = fn_node.child_by_field_name("parameters")
+    if params_n is None:
+        return []
+    names: list[str] = []
+    for param in params_n.named_children:
+        if param.type == "identifier":
+            names.append(node_text(param, src))
+        elif param.type in ("default_parameter", "typed_parameter", "typed_default_parameter"):
+            for ch in param.named_children:
+                if ch.type == "identifier":
+                    names.append(node_text(ch, src))
+                    break
+    return names
+
+
+def iter_dict_literal_entries(
+    dict_node: Node,
+    src: bytes,
+    prefix: str = "",
+    *,
+    splat_vars: list[str] | None = None,
+) -> list[tuple[str, Node]]:
+    """Flatten nested dictionary literals into `(dotted_key, leaf_value_node)` pairs."""
+    entries: list[tuple[str, Node]] = []
+    for pair in dict_node.named_children:
+        if pair.type == "dictionary_splat" and splat_vars is not None:
+            for child in pair.named_children:
+                if child.type == "identifier":
+                    splat_vars.append(node_text(child, src))
+            continue
+        if pair.type != "pair":
+            continue
+        key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
+        val = pair.child_by_field_name("value")
+        if not key or val is None:
+            continue
+        full_key = f"{prefix}.{key}" if prefix else key
+        if val.type == "dictionary":
+            entries.extend(
+                iter_dict_literal_entries(val, src, prefix=full_key, splat_vars=splat_vars)
+            )
+        else:
+            entries.append((full_key, val))
+    return entries
+
+
 def unwrap_parens(node: Node | None) -> Node | None:
     """Unwrap any enclosing parenthesized_expression nodes."""
     cur = node
@@ -383,6 +431,7 @@ def _record_assignment(
                 scope.list_strings[var_name] = items
         return
 
+    # Track the first unpacked identifier (e.g. `obj, created = Model.objects.get_or_create(...)`).
     if (
         left is not None
         and left.type in ("pattern_list", "tuple_pattern")
@@ -395,11 +444,13 @@ def _record_assignment(
 
 
 def _eval_augmented_fstring(node: Node, src: bytes) -> str:
+    """Render f-string interpolations as SQL-safe placeholders so sqlglot can still parse."""
     parts: list[str] = []
     for child in node.children:
         if child.type == "string_content":
             parts.append(node_text(child, src))
         elif child.type == "interpolation":
+            # Inside quotes keep an unprefixed token; elsewhere use a bind-parameter marker.
             parts.append("__param__" if "".join(parts).endswith(("'", '"')) else ":__param__")
     return "".join(parts)
 

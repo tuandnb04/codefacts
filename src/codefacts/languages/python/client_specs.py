@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from codefacts.languages.python.ast_utils import ImportMap
 from codefacts.registry import SdkSpec, register_sdk_spec
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
@@ -169,3 +170,34 @@ def register_builtin_sdks() -> None:
 
 
 register_builtin_sdks()
+
+_DIRECT_HTTP_CLIENT_CTORS = frozenset(
+    {
+        "requests.Session",
+        "requests_hardened.Manager",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "aiohttp.ClientSession",
+        "urllib3.PoolManager",
+    }
+)
+
+
+def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
+    """Return True if callee_name constructs an HTTP client (excluding SQLAlchemy Session)."""
+    if callee_name in _DIRECT_HTTP_CLIENT_CTORS:
+        return True
+    if callee_name == "Session":
+        return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
+            0
+        ].startswith("sqlalchemy")
+    if callee_name in ("Client", "AsyncClient"):
+        return imap.has_package("httpx") and imap.symbols.get(callee_name, ("", ""))[0] in (
+            "",
+            "httpx",
+        )
+    if callee_name == "ClientSession":
+        return imap.has_package("aiohttp")
+    if callee_name == "PoolManager":
+        return imap.has_package("urllib3")
+    return False

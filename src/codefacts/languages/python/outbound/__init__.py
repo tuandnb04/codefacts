@@ -23,7 +23,12 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.indexing import RepoIndex
-from codefacts.languages.python.outbound.bindings import ScopeBindings, bind_scope_vars
+from codefacts.languages.python.indexing.models import HttpWrapperSpec
+from codefacts.languages.python.outbound.bindings import (
+    ScopeBindingContext,
+    ScopeBindings,
+    bind_scope_vars,
+)
 from codefacts.languages.python.outbound.sdk_calls import (
     SdkCallContext,
     try_dispatch_wrapper,
@@ -158,6 +163,39 @@ def _build_sdk_call_ctx(file_ctx: _OutboundFileCtx, site: _CallSite) -> SdkCallC
     )
 
 
+def _emit_http_wrapper_call(
+    wrapper_spec: HttpWrapperSpec,
+    pos_args: list[Node],
+    kw_args: dict[str, Node],
+    file_ctx: _OutboundFileCtx,
+    site: _CallSite,
+    *,
+    unresolved_reason: str,
+) -> None:
+    method = wrapper_spec.method
+    if wrapper_spec.method_param_idx is not None:
+        method_node = (
+            pos_args[wrapper_spec.method_param_idx]
+            if wrapper_spec.method_param_idx < len(pos_args)
+            else kw_args.get("method")
+        )
+        if method_node is not None and method_node.type == "string":
+            method = strip_quotes(node_text(method_node, file_ctx.src)).upper() or method
+    url_node = (
+        pos_args[wrapper_spec.url_param_idx]
+        if wrapper_spec.url_param_idx < len(pos_args)
+        else kw_args.get("url")
+    )
+    _emit_resolved_http_calls(
+        url_node,
+        method,
+        file_ctx,
+        site,
+        fallback_base=wrapper_spec.base_config,
+        unresolved_reason=unresolved_reason,
+    )
+
+
 def _try_standalone_call(
     node: Node,
     file_ctx: _OutboundFileCtx,
@@ -170,28 +208,13 @@ def _try_standalone_call(
     fn_text = node_text(node.child_by_field_name("function"), file_ctx.src)
     fn_short = fn_text.split(".")[-1]
     if fn_short in file_ctx.index.http_wrappers:
-        wrapper_spec = file_ctx.index.http_wrappers[fn_short]
         pos_args, kw_args = call_args(node)
-        method = wrapper_spec.method
-        if wrapper_spec.method_param_idx is not None:
-            method_node = (
-                pos_args[wrapper_spec.method_param_idx]
-                if wrapper_spec.method_param_idx < len(pos_args)
-                else kw_args.get("method")
-            )
-            if method_node is not None and method_node.type == "string":
-                method = strip_quotes(node_text(method_node, file_ctx.src)).upper() or method
-        url_node = (
-            pos_args[wrapper_spec.url_param_idx]
-            if wrapper_spec.url_param_idx < len(pos_args)
-            else kw_args.get("url")
-        )
-        _emit_resolved_http_calls(
-            url_node,
-            method,
+        _emit_http_wrapper_call(
+            file_ctx.index.http_wrappers[fn_short],
+            pos_args,
+            kw_args,
             file_ctx,
             site,
-            fallback_base=wrapper_spec.base_config,
             unresolved_reason="Dynamic URL expression in HTTP wrapper could not be resolved",
         )
         return
@@ -215,27 +238,12 @@ def _try_class_http_wrapper(
         return False
     wrapper_spec = file_ctx.index.class_http_wrappers[(site.cls_name, steps[0][0])]
     _, _, call_pos_args, call_kwargs = steps[0]
-    method = wrapper_spec.method
-    if wrapper_spec.method_param_idx is not None:
-        method_node = (
-            call_pos_args[wrapper_spec.method_param_idx]
-            if wrapper_spec.method_param_idx < len(call_pos_args)
-            else call_kwargs.get("method")
-        )
-        if method_node is not None and method_node.type == "string":
-            raw_method = strip_quotes(node_text(method_node, file_ctx.src)).upper()
-            method = raw_method or method
-    url_node = (
-        call_pos_args[wrapper_spec.url_param_idx]
-        if wrapper_spec.url_param_idx < len(call_pos_args)
-        else call_kwargs.get("url")
-    )
-    _emit_resolved_http_calls(
-        url_node,
-        method,
+    _emit_http_wrapper_call(
+        wrapper_spec,
+        call_pos_args,
+        call_kwargs,
         file_ctx,
         site,
-        fallback_base=wrapper_spec.base_config,
         unresolved_reason="Dynamic URL expression in class HTTP wrapper could not be resolved",
     )
     return True
@@ -408,18 +416,20 @@ def extract_outbound_calls(
     mod_consts = {k[1]: v for k, v in index.module_constants.items() if k[0] == rel_path}
     consts = ChainMap(mod_consts, index.global_constants)
 
-    mod_bindings = bind_scope_vars(
-        tree.root_node,
-        rel_path,
-        "<module>",
-        src,
-        imap,
-        index,
-        specs,
-        config_names,
-        consts,
-        sdk_url_consts,
-    )
+    def _binding_ctx(fn_name: str) -> ScopeBindingContext:
+        return ScopeBindingContext(
+            rel_path=rel_path,
+            fn_name=fn_name,
+            src=src,
+            imap=imap,
+            index=index,
+            specs=specs,
+            config_names=config_names,
+            consts=consts,
+            sdk_url_consts=sdk_url_consts,
+        )
+
+    mod_bindings = bind_scope_vars(tree.root_node, _binding_ctx("<module>"))
     file_ctx = _OutboundFileCtx(
         rel_path=rel_path,
         src=src,
@@ -440,18 +450,7 @@ def extract_outbound_calls(
         scope_id = scope_node.start_byte
         if scope_id not in scope_cache:
             fn_scope = collect_scope(scope_node, src, consts)
-            local_bindings = bind_scope_vars(
-                scope_node,
-                rel_path,
-                fn_name,
-                src,
-                imap,
-                index,
-                specs,
-                config_names,
-                consts,
-                sdk_url_consts,
-            )
+            local_bindings = bind_scope_vars(scope_node, _binding_ctx(fn_name))
             merged = ScopeBindings(
                 sdk_vars={**mod_bindings.sdk_vars, **local_bindings.sdk_vars},
                 grpc_stubs={**mod_bindings.grpc_stubs, **local_bindings.grpc_stubs},

@@ -14,6 +14,7 @@ from codefacts.languages.python.ast_utils import (
     enclosing_function,
     enclosing_scope_node,
     eval_string_expr,
+    iter_dict_literal_entries,
     node_text,
     strip_quotes,
     walk,
@@ -144,31 +145,14 @@ def _extract_dict_fields(
     src: bytes,
     scope: FunctionScope,
     index: RepoIndex,
-    prefix: str = "",
     *,
     splat_vars: list[str] | None = None,
 ) -> list[LogField]:
     fields: list[LogField] = []
-    for pair in dict_node.named_children:
-        if pair.type == "dictionary_splat" and splat_vars is not None:
-            for child in pair.named_children:
-                if child.type == "identifier":
-                    splat_vars.append(node_text(child, src))
-            continue
-        if pair.type != "pair":
-            continue
-        key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
-        value_node = pair.child_by_field_name("value")
-        if not key or value_node is None:
-            continue
-        full_key = f"{prefix}.{key}" if prefix else key
-        if value_node.type == "dictionary":
-            fields.extend(
-                _extract_dict_fields(
-                    value_node, src, scope, index, prefix=full_key, splat_vars=splat_vars
-                )
-            )
-        elif value_node.type in ("attribute", "identifier"):
+    for full_key, value_node in iter_dict_literal_entries(
+        dict_node, src, splat_vars=splat_vars
+    ):
+        if value_node.type in ("attribute", "identifier"):
             lineage = _resolve_value_lineage(value_node, src, scope, index)
             fields.append(LogField(name=full_key, from_=lineage))
         else:

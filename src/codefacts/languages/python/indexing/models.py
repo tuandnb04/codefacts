@@ -1,13 +1,11 @@
-"""Data models, specs, and shared AST helpers for Pass 1 Python repository indexing."""
+"""Data models and specifications for Pass 1 Python repository indexing."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from tree_sitter import Node
-
 from codefacts.analyzer import AnalyzerContext
-from codefacts.languages.python.ast_utils import ImportMap, node_text, strip_quotes
+from codefacts.languages.python.ast_utils import ImportMap
 
 
 @dataclass
@@ -164,44 +162,3 @@ class RepoIndex:
         if len(norm_matches) == 1:
             return norm_matches[0]
         return None if strict_whitelist else raw_table
-
-
-def param_names(fn_node: Node, src: bytes) -> list[str]:
-    """Return ordered parameter names of a function_definition node."""
-    params_n = fn_node.child_by_field_name("parameters")
-    if params_n is None:
-        return []
-    names: list[str] = []
-    for param in params_n.named_children:
-        if param.type == "identifier":
-            names.append(node_text(param, src))
-        elif param.type in ("default_parameter", "typed_parameter", "typed_default_parameter"):
-            for ch in param.named_children:
-                if ch.type == "identifier":
-                    names.append(node_text(ch, src))
-                    break
-    return names
-
-
-def extract_dict_log_templates(
-    dict_node: Node, src: bytes, prefix: str = ""
-) -> list[LogFieldTemplate]:
-    """Extract LogFieldTemplate entries from a dictionary literal AST node."""
-    out: list[LogFieldTemplate] = []
-    for pair in dict_node.named_children:
-        if pair.type != "pair":
-            continue
-        k = strip_quotes(node_text(pair.child_by_field_name("key"), src))
-        v = pair.child_by_field_name("value")
-        if not k or v is None:
-            continue
-        full_k = f"{prefix}.{k}" if prefix else k
-        if v.type == "dictionary":
-            out.extend(extract_dict_log_templates(v, src, prefix=full_k))
-        elif v.type == "attribute":
-            obj_name = node_text(v.child_by_field_name("object"), src).split(".")[-1]
-            attr_name = node_text(v.child_by_field_name("attribute"), src)
-            out.append(LogFieldTemplate(name=full_k, obj_hint=obj_name, attr_name=attr_name))
-        else:
-            out.append(LogFieldTemplate(name=full_k, obj_hint="", attr_name=""))
-    return out

@@ -54,9 +54,7 @@ def extract_repo(
     return report
 
 
-def get_analyzer_version(
-    prompt_blob: bytes | None = None, tables_blob: bytes | None = None
-) -> str:
+def get_analyzer_version(prompt_blob: bytes | None = None, tables_blob: bytes | None = None) -> str:
     """Compute the deterministic analyzer_version string from rules, prompt, and tables."""
     return compute_analyzer_version(
         rules_blob=_load_rules_blob(), prompt_blob=prompt_blob, tables_blob=tables_blob
@@ -78,9 +76,7 @@ def _run_analyzers(
     report: CodeFactsReport,
 ) -> None:
     for analyzer in analyzers:
-        matched_all = [
-            (rel, p, d) for rel, p, d in files if p.suffix.lower() in analyzer.suffixes
-        ]
+        matched_all = [(rel, p, d) for rel, p, d in files if p.suffix.lower() in analyzer.suffixes]
         matched_changed = [
             (rel, p, d) for rel, p, d in changed_files if p.suffix.lower() in analyzer.suffixes
         ]

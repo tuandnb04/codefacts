@@ -21,6 +21,7 @@ from codefacts.languages.python.ast_utils import (
 )
 from codefacts.languages.python.db.django import extract_django_chain
 from codefacts.languages.python.db.django_resolve import (
+    DjangoCallContext,
     extract_lookup_strings,
     resolve_django_target,
     resolve_expr_model,
@@ -36,8 +37,7 @@ __all__ = ["extract_db_accesses"]
 
 def _is_sql_receiver(root_text: str, scope: FunctionScope, src: bytes) -> bool:
     if any(
-        tok in root_text.lower()
-        for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
+        tok in root_text.lower() for tok in ("cursor", "cur", "conn", "connection", "db", "pool")
     ):
         return True
     for rhs in scope.var_exprs.get(root_text, []):
@@ -139,41 +139,25 @@ def extract_db_accesses(
         root_text = node_text(root, src)
         step_names = [step[0] for step in steps]
 
-        dj_models, handled = resolve_django_target(
-            root,
-            steps,
-            step_names,
-            node,
-            rel_path,
-            line,
-            fn,
-            src,
-            scope,
-            imap,
-            index,
-            ctx,
-            accesses,
-            unresolved,
+        dj_ctx = DjangoCallContext(
+            rel_path=rel_path,
+            line=line,
+            fn=fn,
+            src=src,
+            scope=scope,
+            imap=imap,
+            consts=consts,
+            index=index,
+            ctx=ctx,
+            accesses=accesses,
+            unresolved=unresolved,
         )
+        dj_models, handled = resolve_django_target(root, steps, step_names, node, dj_ctx)
         if handled:
             continue
         if dj_models:
             for dj_model in dj_models:
-                extract_django_chain(
-                    dj_model,
-                    steps,
-                    step_names,
-                    rel_path,
-                    line,
-                    fn,
-                    src,
-                    scope,
-                    consts,
-                    index,
-                    ctx,
-                    accesses,
-                    unresolved,
-                )
+                extract_django_chain(dj_model, steps, step_names, dj_ctx)
             continue
 
         if try_sqlalchemy_chain(
