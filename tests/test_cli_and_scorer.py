@@ -1,7 +1,5 @@
 """Tests for scanner, CLI flags, and scorer."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest
@@ -17,6 +15,8 @@ def test_scanner_skips_tests_and_inactive_langs(extract: ExtractFn) -> None:
             "app.py": "import os\nX = os.getenv('X')\n",
             "foo_test.py": "import os\nY = os.getenv('Y')\n",
             "main.go": "package main\n",
+            ".github/workflows/ci.yml": "name: ci\n",
+            ".pre-commit-config.yaml": "repos: []\n",
         }
     )
     assert list(data["files"].keys()) == ["app.py"]

@@ -1,7 +1,5 @@
 """Data models and scoped resolution helpers for Pass 1 Python repository indexing."""
 
-from __future__ import annotations
-
 from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -473,7 +471,7 @@ class RepoIndex:
                 or base in cur_imap.all_modules
                 or base in cur_imap.symbols
             ):
-                # Module is known/imported; if it didn't resolve to a Django model, don't guess.
+                # Module is known/imported; if it didn't resolve to a Django model, don't guess
                 if self.resolve_dotted_target(from_rel, ref_text, cur_imap) is not None:
                     return None
         if (
@@ -518,7 +516,7 @@ class RepoIndex:
             key = self.reverse_relation_keys.get((model.rel_path, model.name, rel_name))
         if key is not None and key in self.django_models_by_file:
             return self.django_models_by_file[key]
-        # Fallback for unresolved string relation targets when model name is unique in repo.
+        # Fallback for unresolved string relation targets when model name is unique in repo
         target_name = model.fk_targets.get(rel_name) or model.m2m_targets.get(rel_name)
         if target_name:
             cands = self.django_models_by_name.get(target_name, [])
@@ -604,9 +602,7 @@ class RepoIndex:
         """Return (scoped_config_names, scoped_config_objects) visible in rel_path."""
         if self._consts_frozen and rel_path in self._config_scope_cache:
             base_names, base_objects = self._config_scope_cache[rel_path]
-            return base_names | local_config_names, {
-                k: set(v) for k, v in base_objects.items()
-            }
+            return base_names | local_config_names, {k: set(v) for k, v in base_objects.items()}
 
         names: set[str] = set(self.config_vars_by_file.get(rel_path, ()))
         objects: dict[str, set[str]] = {}

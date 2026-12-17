@@ -1,7 +1,5 @@
 """Tests for outbound_calls extraction and microservices service graph."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest
@@ -403,9 +401,7 @@ def test_cross_file_config_scoping(extract: ExtractFn) -> None:
                 "    requests.post(settings.WEBHOOK_URL)\n"
             ),
             "svc_b/row_caller.py": (
-                "import requests\n\n"
-                "def call_row(row):\n"
-                "    return requests.post(row.url)\n"
+                "import requests\n\ndef call_row(row):\n    return requests.post(row.url)\n"
             ),
         }
     )
@@ -483,3 +479,82 @@ def call_custom(svc: CustomService) -> None:
 def test_builtin_general_sdks(extract: ExtractFn, code: str, expected_path: str) -> None:
     data = extract({"sdk.py": code})
     assert [c["path"] for c in data["outbound_calls"]] == [expected_path]
+
+
+def test_sdk_terminal_method_and_untyped_dispatch(extract: ExtractFn) -> None:
+    register_sdk_spec(
+        SdkSpec(
+            name="builder_sdk",
+            imports=("builder_sdk",),
+            factory_funcs=("builder_sdk.build",),
+            chained_resource_style=True,
+            service_arg_idx=0,
+            terminal_method="execute",
+            infer_untyped_dispatch=True,
+        )
+    )
+    try:
+        data = extract(
+            {
+                "svc.py": """import builder_sdk
+
+def make_call(resource, op: str):
+    return getattr(resource, op)().execute()
+
+def run() -> None:
+    client = builder_sdk.build("drive")
+    client.items().list().execute()
+    make_call(client.items(), "get")
+"""
+            }
+        )
+        paths = [c["path"] for c in data["outbound_calls"]]
+        assert "builder_sdk/drive.items.list" in paths
+        assert "builder_sdk/drive.items.get" in paths
+    finally:
+        unregister_sdk_spec("builder_sdk")
+
+
+def test_service_graph_resolves_dockerfile_host_flag(tmp_path: Path) -> None:
+    k8s = tmp_path / "kubernetes-manifests"
+    k8s.mkdir()
+    (k8s / "worker.yaml").write_text(
+        """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  template:
+    spec:
+      containers:
+      - name: main
+        env:
+        - name: API_ADDR
+          value: "api:8080"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+""",
+        encoding="utf-8",
+    )
+    df_dir = tmp_path / "src" / "worker"
+    df_dir.mkdir(parents=True)
+    (df_dir / "Dockerfile").write_text(
+        'FROM python:3.12-slim\nENTRYPOINT runner --host="http://${API_ADDR}"\n',
+        encoding="utf-8",
+    )
+    facts = {
+        "config_reads": [],
+        "outbound_calls": [
+            {
+                "file": "src/worker/run.py",
+                "protocol": "http",
+                "base": "",
+                "path": "/health",
+            }
+        ],
+    }
+    edges = build_service_graph(facts, k8s, languages="all")
+    assert ("worker", "api") in edges

@@ -1,7 +1,5 @@
 """Tree-sitter Python AST helpers, chain unwinding, import parsing, and scoped vars."""
 
-from __future__ import annotations
-
 import re
 from collections import ChainMap
 from collections.abc import Mapping
@@ -447,7 +445,7 @@ def _collect_param_types(scope_node: Node, src: bytes, scope: FunctionScope) -> 
             continue
         name_node = param.child_by_field_name("name")
         if name_node is None:
-            # typed_parameter in tree-sitter-python has identifier as first child
+            # Typed_parameter in tree-sitter-python has identifier as first child
             name_node = next((c for c in param.named_children if c.type == "identifier"), None)
         type_node = param.child_by_field_name("type")
         if name_node is not None and type_node is not None:
@@ -482,7 +480,7 @@ def _record_assignment(
             scope.var_strings.pop(var_name, None)
         return
 
-    # Track the first unpacked identifier (e.g. `obj, created = Model.objects.get_or_create(...)`).
+    # Track the first unpacked identifier (e.g. `obj, created = Model.objects.get_or_create(...)`)
     if (
         left is not None
         and left.type in ("pattern_list", "tuple_pattern")
@@ -591,9 +589,7 @@ def _record_list_mutation(
         scope.list_strings.setdefault(var_name, []).extend(items)
 
 
-def collect_scope(
-    scope_node: Node, src: bytes, module_consts: Mapping[str, str]
-) -> FunctionScope:
+def collect_scope(scope_node: Node, src: bytes, module_consts: Mapping[str, str]) -> FunctionScope:
     """Collect parameter type annotations and local variable assignments for a function/module."""
     scope = FunctionScope()
     lookup: ChainMap[str, str] = ChainMap(scope.var_strings, dict(module_consts))

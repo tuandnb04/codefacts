@@ -1,7 +1,5 @@
 """Scoring utilities for comparing extracted facts against ground-truth JSON."""
 
-from __future__ import annotations
-
 import re
 from typing import Any
 
@@ -63,7 +61,7 @@ def _score_fact_kinds(
     for out_key, data_key in _FACT_SPECS:
         preds: list[dict[str, Any]] = facts_data.get(data_key, [])
         golds: list[dict[str, Any]] = truth_data.get(data_key, [])
-        # greedy 1-to-1 match keeps duplicate predictions from double-counting one gold fact
+        # Greedy 1-to-1 match keeps duplicate predictions from double-counting one gold fact
         matched_g: set[int] = set()
         tp = 0
         for p in preds:
@@ -161,7 +159,7 @@ def _score_silent_miss(
 def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
     if pred.get("file") != gold.get("file"):
         return False
-    # spec 6.2 allows +-2 lines of slack
+    # Spec 6.2 allows +-2 lines of slack
     if abs(int(pred.get("line", 0)) - int(gold.get("line", 0))) > 2:
         return False
     if kind == "db_accesses":

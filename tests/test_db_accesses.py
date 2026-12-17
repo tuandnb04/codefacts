@@ -1,7 +1,5 @@
 """Tests for db_accesses extraction (Django, SQLAlchemy, raw SQL, vector stores)."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest
@@ -44,9 +42,9 @@ def run(checkout: CustomCheckout, dyn_model) -> None:
     assert "user_id" in ce_update["filter_columns"]
     assert "is_active = True" in ce_update["conditions"]
 
-    cc_read = [
-        d for d in dbs if d["table"] == "public.shop_customcheckout" and d["op"] == "read"
-    ][0]
+    cc_read = [d for d in dbs if d["table"] == "public.shop_customcheckout" and d["op"] == "read"][
+        0
+    ]
     assert cc_read["filter_columns"] == ["token"]
     assert any(u["kind"] == "db_access" for u in data["unresolved"])
 
@@ -616,9 +614,7 @@ def test_sqlalchemy_session_local_annotation(extract: ExtractFn) -> None:
         and "id" in d["filter_columns"]
         for d in sa_rows
     )
-    assert any(
-        d["table"] in ("items", "public.items") and d["op"] == "write" for d in sa_rows
-    )
+    assert any(d["table"] in ("items", "public.items") and d["op"] == "write" for d in sa_rows)
 
 
 @pytest.mark.parametrize("receiver", ["security", "currency", "current_user"])
@@ -707,3 +703,19 @@ def run(session: Session) -> None:
         for d in data["db_accesses"]
     )
     assert not any("comment_only_ignored" in d["table"] for d in data["db_accesses"])
+
+
+def test_raw_sql_subquery_where_scope(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "raw_subq.py": """def load_orders(cursor) -> None:
+    cursor.execute(
+        "SELECT o.id FROM orders o WHERE o.status = 'open' "
+        "AND o.user_id IN (SELECT id FROM users WHERE active = true)"
+    )
+"""
+        }
+    )
+    by_table = {d["table"]: d for d in data["db_accesses"]}
+    assert "status" in by_table["orders"]["filter_columns"]
+    assert "active" in by_table["users"]["filter_columns"]

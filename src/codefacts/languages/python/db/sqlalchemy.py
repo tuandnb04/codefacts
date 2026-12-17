@@ -1,7 +1,5 @@
 """SQLAlchemy 1.x and 2.0 db_accesses extraction."""
 
-from __future__ import annotations
-
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
@@ -14,7 +12,11 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
-from codefacts.languages.python.db.common import DbCallContext, literal_str, snake_to_model
+from codefacts.languages.python.db.common import (
+    DbCallContext,
+    guess_model_by_var_name,
+    literal_str,
+)
 from codefacts.languages.python.db.sql import SQL_KEYWORDS, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import RepoIndex, SqlAlchemyModelInfo
 from codefacts.schema import DbAccess, UnresolvedItem
@@ -36,7 +38,7 @@ _SA_SESSION_TYPES = frozenset(
 def _is_sa_session_type_name(param_type: str, imap: ImportMap) -> bool:
     if not param_type:
         return False
-    # Disambiguate `requests.Session` from `sqlalchemy.orm.Session`.
+    # Disambiguate `requests.Session` from `sqlalchemy.orm.Session`
     if param_type == "Session":
         return not imap.symbols.get("Session", ("", ""))[0].startswith("requests")
     if param_type in _SA_SESSION_TYPES:
@@ -44,6 +46,8 @@ def _is_sa_session_type_name(param_type: str, imap: ImportMap) -> bool:
     return param_type.endswith(("Session", "SessionLocal")) and not imap.symbols.get(
         param_type, ("", "")
     )[0].startswith(("requests", "aiohttp"))
+
+
 _NON_SA_CTORS = frozenset(
     {
         "Redis",
@@ -87,9 +91,8 @@ def _has_explicit_sa_evidence(
         if rhs.type == "call":
             callee_name = node_text(rhs.child_by_field_name("function"), src)
             callee_short = callee_name.split(".")[-1]
-            if (
-                callee_short == "Session"
-                and imap.symbols.get("Session", ("", ""))[0].startswith("requests")
+            if callee_short == "Session" and imap.symbols.get("Session", ("", ""))[0].startswith(
+                "requests"
             ):
                 return False
             if callee_short in (
@@ -138,16 +141,9 @@ def _guess_sa_model(
 ) -> SqlAlchemyModelInfo | None:
     if not index.sa_models_by_file:
         return None
-    scoped = index.get_scoped_sa_models(rel_path, imap)
-    if scoped:
-        guessed = snake_to_model(var_name, scoped)
-        if guessed:
-            return scoped[guessed]
-    unique_models = {
-        name: cands[0] for name, cands in index.sa_models_by_name.items() if len(cands) == 1
-    }
-    guessed = snake_to_model(var_name, unique_models)
-    return unique_models[guessed] if guessed else None
+    return guess_model_by_var_name(
+        var_name, index.get_scoped_sa_models(rel_path, imap), index.sa_models_by_name
+    )
 
 
 def _resolve_sa_expr_model(
@@ -435,7 +431,7 @@ def _collect_sa2_chain(
     if depth > 6:
         return None
     # In SA 2.0, `stmt = select(T); stmt = stmt.where(...)` stores reassignments sequentially
-    # in `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain.
+    # In `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain
     if expr_node.type == "identifier":
         var_name = node_text(expr_node, src)
         rhs_list = scope.var_exprs.get(var_name, [])
@@ -597,9 +593,7 @@ def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
                 file=call.rel_path,
                 line=call.line,
                 kind="db_access",
-                reason=(
-                    f"Dynamic SQLAlchemy model '{model_ref}' could not be statically resolved"
-                ),
+                reason=(f"Dynamic SQLAlchemy model '{model_ref}' could not be statically resolved"),
             )
         )
 

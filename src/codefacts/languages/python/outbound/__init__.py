@@ -1,7 +1,5 @@
 """Python outbound_calls extractor (HTTP, gRPC, Kafka, AMQP, Redis, and client SDKs)."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -97,9 +95,7 @@ class _CallSite:
     bindings: ScopeBindings
 
 
-def _effective_config_objects(
-    file_ctx: _OutboundFileCtx, site: _CallSite
-) -> dict[str, set[str]]:
+def _effective_config_objects(file_ctx: _OutboundFileCtx, site: _CallSite) -> dict[str, set[str]]:
     merged = {
         **file_ctx.config_objects,
         **site.bindings.local_config_objects,
@@ -407,11 +403,7 @@ def _handle_messaging_call(
             if "routing_key" in last_kw
             else (
                 strip_quotes(node_text(last_pos[1], file_ctx.src))
-                if (
-                    last_attr == "publish"
-                    and len(last_pos) >= 2
-                    and last_pos[1].type == "string"
-                )
+                if (last_attr == "publish" and len(last_pos) >= 2 and last_pos[1].type == "string")
                 else ""
             )
         )
@@ -473,9 +465,7 @@ def _dispatch_chain_call(
         return
 
     sdk_ctx = _build_sdk_call_ctx(file_ctx, site)
-    if try_sdk_var_call(
-        root_text, steps, last_attr, fn_short_scope, sdk_ctx, file_ctx.calls
-    ):
+    if try_sdk_var_call(root_text, steps, last_attr, fn_short_scope, sdk_ctx, file_ctx.calls):
         return
     if try_module_sdk_call(root_text, steps, last_attr, sdk_ctx, active_specs, file_ctx.calls):
         return

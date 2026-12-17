@@ -1,7 +1,5 @@
 """Deterministic source file walker, sha256 hasher, and --tables loader."""
 
-from __future__ import annotations
-
 import hashlib
 import os
 from pathlib import Path
@@ -40,11 +38,12 @@ SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
 def should_skip(path: Path, root: Path) -> bool:
     """Return True for test, vendor, build, migration, or generated files."""
     rel = path.relative_to(root)
-    if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+    if any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts[:-1]):
         return True
     name = path.name
     return (
-        name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))
+        name.startswith(".")
+        or name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))
         or name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
     )
@@ -54,7 +53,7 @@ def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tup
     """Return sorted list of (rel_posix_path, abs_path, 'sha256:<hex>')."""
     results: list[tuple[str, Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
         filenames.sort()
         base = Path(dirpath)
         for filename in filenames:

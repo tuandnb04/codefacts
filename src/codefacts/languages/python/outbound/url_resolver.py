@@ -1,7 +1,5 @@
 """URL AST expression resolver for Python outbound_calls."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,7 +25,7 @@ class _UrlResolveCtx:
 
 def split_url(raw: str, config_names: set[str]) -> tuple[str, str]:
     """Split a static URL string into (base_config_name, path)."""
-    # drop query strings so route templates normalize consistently
+    # Drop query strings so route templates normalize consistently
     cleaned = raw.split("?", 1)[0].strip()
     if not cleaned:
         return "", ""
@@ -101,7 +99,7 @@ def _resolve_fstring_attr(
 def _resolve_fstring(node: Node, uctx: _UrlResolveCtx) -> list[tuple[str, str]]:
     parts: list[str] = []
     base_found = ""
-    # Keep leading base interpolation (e.g. `f"{API_BASE}/v1"`) as `base` instead of inlining.
+    # Keep leading base interpolation (e.g. `f"{API_BASE}/v1"`) as `base` instead of inlining
     for child in node.children:
         if child.type == "string_content":
             parts.append(node_text(child, uctx.src))

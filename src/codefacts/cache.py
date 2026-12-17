@@ -6,15 +6,13 @@ Three-step flow:
 3. reuse_cached_facts(): copy old facts for unchanged files into a FileFacts bundle.
 """
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 
 from codefacts.analyzer import FileFacts
 from codefacts.schema import CodeFactsReport
 
-# Matches scanner.collect_files() entries: (rel_posix_path, abs_path, "sha256:<hex>").
+# Matches scanner.collect_files() entries: (rel_posix_path, abs_path, "sha256:<hex>")
 FileEntry = tuple[str, Path, str]
 
 
@@ -45,7 +43,7 @@ def partition_files(
         return list(files), set()
     changed: list[FileEntry] = []
     unchanged: set[str] = set()
-    # Iterating over current `files` naturally drops deleted files from both outputs.
+    # Iterating over current `files` naturally drops deleted files from both outputs
     for rel, abs_path, digest in files:
         if previous.files.get(rel) == digest:
             unchanged.add(rel)

@@ -1,7 +1,5 @@
 """Class-level and module-level HTTP wrapper indexing with multi-hop closure."""
 
-from __future__ import annotations
-
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
@@ -109,9 +107,8 @@ def _resolve_forwarded_method(
 ) -> tuple[str, int | None]:
     method_str = callee_spec.method
     method_param_idx: int | None = None
-    if (
-        callee_spec.method_param_idx is not None
-        and callee_spec.method_param_idx < len(call_pos_args)
+    if callee_spec.method_param_idx is not None and callee_spec.method_param_idx < len(
+        call_pos_args
     ):
         method_arg = call_pos_args[callee_spec.method_param_idx]
         if method_arg.type == "identifier" and node_text(method_arg, src) in param_list:
@@ -265,7 +262,7 @@ def index_class_http_wrappers(
     _index_direct_class_wrappers(raw_classes, idx)
     if not idx.class_http_wrappers_by_file:
         return
-    # terminates because each pass can only insert previously unseen methods
+    # Terminates because each pass can only insert previously unseen methods
     while True:
         added = False
         for rel_path, cls_node, src, _bases in raw_classes:

@@ -1,7 +1,5 @@
 """Django ORM model, queryset, and call-target resolution helpers."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 
 from tree_sitter import Node
@@ -18,7 +16,7 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.db.common import DbCallContext, snake_to_model
+from codefacts.languages.python.db.common import DbCallContext, guess_model_by_var_name
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
@@ -171,16 +169,9 @@ def _guess_django_model(
 ) -> DjangoModelInfo | None:
     if not index.django_models_by_file:
         return None
-    scoped = index.get_scoped_django_models(rel_path, imap)
-    if scoped:
-        guessed = snake_to_model(var_name, scoped)
-        if guessed:
-            return scoped[guessed]
-    unique_models = {
-        name: cands[0] for name, cands in index.django_models_by_name.items() if len(cands) == 1
-    }
-    guessed = snake_to_model(var_name, unique_models)
-    return unique_models[guessed] if guessed else None
+    return guess_model_by_var_name(
+        var_name, index.get_scoped_django_models(rel_path, imap), index.django_models_by_name
+    )
 
 
 def _resolve_get_model_call(
@@ -351,9 +342,7 @@ class _ExprResolver:
             root_attr in ("objects", "_default_manager") or root_attr in mgr_model.custom_managers
         ):
             return mgr_model
-        base_model = self.resolve(
-            root_obj, allow_guess=False, depth=depth + 1, visited=visited
-        )
+        base_model = self.resolve(root_obj, allow_guess=False, depth=depth + 1, visited=visited)
         if base_model is not None:
             return self.index.resolve_django_relation_target(base_model, root_attr)
         return None
@@ -435,7 +424,7 @@ class _ExprResolver:
                 return self.index.django_models_by_file.get(model_key)
         if var_name in self.scope.param_types:
             target_name = self.scope.param_types[var_name]
-            # Note: if parameter is typed `qs: QuerySet[Order]` or `order: Order`, resolve it.
+            # Note: if parameter is typed `qs: QuerySet[Order]` or `order: Order`, resolve it
             resolved = self.index.resolve_django_model(target_name, self.rel_path, self.imap)
             if resolved is not None:
                 return resolved
@@ -553,9 +542,7 @@ def resolve_expr_model(
     visited: frozenset[str] = frozenset(),
 ) -> DjangoModelInfo | None:
     """Resolve an AST expression to its DjangoModelInfo if statically known."""
-    return _ExprResolver(
-        src, scope, index, ctx=ctx, rel_path=rel_path, imap=imap
-    ).resolve(
+    return _ExprResolver(src, scope, index, ctx=ctx, rel_path=rel_path, imap=imap).resolve(
         expr_node,
         allow_guess=allow_guess,
         depth=depth,

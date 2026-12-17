@@ -1,7 +1,5 @@
 """Extraction pipeline orchestrating repo scanning, caching, and analyzers."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from codefacts.analyzer import (

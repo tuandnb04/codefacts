@@ -1,9 +1,8 @@
 """Demo script for microservices-demo: build service->service call graph."""
 
-from __future__ import annotations
-
 import argparse
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -91,12 +90,104 @@ def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]]
     return dep_env, k8s_services
 
 
+_HOST_FLAG_RE = re.compile(r"""--host(?:=|\s+)["']?([^\s"']+)["']?""")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
 def _target_service_from_addr(addr: str, k8s_services: set[str]) -> str:
     host_port = addr.rsplit("://", maxsplit=1)[-1].split("/", maxsplit=1)[0]
     host = host_port.split(":", maxsplit=1)[0].strip()
     if host in k8s_services:
         return host
     return ""
+
+
+def _extract_dockerfile_host_refs(dockerfile: Path) -> list[str]:
+    if not dockerfile.is_file():
+        return []
+    refs: list[str] = []
+    for raw_line in dockerfile.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        upper = line.upper()
+        if not (upper.startswith(("ENTRYPOINT ", "ENTRYPOINT\t", "CMD ", "CMD\t"))):
+            continue
+        rest = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
+        if rest.startswith("["):
+            try:
+                parts = json.loads(rest)
+                if isinstance(parts, list):
+                    rest = " ".join(str(p) for p in parts)
+            except json.JSONDecodeError:
+                pass
+        refs.extend(_HOST_FLAG_RE.findall(rest))
+    return refs
+
+
+def _collect_service_host_refs(manifests_dir: Path, services: set[str]) -> dict[str, list[str]]:
+    host_refs: dict[str, list[str]] = {}
+    if manifests_dir.is_dir():
+        for yml_path in sorted(manifests_dir.glob("*.yaml")):
+            text = yml_path.read_text(encoding="utf-8", errors="ignore")
+            for doc in yaml.safe_load_all(text):
+                if not isinstance(doc, dict) or str(doc.get("kind", "")) != "Deployment":
+                    continue
+                meta = doc.get("metadata") or {}
+                name = str(meta.get("name", "")) if isinstance(meta, dict) else ""
+                if not name:
+                    continue
+                spec = doc.get("spec")
+                template = spec.get("template") if isinstance(spec, dict) else None
+                pod_spec = template.get("spec") if isinstance(template, dict) else None
+                containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+                if not isinstance(containers, list):
+                    continue
+                for c in containers:
+                    if not isinstance(c, dict):
+                        continue
+                    for key in ("command", "args"):
+                        items = c.get(key)
+                        if isinstance(items, list):
+                            joined = " ".join(str(x) for x in items)
+                            for m in _HOST_FLAG_RE.findall(joined):
+                                host_refs.setdefault(name, []).append(m)
+    for svc in sorted(services):
+        df_refs = _extract_dockerfile_host_refs(manifests_dir.parent / "src" / svc / "Dockerfile")
+        if df_refs:
+            host_refs.setdefault(svc, []).extend(df_refs)
+    return host_refs
+
+
+def _resolve_default_host_targets(
+    svc: str,
+    dep_env: dict[str, dict[str, str]],
+    host_refs: dict[str, list[str]],
+    k8s_services: set[str],
+) -> set[str]:
+    env = dep_env.get(svc, {})
+    targets: set[str] = set()
+    for ref in host_refs.get(svc, []):
+        missing = False
+
+        def _subst(match: re.Match[str]) -> str:
+            nonlocal missing
+            var_name = match.group(1) or match.group(3)
+            default_val = match.group(2)
+            if var_name in env:
+                return env[var_name]
+            if default_val is not None:
+                return default_val
+            missing = True
+            return ""
+
+        expanded = _ENV_VAR_RE.sub(_subst, ref)
+        if missing:
+            continue
+        target = _target_service_from_addr(expanded, k8s_services)
+        if target:
+            targets.add(target)
+    return targets
 
 
 def build_service_graph(
@@ -115,6 +206,13 @@ def build_service_graph(
         if svc:
             cfg_by_svc_name[(svc, str(c.get("name", "")))] = str(c.get("variable", ""))
 
+    services_seen: set[str] = set(dep_env)
+    for call in facts_data.get("outbound_calls", []):
+        svc = _service_from_file(str(call.get("file", "")))
+        if svc:
+            services_seen.add(svc)
+    host_refs = _collect_service_host_refs(manifests_dir, services_seen)
+
     edges: set[tuple[str, str]] = set()
     for call in facts_data.get("outbound_calls", []):
         svc = _service_from_file(str(call.get("file", "")))
@@ -129,10 +227,8 @@ def build_service_graph(
             target = _target_service_from_addr(addr, k8s_services)
             if target:
                 edges.add((svc, target))
-        elif svc == "loadgenerator" and call.get("protocol") == "http":
-            addr = dep_env.get(svc, {}).get("FRONTEND_ADDR", "")
-            target = _target_service_from_addr(addr, k8s_services)
-            if target:
+        elif call.get("protocol") == "http" and str(call.get("path", "")).startswith("/"):
+            for target in _resolve_default_host_targets(svc, dep_env, host_refs, k8s_services):
                 edges.add((svc, target))
 
     return edges

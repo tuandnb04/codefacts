@@ -1,7 +1,5 @@
 """Scope-level client bindings (HTTP, gRPC, Redis, Kafka, AMQP, SDKs)."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -384,9 +382,7 @@ def _bind_assignment_client(
                 base_addr = _extract_grpc_channel_base(pos_args[0], bctx.src, bctx.config_names)
             elif pos_args[0].type == "identifier":
                 ch_var = node_text(pos_args[0], bctx.src)
-                base_addr = grpc_channels.get(
-                    ch_var, ch_var if ch_var in bctx.config_names else ""
-                )
+                base_addr = grpc_channels.get(ch_var, ch_var if ch_var in bctx.config_names else "")
         bindings.grpc_stubs[target_name] = (svc, base_addr)
         return
 

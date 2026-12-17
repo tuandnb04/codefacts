@@ -1,7 +1,5 @@
 """Extensible registries for language analyzers and outbound client SDK specs."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -27,6 +25,8 @@ class SdkSpec:
     subresource_attrs: frozenset[str] = field(default_factory=frozenset)
     subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
     dispatch_methods: frozenset[str] = field(default_factory=frozenset)
+    terminal_method: str = ""
+    infer_untyped_dispatch: bool = False
     url_constants: tuple[tuple[str, str], ...] = ()
     allow_methods: frozenset[str] = field(default_factory=frozenset)
     deny_methods: frozenset[str] = field(

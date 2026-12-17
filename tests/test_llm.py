@@ -1,7 +1,5 @@
 """Offline tests for LLM prompts, resolver, --llm CLI, and score_stability."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 
@@ -389,9 +387,7 @@ def test_resolve_db_ignores_malformed_fields(tmp_path: Path) -> None:
     report = CodeFactsReport(
         analyzer_version="v1",
         files={"svc.py": "sha256:1"},
-        unresolved=[
-            UnresolvedItem(file="svc.py", line=2, kind="db_access", reason="dynamic sql")
-        ],
+        unresolved=[UnresolvedItem(file="svc.py", line=2, kind="db_access", reason="dynamic sql")],
     )
 
     def null_fields_llm(system: str, user: str) -> str:
@@ -453,8 +449,7 @@ def test_snippet_cutter_window_near_eof(tmp_path: Path) -> None:
 
 def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
     (tmp_path / "handler.py").write_text(
-        "def run(qs, val):\n"
-        "    return qs.filter(email=val)\n",
+        "def run(qs, val):\n    return qs.filter(email=val)\n",
         encoding="utf-8",
     )
     extra_tables = [f"extra_{i:02d}" for i in range(25)]
@@ -500,8 +495,7 @@ def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
 
 def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:
     (tmp_path / "handler.py").write_text(
-        "def run(qs, val):\n"
-        "    return qs.filter(email=val)\n",
+        "def run(qs, val):\n    return qs.filter(email=val)\n",
         encoding="utf-8",
     )
     ctx = AnalyzerContext(

@@ -1,7 +1,5 @@
 """Tests for config_reads extraction."""
 
-from __future__ import annotations
-
 import pytest
 
 from tests.conftest import ExtractFn
@@ -162,9 +160,7 @@ def test_const_dict_key_name(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": (
-                "import os\n"
-                'AUTH_KEY = "auth"\n'
-                'SECRETS = {AUTH_KEY: os.environ["API_SECRET"]}\n'
+                'import os\nAUTH_KEY = "auth"\nSECRETS = {AUTH_KEY: os.environ["API_SECRET"]}\n'
             )
         }
     )

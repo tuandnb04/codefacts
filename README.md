@@ -41,6 +41,12 @@ psql "$DATABASE_URL" -Atc "SELECT table_schema || '.' || table_name FROM informa
 codefacts extract ../demorepos/saleor --tables tables.txt --out saleor.facts.json
 ```
 
+## Output Conventions
+
+- `outbound_calls` for client SDKs and gRPC use `method: "CALL"`.
+- gRPC `path` uses `Service/Method`; client SDK `path` uses `<sdk>/<operation>` (or `<sdk>/<service>.<operation>` for multi-service SDKs such as `boto3` and `googleapiclient`), since underlying HTTP routes live inside the third-party library.
+- `truth/*.json` follows the same report schema with `analyzer_version: "manual-truth 1.0"` and `found_by: "rule"` for deterministic scorer compatibility; confirm these conventions with reviewers before the 10% spot-check.
+
 ## Documentation
 
 - [Extending codefacts (Languages & Client SDKs)](docs/EXTENDING.md)

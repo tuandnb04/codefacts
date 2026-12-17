@@ -1,7 +1,5 @@
 """SDK client calls, module-style SDKs, and method-dispatch wrapper extraction."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -78,19 +76,17 @@ def _dispatch_call_target(
         sdk_name, service = call_ctx.sdk_vars[inner_root_name]
         prefix = f"{service}.{resource}" if service else resource
         return _make_sdk_call(call_ctx, f"{sdk_name}/{prefix}.{method_name}")
-    if call_ctx.imports.has_package("googleapiclient"):
-        # Fallback for helper functions where googleapiclient Resource is passed
-        # untyped (`client: Any`).
+    for sdk_name, spec in call_ctx.specs.items():
+        if not spec.infer_untyped_dispatch:
+            continue
+        if not any(call_ctx.imports.has_package(imp) for imp in spec.imports):
+            continue
         service = next(
-            (
-                val[1]
-                for val in call_ctx.sdk_vars.values()
-                if val[0] == "googleapiclient" and val[1]
-            ),
+            (val[1] for val in call_ctx.sdk_vars.values() if val[0] == sdk_name and val[1]),
             "",
         )
         prefix = f"{service}.{resource}" if service else resource
-        return _make_sdk_call(call_ctx, f"googleapiclient/{prefix}.{method_name}")
+        return _make_sdk_call(call_ctx, f"{sdk_name}/{prefix}.{method_name}")
     return None
 
 
@@ -150,19 +146,21 @@ def try_dispatch_wrapper(node: Node, call_ctx: SdkCallContext) -> OutboundCall |
     return _dispatch_ref_target(obj_arg, method_name, call_ctx)
 
 
-def _resolve_googleapiclient_path(
+def _resolve_terminal_chain_path(
+    sdk_name: str,
+    terminal_method: str,
     root_attrs: list[str],
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
     service_hint: str,
 ) -> str | None:
-    exec_idx = next((i for i, step in enumerate(steps) if step[0] == "execute"), -1)
+    exec_idx = next((i for i, step in enumerate(steps) if step[0] == terminal_method), -1)
     if exec_idx < 1:
         return None
     chain_parts = root_attrs + [step[0] for step in steps[:exec_idx]]
     joined = ".".join(chain_parts)
     if service_hint:
-        return f"googleapiclient/{service_hint}.{joined}"
-    return f"googleapiclient/{joined}"
+        return f"{sdk_name}/{service_hint}.{joined}"
+    return f"{sdk_name}/{joined}"
 
 
 def try_sdk_var_call(
@@ -184,8 +182,10 @@ def try_sdk_var_call(
     if (call_ctx.rel_path, fn_short_scope) in call_ctx.index.dispatch_wrappers_by_file:
         return True
 
-    if sdk_name == "googleapiclient":
-        path = _resolve_googleapiclient_path(root_attrs, steps, service_hint)
+    if spec.terminal_method:
+        path = _resolve_terminal_chain_path(
+            sdk_name, spec.terminal_method, root_attrs, steps, service_hint
+        )
         if path is not None:
             calls.append(_make_sdk_call(call_ctx, path))
         return True

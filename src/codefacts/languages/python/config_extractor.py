@@ -1,7 +1,5 @@
 """Python config_reads extractor."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +15,7 @@ from codefacts.languages.python.ast_utils import (
     strip_quotes,
     walk,
 )
+from codefacts.languages.python.constants import MOUNTED_CONFIG_PREFIXES
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import EnvWrapperSpec
 from codefacts.schema import ConfigRead
@@ -43,19 +42,9 @@ _ENVIRONS_METHODS = frozenset(
         "raw",
     }
 )
-_MOUNTED_PATH_PREFIXES = (
-    "/etc/",
-    "/run/secrets/",
-    "/var/run/secrets/",
-    "/secrets/",
-    "/var/secrets/",
-    "/config/",
-)
 
 
-def _extract_default_str(
-    node: Node | None, src: bytes, consts: Mapping[str, str]
-) -> str:
+def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str]) -> str:
     """Extract a clean string representation for literal/constant config defaults."""
     if node is None:
         return ""
@@ -134,9 +123,7 @@ def _is_os_environ(text: str, imap: ImportMap) -> bool:
     return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
 
 
-def _if_body_reads_var(
-    cmp_node: Node, var_name: str, src: bytes, imports: ImportMap
-) -> bool:
+def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imports: ImportMap) -> bool:
     """Return True if an `if 'VAR' in os.environ:` body reads os.environ['VAR'] or .get('VAR')."""
     cur: Node | None = cmp_node.parent
     while cur is not None and cur.type in (
@@ -183,7 +170,7 @@ def _is_starlette_or_decouple_ctor(fn_t: str, imap: ImportMap) -> bool:
     mod, orig = imap.symbols.get(fn_t, ("", ""))
     if orig == "Config":
         return mod in ("starlette.config", "decouple")
-    # Only treat bare `Config(...)` as a config client when starlette/decouple is imported.
+    # Only treat bare `Config(...)` as a config client when starlette/decouple is imported
     if fn_t == "Config":
         return imap.has_package("starlette.config") or imap.has_package("decouple")
     return False
@@ -257,9 +244,7 @@ def _record_config_read(
     cfg.local_config_names.add(name)
 
 
-def _extract_pydantic_env_prefix(
-    body: Node, src: bytes, consts: Mapping[str, str]
-) -> str:
+def _extract_pydantic_env_prefix(body: Node, src: bytes, consts: Mapping[str, str]) -> str:
     for stmt in body.named_children:
         if (
             stmt.type == "class_definition"
@@ -574,13 +559,12 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     if _extract_environs_method(func_node, line, pos_args, kw_args, node, cfg):
         return
 
-    is_file_open = (
-        func_text in ("open", "Path", "pathlib.Path")
-        or cfg.imports.symbols.get(func_text) == ("pathlib", "Path")
-    )
+    is_file_open = func_text in ("open", "Path", "pathlib.Path") or cfg.imports.symbols.get(
+        func_text
+    ) == ("pathlib", "Path")
     if is_file_open and pos_args and pos_args[0].type == "string":
         file_path = strip_quotes(node_text(pos_args[0], cfg.src))
-        if file_path.startswith(_MOUNTED_PATH_PREFIXES):
+        if file_path.startswith(MOUNTED_CONFIG_PREFIXES):
             name = _assigned_name(node, cfg.src, cfg.consts) or Path(file_path).name
             _record_config_read(cfg, line, name, file_path, required=True)
 

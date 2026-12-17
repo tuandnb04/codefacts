@@ -1,7 +1,5 @@
 """Built-in declarative client SDK specifications for Python outbound_calls."""
 
-from __future__ import annotations
-
 from codefacts.languages.python.ast_utils import ImportMap
 from codefacts.registry import SdkSpec, register_sdk_spec
 
@@ -96,6 +94,8 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         factory_funcs=("build", "googleapiclient.discovery.build"),
         chained_resource_style=True,
         service_arg_idx=0,
+        terminal_method="execute",
+        infer_untyped_dispatch=True,
     ),
     SdkSpec(
         name="jira",
@@ -228,12 +228,12 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
     """Return True if callee_name constructs an HTTP client (excluding SQLAlchemy Session)."""
     if callee_name in _DIRECT_HTTP_CLIENT_CTORS:
         return True
-    # bare Session() collides with sqlalchemy.orm.Session
+    # Bare Session() collides with sqlalchemy.orm.Session
     if callee_name == "Session":
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0
         ].startswith("sqlalchemy")
-    # Bare `Client()` / `AsyncClient()` may belong to other SDKs unless imported from httpx.
+    # Bare `Client()` / `AsyncClient()` may belong to other SDKs unless imported from httpx
     if callee_name in ("Client", "AsyncClient"):
         return imap.has_package("httpx") and imap.symbols.get(callee_name, ("", ""))[0] in (
             "",

@@ -1,7 +1,5 @@
 """Raw SQL expression resolution and sqlglot-based table/column extraction."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 
@@ -91,16 +89,14 @@ def resolve_sql_expr(
                     parts.append(static_val)
                 else:
                     # Use a bind-parameter token rather than a string literal so sqlglot
-                    # preserves valid SQL structure without emitting synthetic conditions.
+                    # Preserves valid SQL structure without emitting synthetic conditions
                     parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":
         fn_ref = node_text(node.child_by_field_name("function"), src)
         fn_short = fn_ref.split(".")[-1]
         if rel_path:
-            builder_hit = index.resolve_from_map(
-                rel_path, fn_ref, index.sql_builders_by_file, imap
-            )
+            builder_hit = index.resolve_from_map(rel_path, fn_ref, index.sql_builders_by_file, imap)
             if builder_hit is not None:
                 return builder_hit[1]
         if fn_short == "text":
@@ -122,7 +118,7 @@ def resolve_sql_expr(
 def _parse_sql_statement(
     sql_text: str, rel_path: str, line: int, unresolved: list[UnresolvedItem]
 ) -> sql_exp.Expr | None:
-    # Try Postgres dialect first (supports `$1` parameters), then fall back to generic SQL.
+    # Try Postgres dialect first (supports `$1` parameters), then fall back to generic SQL
     try:
         return sqlglot.parse_one(sql_text, read="postgres")
     except Exception:
@@ -176,6 +172,15 @@ def _collect_sql_tables(
     return tables_in_query, alias_to_table
 
 
+def _unwrap_from_table(node: sql_exp.Expr) -> sql_exp.Table | None:
+    arg_node = node.args.get("from_")
+    if arg_node is None:
+        arg_node = node.args.get("from")
+    if isinstance(arg_node, sql_exp.From):
+        arg_node = arg_node.this
+    return arg_node if isinstance(arg_node, sql_exp.Table) else None
+
+
 def _resolve_where_scope_table(
     where: sql_exp.Where,
     cte_names: set[str],
@@ -186,11 +191,15 @@ def _resolve_where_scope_table(
     if not isinstance(parent, (sql_exp.Select, sql_exp.Update, sql_exp.Delete)):
         return fallback_single
     local_tbls: list[str] = []
-    for key_arg in ("from", "this"):
-        arg_node = parent.args.get(key_arg)
-        if isinstance(arg_node, sql_exp.From):
-            arg_node = arg_node.this
-        if isinstance(arg_node, sql_exp.Table) and arg_node.name not in cte_names:
+    candidates: list[sql_exp.Table] = []
+    from_tbl = _unwrap_from_table(parent)
+    if from_tbl is not None:
+        candidates.append(from_tbl)
+    this_node = parent.args.get("this")
+    if isinstance(this_node, sql_exp.Table):
+        candidates.append(this_node)
+    for arg_node in candidates:
+        if arg_node.name not in cte_names:
             resolved = alias_to_table.get(arg_node.alias_or_name) or alias_to_table.get(
                 arg_node.name
             )
@@ -217,9 +226,7 @@ def _extract_where_clauses(
     per_tbl_cond: dict[str, list[str]],
 ) -> None:
     for where in parsed.find_all(sql_exp.Where):
-        scope_single_tbl = _resolve_where_scope_table(
-            where, cte_names, alias_to_table, single_tbl
-        )
+        scope_single_tbl = _resolve_where_scope_table(where, cte_names, alias_to_table, single_tbl)
         for col in where.find_all(sql_exp.Column):
             if col.name:
                 target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
@@ -273,10 +280,8 @@ def _extract_join_clauses(
             )
         from_tbl = single_tbl
         if not from_tbl and isinstance(jn.parent, sql_exp.Select):
-            from_arg = jn.parent.args.get("from_") or jn.parent.args.get("from")
-            if isinstance(from_arg, sql_exp.From):
-                from_arg = from_arg.this
-            if isinstance(from_arg, sql_exp.Table) and from_arg.name not in cte_names:
+            from_arg = _unwrap_from_table(jn.parent)
+            if from_arg is not None and from_arg.name not in cte_names:
                 from_tbl = alias_to_table.get(from_arg.alias_or_name) or alias_to_table.get(
                     from_arg.name, ""
                 )

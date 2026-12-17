@@ -1,7 +1,5 @@
 """Tests for CodeFactsReport.from_dict and incremental cache helpers."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 
@@ -25,7 +23,7 @@ from codefacts.schema import (
 
 def test_report_from_dict_round_trip() -> None:
     report = CodeFactsReport(
-        analyzer_version="codefacts 0.1.0 rules deadbeef",
+        analyzer_version="codefacts 0.1.0 rules a1b2c3d4",
         complete=True,
         files={"app/a.py": "sha256:111", "app/b.py": "sha256:222"},
         db_accesses=[
@@ -91,7 +89,7 @@ def test_report_from_dict_round_trip() -> None:
     ["{not valid json", "[]", '{"files": {}}', '{"analyzer_version": 123}'],
 )
 def test_load_previous_cache_corrupt_inputs(tmp_path: Path, payload: str) -> None:
-    ver = "codefacts 0.1.0 rules deadbeef"
+    ver = "codefacts 0.1.0 rules a1b2c3d4"
     assert load_previous_cache(None, ver) is None
     assert load_previous_cache(tmp_path / "missing.json", ver) is None
 
@@ -101,7 +99,7 @@ def test_load_previous_cache_corrupt_inputs(tmp_path: Path, payload: str) -> Non
 
 
 def test_cache_invalidates_stale_or_incomplete(tmp_path: Path) -> None:
-    ver = "codefacts 0.1.0 rules deadbeef"
+    ver = "codefacts 0.1.0 rules a1b2c3d4"
     prev_path = tmp_path / "prev.json"
 
     stale = CodeFactsReport(analyzer_version="codefacts 0.1.0 rules 00000000", complete=True)
@@ -134,7 +132,7 @@ def test_partition_files_by_digest(tmp_path: Path) -> None:
     assert unchanged_none == set()
 
     previous = CodeFactsReport(
-        analyzer_version="codefacts 0.1.0 rules deadbeef",
+        analyzer_version="codefacts 0.1.0 rules a1b2c3d4",
         files={
             "keep.py": "sha256:keep",
             "edit.py": "sha256:edit-old",
@@ -148,7 +146,7 @@ def test_partition_files_by_digest(tmp_path: Path) -> None:
 
 def test_reuse_cached_facts_filters_by_file() -> None:
     previous = CodeFactsReport(
-        analyzer_version="codefacts 0.1.0 rules deadbeef",
+        analyzer_version="codefacts 0.1.0 rules a1b2c3d4",
         files={
             "keep.py": "sha256:keep",
             "edit.py": "sha256:edit-old",
@@ -289,9 +287,7 @@ def test_previous_invalidates_on_tables_change(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (repo / "views.py").write_text(
-        "from models import Order\n"
-        "def run() -> None:\n"
-        "    Order.objects.all()\n",
+        "from models import Order\ndef run() -> None:\n    Order.objects.all()\n",
         encoding="utf-8",
     )
 

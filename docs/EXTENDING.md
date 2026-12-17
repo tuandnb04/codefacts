@@ -27,8 +27,7 @@ Each analyzer implements `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
    class GoAnalyzer:
        suffixes: frozenset[str] = frozenset({".go"})
 
-       def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None:
-           ...
+       def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None: ...
 
        def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:
            return FileFacts()
@@ -74,13 +73,12 @@ from codefacts.registry import SdkSpec, register_sdk_spec
 
 register_sdk_spec(
     SdkSpec(
-        name="twilio",
-        imports=("twilio", "twilio.rest"),
-        client_classes=("Client",),
-        chained_resource_style=True,
-        allow_methods=frozenset({"create", "fetch", "list", "update", "delete"}),
+        name="sendgrid",
+        imports=("sendgrid",),
+        client_classes=("SendGridAPIClient",),
+        allow_methods=frozenset({"send"}),
     )
 )
 ```
 
-Built-in Python SDK specs live in `src/codefacts/languages/python/client_specs.py`.
+For builder-style SDKs that terminate a resource chain with a specific method (such as `.execute()`), set `terminal_method="execute"`; set `infer_untyped_dispatch=True` if helper functions pass untyped resource objects. Built-in Python SDK specs live in `src/codefacts/languages/python/client_specs.py`.

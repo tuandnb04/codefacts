@@ -1,7 +1,5 @@
 """Core analyzer interfaces and version helpers."""
 
-from __future__ import annotations
-
 import hashlib
 import importlib.metadata
 from collections.abc import Callable

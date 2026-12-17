@@ -1,7 +1,5 @@
 """Pass 1 repository index for Python: ORM models, schemas, wrappers, and helpers."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from tree_sitter import Node, Parser, Tree
@@ -19,6 +17,7 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
+from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, MOUNTED_CONFIG_PREFIXES
 from codefacts.languages.python.indexing.http_wrappers import (
     index_class_http_wrappers,
     index_module_http_wrappers,
@@ -46,16 +45,7 @@ __all__ = [
     "build_repo_index",
 ]
 
-_MOUNTED_CONFIG_PREFIXES = (
-    "/etc/",
-    "/run/secrets/",
-    "/var/run/secrets/",
-    "/secrets/",
-    "/var/secrets/",
-    "/config/",
-)
 _LOGGING_PKG_HINTS = ("logging", "pythonjsonlogger", "structlog", "loguru", "colorlog")
-_LOGGER_FACTORY_NAMES = frozenset({"getLogger", "get_logger", "get_task_logger"})
 
 
 def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
@@ -78,9 +68,8 @@ def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
                 sym_mod in ("decouple", "starlette.config") and sym_orig in ("config", "Config")
             ) or callee in ("starlette.config.Config", "decouple.config"):
                 return True
-            if (
-                callee in ("Config", "config")
-                and (imports.has_package("starlette.config") or imports.has_package("decouple"))
+            if callee in ("Config", "config") and (
+                imports.has_package("starlette.config") or imports.has_package("decouple")
             ):
                 return True
             if imports.has_package("environs") and "." in callee:
@@ -91,7 +80,7 @@ def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
                 pos_args, _ = call_args(sub)
                 if pos_args and pos_args[0].type == "string":
                     if strip_quotes(node_text(pos_args[0], src)).startswith(
-                        _MOUNTED_CONFIG_PREFIXES
+                        MOUNTED_CONFIG_PREFIXES
                     ):
                         return True
     return False
@@ -131,7 +120,7 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
             if pair_val.type == "string":
                 if not any(ch.type == "interpolation" for ch in pair_val.children):
                     return strip_quotes(node_text(pair_val, src))
-                # Normalize dynamic template parts (e.g. `org_{slug}`) to `default` for matching.
+                # Normalize dynamic template parts (e.g. `org_{slug}`) to `default` for matching
                 parts = [
                     "default" if ch.type == "interpolation" else node_text(ch, src)
                     for ch in pair_val.children
@@ -270,7 +259,7 @@ def _index_module_assignments(
                 "sqlalchemy"
             ):
                 index.sa_base_classes_by_file.setdefault(rel_path, set()).add(var_name)
-            if callee_short in _LOGGER_FACTORY_NAMES:
+            if callee_short in LOGGER_FACTORY_NAMES:
                 index.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
             if is_http_client_ctor(callee_name, imports):
                 index.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)

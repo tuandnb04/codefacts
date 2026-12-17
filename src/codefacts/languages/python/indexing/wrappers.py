@@ -1,7 +1,5 @@
 """Function/class wrapper, SDK factory, SQL builder, and SDK parameter indexing."""
 
-from __future__ import annotations
-
 import re
 from collections import ChainMap
 
@@ -22,6 +20,7 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
+from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
 from codefacts.languages.python.indexing.models import (
     DispatchWrapperSpec,
     EnvWrapperSpec,
@@ -53,8 +52,6 @@ _DJANGO_TERMINAL_OPS = frozenset(
         "values",
     }
 )
-_LOGGER_FACTORY_CALLS = frozenset({"getLogger", "get_logger", "get_task_logger"})
-_LOGGER_MODS = ("logging", "structlog", "loguru")
 
 
 def _index_env_wrapper(
@@ -89,8 +86,10 @@ def _index_env_wrapper(
             target_text = node_text(sub.child_by_field_name("value"), src)
             key_node = sub.child_by_field_name("subscript")
             if (
-                target_text == "os.environ" or imap.symbols.get(target_text) == ("os", "environ")
-            ) and key_node is not None and key_node.type == "identifier":
+                (target_text == "os.environ" or imap.symbols.get(target_text) == ("os", "environ"))
+                and key_node is not None
+                and key_node.type == "identifier"
+            ):
                 cand = node_text(key_node, src)
                 if cand in valid_params:
                     matched_param = cand
@@ -121,9 +120,7 @@ def _index_dispatch_wrapper(
     src: bytes,
     idx: RepoIndex,
 ) -> None:
-    dispatch_methods = {
-        m for spec in active_specs.values() for m in spec.dispatch_methods
-    }
+    dispatch_methods = {m for spec in active_specs.values() for m in spec.dispatch_methods}
     for call_node in walk(body):
         if call_node.type != "call":
             continue
@@ -164,13 +161,13 @@ def _index_logger_factory(
     src: bytes,
     idx: RepoIndex,
 ) -> None:
-    if not any(imap.has_package(m) for m in _LOGGER_MODS):
+    if not any(imap.has_package(m) for m in LOGGER_IMPORT_MODULES):
         return
     for sub in walk(body):
         if sub.type != "call":
             continue
         callee_short = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
-        if callee_short in _LOGGER_FACTORY_CALLS:
+        if callee_short in LOGGER_FACTORY_NAMES:
             idx.logger_factories_by_file[(rel_path, fn_name)] = True
             return
 

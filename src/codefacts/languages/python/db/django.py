@@ -1,7 +1,5 @@
 """Django ORM db_accesses extraction."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -98,7 +96,7 @@ def _map_django_field(
 
     if len(segments) == 1:
         field_name = segments[0]
-        # ignore .annotate() aliases unless they shadow a real model field
+        # Ignore .annotate() aliases unless they shadow a real model field
         if (
             state.annotated_aliases
             and field_name in state.annotated_aliases
@@ -279,7 +277,7 @@ def _emit_django_accesses(
     )
 
     if has_both:
-        # `get_or_create` / `update_or_create` first query by filters, then insert/update a row.
+        # `get_or_create` / `update_or_create` first query by filters, then insert/update a row
         dj_ctx.accesses.append(
             DbAccess(
                 file=dj_ctx.rel_path,

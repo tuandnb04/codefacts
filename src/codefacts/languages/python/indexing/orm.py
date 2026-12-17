@@ -1,7 +1,5 @@
 """Django and SQLAlchemy ORM model, field, relation, and queryset indexing."""
 
-from __future__ import annotations
-
 import re
 from pathlib import Path
 
@@ -326,7 +324,7 @@ def _collect_orm_candidates(
         elif is_dj:
             django_candidates[(rel_path, cname)] = (cls_node, src, bases)
 
-    # Propagate ORM classification down class inheritance chains.
+    # Propagate ORM classification down class inheritance chains
     changed = True
     while changed:
         changed = False
@@ -392,7 +390,7 @@ def _resolve_django_relations(
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]],
     idx: RepoIndex,
 ) -> None:
-    # Resolve string FK/M2M/reverse relations only after all models are registered.
+    # Resolve string FK/M2M/reverse relations only after all models are registered
     for (rel_path, cname), info in idx.django_models_by_file.items():
         raw_fk, raw_m2m = raw_rel_map[(rel_path, cname)]
         for fname, raw_target in raw_fk.items():
@@ -421,7 +419,7 @@ def _resolve_django_relations(
 
 def _propagate_django_inheritance(idx: RepoIndex) -> None:
     # TODO: support Django Meta.proxy and multi-table concrete model inheritance
-    # Fixed-point propagation ensures multi-level abstract model fields reach leaf models.
+    # Fixed-point propagation ensures multi-level abstract model fields reach leaf models
     changed = True
     while changed:
         changed = False
@@ -634,9 +632,7 @@ def index_orm_models(
     ctx: AnalyzerContext,
 ) -> None:
     """Populate Django & SQLAlchemy models, inheritance, relations, querysets, and bindings."""
-    django_candidates, sa_candidates = _collect_orm_candidates(
-        raw_classes, pydantic_classes, idx
-    )
+    django_candidates, sa_candidates = _collect_orm_candidates(raw_classes, pydantic_classes, idx)
     raw_rel_map, raw_reverse_specs = _build_django_models(django_candidates, app_dirs, idx, ctx)
     _resolve_django_relations(raw_rel_map, raw_reverse_specs, idx)
     _propagate_django_inheritance(idx)

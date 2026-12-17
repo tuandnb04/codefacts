@@ -1,7 +1,5 @@
 """Python static analyzer orchestrating Pass 1 index and Pass 2 extractors."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from tree_sitter import Parser, Tree

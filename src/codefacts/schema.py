@@ -42,7 +42,7 @@ class DbAccess:
 @dataclass(frozen=True)
 class LogField:
     name: str
-    # 'from' is a Python keyword; serialized as "from".
+    # 'from' is a Python keyword; serialized as "from"
     from_: str = ""
 
     def to_dict(self) -> dict[str, str]:

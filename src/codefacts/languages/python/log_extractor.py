@@ -1,7 +1,5 @@
 """Python log_writes and log_formats extractor."""
 
-from __future__ import annotations
-
 from collections import ChainMap
 
 from tree_sitter import Node, Tree
@@ -20,6 +18,7 @@ from codefacts.languages.python.ast_utils import (
     strip_quotes,
     walk,
 )
+from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
@@ -32,8 +31,6 @@ _LOG_LEVELS = frozenset(
     {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
 )
 _LOGGER_NAME_TOKENS = frozenset({"log", "logger", "slog", "loguru", "logging"})
-_LOGGER_FACTORIES = frozenset({"getLogger", "get_logger", "get_task_logger"})
-_LOGGER_IMPORT_MODS = ("logging", "structlog", "loguru")
 _LOGGER_PARAM_TYPES = frozenset({"Logger", "BoundLogger", "FilteringBoundLogger", "LoggerAdapter"})
 _STDLIB_LOG_KWARGS = frozenset({"extra", "exc_info", "stack_info", "stacklevel", "msg", "args"})
 
@@ -93,7 +90,7 @@ class _LogExtractor:
                 else False
             )
 
-            # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs.
+            # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs
             for kw_name, kw_val in kw_args.items():
                 if kw_name not in _STDLIB_LOG_KWARGS:
                     lineage = self._resolve_value_lineage(kw_val, scope)
@@ -125,7 +122,7 @@ class _LogExtractor:
         return self.log_writes, self.log_formats, self.unresolved
 
     def _has_logging_context(self) -> bool:
-        if any(self.imap.has_package(m) for m in _LOGGER_IMPORT_MODS):
+        if any(self.imap.has_package(m) for m in LOGGER_IMPORT_MODULES):
             return True
         if self.index.logger_vars_by_file.get(self.rel_path):
             return True
@@ -170,9 +167,7 @@ class _LogExtractor:
                 return None, sa_cands[0]
         return None, None
 
-    def _resolve_column_lineage(
-        self, obj_hint: str, attr_name: str, scope: FunctionScope
-    ) -> str:
+    def _resolve_column_lineage(self, obj_hint: str, attr_name: str, scope: FunctionScope) -> str:
         """Resolve `obj.attr` to `schema.table.column` if obj maps to a known ORM model."""
         if not obj_hint or not attr_name:
             return ""
@@ -222,7 +217,7 @@ class _LogExtractor:
             return True
         base_ident = obj_text.split(".")[0]
         mod, _orig = self.imap.symbols.get(base_ident, ("", ""))
-        if any(mod == m or mod.startswith(m + ".") for m in _LOGGER_IMPORT_MODS):
+        if any(mod == m or mod.startswith(m + ".") for m in LOGGER_IMPORT_MODULES):
             return True
         if scope.param_types.get(base_ident, "") in _LOGGER_PARAM_TYPES:
             return True
@@ -230,7 +225,7 @@ class _LogExtractor:
             if rhs.type == "call":
                 callee_ref = node_text(rhs.child_by_field_name("function"), self.src)
                 callee_short = callee_ref.split(".")[-1]
-                if callee_short in _LOGGER_FACTORIES:
+                if callee_short in LOGGER_FACTORY_NAMES:
                     return True
                 if (
                     self.index.logger_factories_by_file
@@ -244,34 +239,46 @@ class _LogExtractor:
             return True
         if not self.has_log_ctx:
             return False
-        # match whole tokens so words like "catalog" or "dialog" aren't treated as loggers
+        # Split into identifier tokens so unrelated names like "catalog" or "dialog" do not match
         tokens = ident_tokens(obj_text)
         return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
+
+    def _allow_bind(self) -> bool:
+        return (
+            self.has_log_ctx
+            or self.imap.has_package("structlog")
+            or self.imap.has_package("loguru")
+        )
+
+    def _extract_bind_call(
+        self, call_node: Node, scope: FunctionScope
+    ) -> tuple[Node | None, list[LogField]] | None:
+        if call_node.type != "call" or not self._allow_bind():
+            return None
+        callee = call_node.child_by_field_name("function")
+        if (
+            callee is None
+            or callee.type != "attribute"
+            or node_text(callee.child_by_field_name("attribute"), self.src) != "bind"
+        ):
+            return None
+        _, bind_kwargs = call_args(call_node)
+        fields = [
+            LogField(name=field_name, from_=self._resolve_value_lineage(field_value, scope))
+            for field_name, field_value in bind_kwargs.items()
+        ]
+        return callee.child_by_field_name("object"), fields
 
     def _get_bound_log_fields(
         self, obj_text: str, scope: FunctionScope
     ) -> tuple[bool, list[LogField]]:
         bound_fields: list[LogField] = []
         is_bound = False
-        allow_bind = (
-            self.has_log_ctx
-            or self.imap.has_package("structlog")
-            or self.imap.has_package("loguru")
-        )
         for rhs in scope.var_exprs.get(obj_text, []):
-            if rhs.type == "call":
-                callee = rhs.child_by_field_name("function")
-                if (
-                    callee is not None
-                    and callee.type == "attribute"
-                    and node_text(callee.child_by_field_name("attribute"), self.src) == "bind"
-                    and allow_bind
-                ):
-                    is_bound = True
-                    _, bind_kwargs = call_args(rhs)
-                    for field_name, field_value in bind_kwargs.items():
-                        lineage = self._resolve_value_lineage(field_value, scope)
-                        bound_fields.append(LogField(name=field_name, from_=lineage))
+            extracted = self._extract_bind_call(rhs, scope)
+            if extracted is not None:
+                is_bound = True
+                bound_fields.extend(extracted[1])
         return is_bound, bound_fields
 
     def _extract_inline_bind_fields(
@@ -280,27 +287,14 @@ class _LogExtractor:
         bound_fields: list[LogField] = []
         is_bound = False
         cur = obj_node
-        allow_bind = (
-            self.has_log_ctx
-            or self.imap.has_package("structlog")
-            or self.imap.has_package("loguru")
-        )
-        while cur is not None and cur.type == "call":
-            callee = cur.child_by_field_name("function")
-            if (
-                callee is not None
-                and callee.type == "attribute"
-                and node_text(callee.child_by_field_name("attribute"), self.src) == "bind"
-                and allow_bind
-            ):
-                is_bound = True
-                _, bind_kwargs = call_args(cur)
-                for field_name, field_value in bind_kwargs.items():
-                    lineage = self._resolve_value_lineage(field_value, scope)
-                    bound_fields.append(LogField(name=field_name, from_=lineage))
-                cur = callee.child_by_field_name("object")
-                continue
-            break
+        while cur is not None:
+            extracted = self._extract_bind_call(cur, scope)
+            if extracted is None:
+                break
+            is_bound = True
+            next_obj, fields = extracted
+            bound_fields.extend(fields)
+            cur = next_obj
         if cur is not None:
             var_bound, var_fields = self._get_bound_log_fields(node_text(cur, self.src), scope)
             is_bound = is_bound or var_bound

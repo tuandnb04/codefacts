@@ -1,7 +1,5 @@
 """CLI entrypoint for codefacts (extract, version, score)."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import sys

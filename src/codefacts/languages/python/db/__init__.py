@@ -1,7 +1,5 @@
 """Python db_accesses extractor (Django ORM, SQLAlchemy, Raw SQL, VectorStore)."""
 
-from __future__ import annotations
-
 from collections import ChainMap
 
 from tree_sitter import Node, Tree
@@ -66,9 +64,7 @@ _VECTORSTORE_PACKAGES = frozenset(
 )
 
 
-def _is_sql_receiver(
-    root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes
-) -> bool:
+def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes) -> bool:
     for rhs in scope.var_exprs.get(root_text, []):
         if rhs.type == "call":
             fn_text = node_text(rhs.child_by_field_name("function"), src)
@@ -76,23 +72,11 @@ def _is_sql_receiver(
                 return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
                 return True
-    # token-level match so names like "security" or "currency" don't trip on "cur"
+    # Match whole identifier tokens to avoid false hits like "security" or "currency" on "cur"
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 
-def _extract_prefetch_related_objects(
-    node: Node,
-    rel_path: str,
-    line: int,
-    fn: str,
-    src: bytes,
-    scope: FunctionScope,
-    imap: ImportMap,
-    consts: ChainMap[str, str],
-    index: RepoIndex,
-    ctx: AnalyzerContext,
-    accesses: list[DbAccess],
-) -> None:
+def _extract_prefetch_related_objects(node: Node, db_call: DbCallContext) -> None:
     pos_args, _ = call_args(node)
     if len(pos_args) < 2:
         return
@@ -100,19 +84,27 @@ def _extract_prefetch_related_objects(
     if obj_node.type == "list" and obj_node.named_children:
         obj_node = obj_node.named_children[0]
     base_model = resolve_expr_model(
-        obj_node, src, scope, index, allow_guess=False, rel_path=rel_path, imap=imap
+        obj_node,
+        db_call.src,
+        db_call.scope,
+        db_call.index,
+        allow_guess=False,
+        rel_path=db_call.rel_path,
+        imap=db_call.imap,
     )
     if base_model is None:
         return
-    for lookup_path in extract_lookup_strings(pos_args[1:], src, scope, consts):
-        for rel_model in resolve_relation_path_models(base_model, lookup_path, index):
-            resolved_table = index.resolve_table(rel_model.table, ctx)
+    for lookup_path in extract_lookup_strings(
+        pos_args[1:], db_call.src, db_call.scope, db_call.consts
+    ):
+        for rel_model in resolve_relation_path_models(base_model, lookup_path, db_call.index):
+            resolved_table = db_call.index.resolve_table(rel_model.table, db_call.ctx)
             if resolved_table:
-                accesses.append(
+                db_call.accesses.append(
                     DbAccess(
-                        file=rel_path,
-                        line=line,
-                        function=fn,
+                        file=db_call.rel_path,
+                        line=db_call.line,
+                        function=db_call.fn,
                         op="read",
                         table=resolved_table,
                     )
@@ -162,9 +154,7 @@ def _handle_raw_sql_call(
     return True
 
 
-def _resolve_vectorstore_table(
-    root_text: str, db_call: DbCallContext
-) -> tuple[str | None, bool]:
+def _resolve_vectorstore_table(root_text: str, db_call: DbCallContext) -> tuple[str | None, bool]:
     """Return (resolved_static_table, comes_from_config) for a VectorStore receiver."""
     cfg_vars, _ = db_call.index.resolve_config_scope(db_call.rel_path, db_call.imap, set())
     lookup = ChainMap(db_call.scope.var_strings, dict(db_call.consts))
@@ -246,17 +236,6 @@ def extract_db_accesses(
         line = node.start_point[0] + 1
         fn = enclosing_function(node, src)
         scope = scopes.get(node)
-        root, steps = unwind_call_chain(node, src)
-        if not steps:
-            fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
-            if fn_short == "prefetch_related_objects":
-                _extract_prefetch_related_objects(
-                    node, rel_path, line, fn, src, scope, imap, consts, index, ctx, accesses
-                )
-            continue
-
-        root_text = node_text(root, src)
-        step_names = [step[0] for step in steps]
         db_call = DbCallContext(
             rel_path=rel_path,
             line=line,
@@ -270,6 +249,15 @@ def extract_db_accesses(
             accesses=accesses,
             unresolved=unresolved,
         )
+        root, steps = unwind_call_chain(node, src)
+        if not steps:
+            fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
+            if fn_short == "prefetch_related_objects":
+                _extract_prefetch_related_objects(node, db_call)
+            continue
+
+        root_text = node_text(root, src)
+        step_names = [step[0] for step in steps]
         dj_models, handled = resolve_django_target(root, steps, step_names, node, db_call)
         if handled:
             continue
