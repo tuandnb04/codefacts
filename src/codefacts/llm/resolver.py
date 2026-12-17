@@ -55,18 +55,20 @@ def resolve_with_llm(
 
     existing_db = {(d.file, d.line, d.op, d.table) for d in report.db_accesses}
     existing_log_locs = {(lw.file, lw.line) for lw in report.log_writes}
+    tables_by_file: dict[str, set[str]] = {}
+    for d in report.db_accesses:
+        tables_by_file.setdefault(d.file, set()).add(d.table)
     tasks = _collect_tasks(report, scope_files)
-    resolved_unresolved: set[tuple[str, int, str, str]] = set()
+    resolved_unresolved: set[UnresolvedItem] = set()
 
     for task in tasks:
-        fn_name, snippet = cutter.cut(task.file, task.line)
-        same_file_tables = {d.table for d in report.db_accesses if d.file == task.file}
+        t_file = task.item.file if isinstance(task, _UnresolvedTask) else task.log_write.file
+        t_line = task.item.line if isinstance(task, _UnresolvedTask) else task.log_write.line
+        fn_name, snippet = cutter.cut(t_file, t_line)
         schema_str = _format_relevant_schema(
-            allowed, task.file, snippet, same_file_tables=same_file_tables
+            allowed, t_file, snippet, same_file_tables=tables_by_file.get(t_file)
         )
         user_prompt = _build_user_prompt(task, fn_name, snippet, schema_str)
-        if user_prompt is None:
-            continue
 
         in_tokens = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(user_prompt)
         if stats.estimated_total_tokens + in_tokens > token_budget:
@@ -88,27 +90,30 @@ def resolve_with_llm(
         parsed = _parse_json_array(raw_resp)
         if parsed:
             # Drop anything outside the indexed schema to avoid hallucinations
-            if task.kind == "db_access" and task.unresolved is not None:
-                new_items = _build_db_items(parsed, task, fn_name, allowed, existing_db)
-                if new_items:
-                    report.db_accesses.extend(new_items)
-                    stats.resolved_db += len(new_items)
-                    resolved_unresolved.add(_unresolved_key(task.unresolved))
-            elif task.kind == "log_write" and task.unresolved is not None:
-                new_lw = _build_log_write(parsed, task, fn_name, allowed, existing_log_locs)
-                if new_lw is not None:
-                    report.log_writes.append(new_lw)
-                    stats.resolved_logs += 1
-                    resolved_unresolved.add(_unresolved_key(task.unresolved))
-            elif task.kind == "log_lineage" and task.log_write is not None:
+            if isinstance(task, _UnresolvedTask):
+                if task.item.kind == "db_access":
+                    new_items = _build_db_items(parsed, task.item, fn_name, allowed, existing_db)
+                    if new_items:
+                        report.db_accesses.extend(new_items)
+                        file_tables = tables_by_file.setdefault(t_file, set())
+                        file_tables.update(d.table for d in new_items)
+                        stats.resolved_db += len(new_items)
+                        resolved_unresolved.add(task.item)
+                elif task.item.kind == "log_write":
+                    new_lw = _build_log_write(
+                        parsed, task.item, fn_name, allowed, existing_log_locs
+                    )
+                    if new_lw is not None:
+                        report.log_writes.append(new_lw)
+                        stats.resolved_logs += 1
+                        resolved_unresolved.add(task.item)
+            else:
                 stats.enriched_log_fields += _enrich_log_lineage(
-                    parsed, task.log_write, allowed, report
+                    parsed, task.index, task.log_write, allowed, report
                 )
 
     if resolved_unresolved:
-        report.unresolved = [
-            u for u in report.unresolved if _unresolved_key(u) not in resolved_unresolved
-        ]
+        report.unresolved = [u for u in report.unresolved if u not in resolved_unresolved]
 
     return stats
 
@@ -138,62 +143,69 @@ def estimate_tokens(text: str) -> int:
 
 
 @dataclass(frozen=True)
-class _Task:
-    file: str
-    line: int
-    kind: str  # "db_access" | "log_write" | "log_lineage"
-    unresolved: UnresolvedItem | None = None
-    log_write: LogWrite | None = None
+class _UnresolvedTask:
+    item: UnresolvedItem
 
 
-def _unresolved_key(item: UnresolvedItem) -> tuple[str, int, str, str]:
-    return (item.file, item.line, item.kind, item.reason)
+@dataclass(frozen=True)
+class _LineageTask:
+    index: int
+    log_write: LogWrite
+
+
+_Task = _UnresolvedTask | _LineageTask
+
+
+def _task_sort_key(task: _Task) -> tuple[str, int, str]:
+    if isinstance(task, _UnresolvedTask):
+        return (task.item.file, task.item.line, task.item.kind)
+    return (task.log_write.file, task.log_write.line, "log_lineage")
 
 
 def _collect_tasks(report: CodeFactsReport, scope_files: set[str]) -> list[_Task]:
     tasks: list[_Task] = []
     for item in report.unresolved:
         if item.file in scope_files and item.kind in ("db_access", "log_write"):
-            tasks.append(_Task(file=item.file, line=item.line, kind=item.kind, unresolved=item))
-    for lw in report.log_writes:
+            tasks.append(_UnresolvedTask(item=item))
+    for idx, lw in enumerate(report.log_writes):
         if lw.file in scope_files and any(not f.from_ for f in lw.fields):
-            tasks.append(_Task(file=lw.file, line=lw.line, kind="log_lineage", log_write=lw))
-    tasks.sort(key=lambda t: (t.file, t.line, t.kind))
+            tasks.append(_LineageTask(index=idx, log_write=lw))
+    tasks.sort(key=_task_sort_key)
     return tasks
 
 
-def _build_user_prompt(task: _Task, fn_name: str, snippet: str, schema_str: str) -> str | None:
-    if task.kind == "db_access" and task.unresolved is not None:
-        return DB_RESOLVE_PROMPT.format(
-            file=task.file,
-            line=task.line,
-            function=fn_name,
-            reason=task.unresolved.reason,
-            schema=schema_str,
-            snippet=snippet,
-        )
-    if task.kind == "log_write" and task.unresolved is not None:
+def _build_user_prompt(task: _Task, fn_name: str, snippet: str, schema_str: str) -> str:
+    if isinstance(task, _UnresolvedTask):
+        item = task.item
+        if item.kind == "db_access":
+            return DB_RESOLVE_PROMPT.format(
+                file=item.file,
+                line=item.line,
+                function=fn_name,
+                reason=item.reason,
+                schema=schema_str,
+                snippet=snippet,
+            )
         return LOG_LINEAGE_PROMPT.format(
-            file=task.file,
-            line=task.line,
+            file=item.file,
+            line=item.line,
             function=fn_name,
-            task_detail=task.unresolved.reason,
+            task_detail=item.reason,
             existing_fields="[]",
             schema=schema_str,
             snippet=snippet,
         )
-    if task.kind == "log_lineage" and task.log_write is not None:
-        missing = [f.name for f in task.log_write.fields if not f.from_]
-        return LOG_LINEAGE_PROMPT.format(
-            file=task.file,
-            line=task.line,
-            function=task.log_write.function,
-            task_detail="Infer table.column lineage for existing log fields",
-            existing_fields=json.dumps(missing),
-            schema=schema_str,
-            snippet=snippet,
-        )
-    return None
+    lw = task.log_write
+    missing = [f.name for f in lw.fields if not f.from_]
+    return LOG_LINEAGE_PROMPT.format(
+        file=lw.file,
+        line=lw.line,
+        function=lw.function,
+        task_detail="Infer table.column lineage for existing log fields",
+        existing_fields=json.dumps(missing),
+        schema=schema_str,
+        snippet=snippet,
+    )
 
 
 def _build_allowed_schema(ctx: AnalyzerContext) -> dict[str, set[str]]:
@@ -327,7 +339,7 @@ def _valid_conditions(raw: object, known_cols: set[str]) -> list[str]:
 
 def _build_db_items(
     items: list[dict[str, Any]],
-    task: _Task,
+    unresolved_item: UnresolvedItem,
     fn_name: str,
     allowed: dict[str, set[str]],
     existing_keys: set[tuple[str, int, str, str]],
@@ -341,14 +353,14 @@ def _build_db_items(
         table = _resolve_table_name(raw_table, allowed)
         if table is None:
             continue
-        key = (task.file, task.line, op, table)
+        key = (unresolved_item.file, unresolved_item.line, op, table)
         if key in existing_keys:
             continue
         known_cols = allowed[table]
         built.append(
             DbAccess(
-                file=task.file,
-                line=task.line,
+                file=unresolved_item.file,
+                line=unresolved_item.line,
                 function=fn_name,
                 op=op,
                 table=table,
@@ -377,24 +389,29 @@ def _parse_log_fields(items: list[dict[str, Any]], allowed: dict[str, set[str]])
 
 def _build_log_write(
     items: list[dict[str, Any]],
-    task: _Task,
+    unresolved_item: UnresolvedItem,
     fn_name: str,
     allowed: dict[str, set[str]],
     existing_log_locs: set[tuple[str, int]],
 ) -> LogWrite | None:
-    if (task.file, task.line) in existing_log_locs:
+    if (unresolved_item.file, unresolved_item.line) in existing_log_locs:
         return None
     new_fields = _parse_log_fields(items, allowed)
     if not new_fields:
         return None
-    existing_log_locs.add((task.file, task.line))
+    existing_log_locs.add((unresolved_item.file, unresolved_item.line))
     return LogWrite(
-        file=task.file, line=task.line, function=fn_name, fields=new_fields, found_by="llm"
+        file=unresolved_item.file,
+        line=unresolved_item.line,
+        function=fn_name,
+        fields=new_fields,
+        found_by="llm",
     )
 
 
 def _enrich_log_lineage(
     items: list[dict[str, Any]],
+    log_idx: int,
     log_write: LogWrite,
     allowed: dict[str, set[str]],
     report: CodeFactsReport,
@@ -412,6 +429,5 @@ def _enrich_log_lineage(
             updated_fields.append(f)
     if enriched == 0:
         return 0
-    idx = report.log_writes.index(log_write)
-    report.log_writes[idx] = replace(log_write, fields=updated_fields)
+    report.log_writes[log_idx] = replace(log_write, fields=updated_fields)
     return enriched

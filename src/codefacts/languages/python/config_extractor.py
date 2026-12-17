@@ -2,18 +2,20 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     ImportMap,
+    attr_parts,
     call_args,
     callee_text,
     eval_string_expr,
     field_text,
+    is_fstring,
     iter_assignments,
     iter_dict_literal_entries,
+    named_assignment,
     node_text,
     quoted_text,
     unwrap_assignment,
@@ -21,10 +23,15 @@ from codefacts.languages.python.ast_utils import (
 )
 from codefacts.languages.python.client_specs import (
     is_environs_ctor,
+    is_mounted_config_open,
+    is_os_env_call,
     is_os_environ,
     is_starlette_or_decouple_ctor,
 )
-from codefacts.languages.python.constants import CONFIG_LIB_MODULES, MOUNTED_CONFIG_PREFIXES
+from codefacts.languages.python.constants import (
+    CONFIG_LIB_MODULES,
+    DJANGO_URL_CONFIG_FUNCS,
+)
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import EnvWrapperSpec
 from codefacts.schema import ConfigRead
@@ -156,8 +163,7 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imap: ImportMa
         elif sub.type == "call":
             fn_node = sub.child_by_field_name("function")
             if fn_node is not None and fn_node.type == "attribute":
-                obj_text = field_text(fn_node, "object", src)
-                attr_text = field_text(fn_node, "attribute", src)
+                obj_text, attr_text = attr_parts(fn_node, src)
                 if is_os_environ(obj_text, imap) and attr_text in ("get", "setdefault"):
                     pos_args, _ = call_args(sub)
                     if (
@@ -175,12 +181,11 @@ def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[se
     for node in walk(tree.root_node):
         if node.type != "assignment":
             continue
-        left = node.child_by_field_name("left")
-        right = node.child_by_field_name("right")
-        if left is None or left.type != "identifier" or right is None or right.type != "call":
+        pair = named_assignment(node, src)
+        if pair is None or pair[1].type != "call":
             continue
+        lname, right = pair
         fn_text = callee_text(right, src)
-        lname = node_text(left, src)
         if is_starlette_or_decouple_ctor(fn_text, imap):
             starlette_vars.add(lname)
         elif is_environs_ctor(fn_text, imap):
@@ -270,10 +275,8 @@ def _parse_pydantic_field(
     src: bytes,
     consts: Mapping[str, str],
 ) -> ConfigRead | None:
-    if stmt.type != "expression_statement" or not stmt.named_children:
-        return None
-    expr = stmt.named_children[0]
-    if expr.type != "assignment":
+    expr = unwrap_assignment(stmt)
+    if expr is None:
         return None
     left = expr.child_by_field_name("left")
     if left is None or left.type != "identifier":
@@ -362,11 +365,7 @@ def _extract_subscript_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> 
     if not is_os_environ(target_text, cfg.imap) or _is_env_write(node):
         return
     subscript_node = node.child_by_field_name("subscript")
-    if (
-        subscript_node is None
-        or subscript_node.type != "string"
-        or any(c.type == "interpolation" for c in subscript_node.children)
-    ):
+    if subscript_node is None or subscript_node.type != "string" or is_fstring(subscript_node):
         return
     var = quoted_text(subscript_node, cfg.src)
     if var:
@@ -386,6 +385,23 @@ def _extract_membership_config(node: Node, line: int, cfg: _ConfigExtractCtx) ->
         _record_config_read(cfg, line, name, var, required=False)
 
 
+def _record_env_read(
+    node: Node,
+    line: int,
+    var: str,
+    default_node: Node | None,
+    *,
+    default_required: bool,
+    cfg: _ConfigExtractCtx,
+) -> None:
+    default = (
+        _extract_default_str(default_node, cfg.src, cfg.consts) if default_node is not None else ""
+    )
+    required = False if default_node is not None else default_required
+    name = _assigned_name(node, cfg.src, cfg.consts) or var
+    _record_config_read(cfg, line, name, var, required=required, default=default)
+
+
 def _extract_env_call(
     node: Node,
     line: int,
@@ -398,16 +414,10 @@ def _extract_env_call(
     if not pos_args or pos_args[0].type != "string":
         return
     var = quoted_text(pos_args[0], cfg.src)
-    default = ""
-    required = default_required
-    if len(pos_args) > 1:
-        default = _extract_default_str(pos_args[1], cfg.src, cfg.consts)
-        required = False
-    elif "default" in kw_args:
-        default = _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
-        required = False
-    name = _assigned_name(node, cfg.src, cfg.consts) or var
-    _record_config_read(cfg, line, name, var, required=required, default=default)
+    default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
+    _record_env_read(
+        node, line, var, default_node, default_required=default_required, cfg=cfg
+    )
 
 
 def _extract_env_wrapper_call(
@@ -426,29 +436,12 @@ def _extract_env_wrapper_call(
     if var_node is None or var_node.type != "string":
         return
     var = quoted_text(var_node, cfg.src)
-    default = ""
-    required = True
+    default_node: Node | None = None
     if spec.default_param_idx is not None and spec.default_param_idx < len(pos_args):
-        default = _extract_default_str(pos_args[spec.default_param_idx], cfg.src, cfg.consts)
-        required = False
+        default_node = pos_args[spec.default_param_idx]
     elif spec.default_param_name and spec.default_param_name in kw_args:
-        default = _extract_default_str(kw_args[spec.default_param_name], cfg.src, cfg.consts)
-        required = False
-    name = _assigned_name(node, cfg.src, cfg.consts) or var
-    _record_config_read(cfg, line, name, var, required=required, default=default)
-
-
-def _is_os_env_call(func_node: Node | None, func_text: str, imap: ImportMap, src: bytes) -> bool:
-    if func_text in ("os.getenv", "os.environ.get", "os.environ.setdefault"):
-        return True
-    if imap.symbols.get(func_text) == ("os", "getenv"):
-        return True
-    return (
-        func_node is not None
-        and func_node.type == "attribute"
-        and is_os_environ(field_text(func_node, "object", src), imap)
-        and field_text(func_node, "attribute", src) in ("get", "setdefault")
-    )
+        default_node = kw_args[spec.default_param_name]
+    _record_env_read(node, line, var, default_node, default_required=True, cfg=cfg)
 
 
 def _extract_url_config_lib(
@@ -458,20 +451,14 @@ def _extract_url_config_lib(
     node: Node,
     cfg: _ConfigExtractCtx,
 ) -> bool:
-    if func_text not in ("dj_database_url.config", "django_cache_url.config"):
+    if func_text not in DJANGO_URL_CONFIG_FUNCS:
         return False
     var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
     if "env" in kw_args:
         env_var = eval_string_expr(kw_args["env"], cfg.src, cfg.consts)
         if env_var:
             var = env_var
-    default = (
-        _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
-        if "default" in kw_args
-        else ""
-    )
-    name = _assigned_name(node, cfg.src, cfg.consts) or var
-    _record_config_read(cfg, line, name, var, required="default" not in kw_args, default=default)
+    _record_env_read(node, line, var, kw_args.get("default"), default_required=True, cfg=cfg)
     return True
 
 
@@ -485,8 +472,7 @@ def _extract_environs_method(
 ) -> bool:
     if func_node is None or func_node.type != "attribute":
         return False
-    obj_text = field_text(func_node, "object", cfg.src)
-    attr_text = field_text(func_node, "attribute", cfg.src)
+    obj_text, attr_text = attr_parts(func_node, cfg.src)
     if (
         obj_text not in cfg.environs_vars
         or attr_text not in _ENVIRONS_METHODS
@@ -495,13 +481,7 @@ def _extract_environs_method(
     ):
         return False
     var = quoted_text(pos_args[0], cfg.src)
-    default = (
-        _extract_default_str(kw_args["default"], cfg.src, cfg.consts)
-        if "default" in kw_args
-        else ""
-    )
-    name = _assigned_name(node, cfg.src, cfg.consts) or var
-    _record_config_read(cfg, line, name, var, required="default" not in kw_args, default=default)
+    _record_env_read(node, line, var, kw_args.get("default"), default_required=True, cfg=cfg)
     return True
 
 
@@ -510,7 +490,7 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     func_text = node_text(func_node, cfg.src)
     pos_args, kw_args = call_args(node)
 
-    is_os_getenv = _is_os_env_call(func_node, func_text, cfg.imap, cfg.src)
+    is_os_getenv = is_os_env_call(func_node, func_text, cfg.imap, cfg.src)
     is_starlette_or_decouple = (
         func_text in cfg.starlette_vars
         or func_text in cfg.environs_vars
@@ -534,14 +514,10 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     if _extract_environs_method(func_node, line, pos_args, kw_args, node, cfg):
         return
 
-    is_file_open = func_text in ("open", "Path", "pathlib.Path") or cfg.imap.symbols.get(
-        func_text
-    ) == ("pathlib", "Path")
-    if is_file_open and pos_args and pos_args[0].type == "string":
-        file_path = quoted_text(pos_args[0], cfg.src)
-        if file_path.startswith(MOUNTED_CONFIG_PREFIXES):
-            name = _assigned_name(node, cfg.src, cfg.consts) or Path(file_path).name
-            _record_config_read(cfg, line, name, file_path, required=True)
+    mounted_path = is_mounted_config_open(node, func_text, cfg.imap, cfg.src)
+    if mounted_path is not None:
+        name = _assigned_name(node, cfg.src, cfg.consts) or mounted_path.rsplit("/", 1)[-1]
+        _record_config_read(cfg, line, name, mounted_path, required=True)
 
 
 def extract_config_reads(

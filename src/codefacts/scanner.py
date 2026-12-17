@@ -4,6 +4,8 @@ import hashlib
 import os
 from pathlib import Path
 
+from codefacts.analyzer import FileEntry
+
 # TODO: read .gitignore or an exclude list for non-standard fixture dirs
 SKIP_DIRS = frozenset(
     {
@@ -35,12 +37,8 @@ SKIP_DIRS = frozenset(
 SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
 
 
-def should_skip(path: Path, root: Path) -> bool:
-    """Return True for test, vendor, build, migration, or generated files."""
-    rel = path.relative_to(root)
-    if any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts[:-1]):
-        return True
-    name = path.name
+def _is_skipped_filename(name: str) -> bool:
+    """Return True for hidden, test, conftest, or generated files."""
     return (
         name.startswith(".")
         or name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))
@@ -49,18 +47,16 @@ def should_skip(path: Path, root: Path) -> bool:
     )
 
 
-def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[tuple[str, Path, str]]:
+def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[FileEntry]:
     """Return sorted list of (rel_posix_path, abs_path, 'sha256:<hex>')."""
-    results: list[tuple[str, Path, str]] = []
+    results: list[FileEntry] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
         filenames.sort()
         base = Path(dirpath)
         for filename in filenames:
             path = base / filename
-            if path.suffix.lower() not in exts:
-                continue
-            if should_skip(path, root):
+            if path.suffix.lower() not in exts or _is_skipped_filename(filename):
                 continue
             rel = path.relative_to(root).as_posix()
             digest = hashlib.sha256(path.read_bytes()).hexdigest()

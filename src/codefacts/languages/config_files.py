@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from codefacts.analyzer import AnalyzerContext, FileFacts
+from codefacts.analyzer import AnalyzerContext, FileEntry, FileFacts
 from codefacts.schema import LogFormat
 
 _XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -28,7 +28,7 @@ class ConfigFileAnalyzer:
 
     suffixes: frozenset[str] = frozenset({".yml", ".yaml", ".xml"})
 
-    def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None:
+    def index_repo(self, files: list[FileEntry], ctx: AnalyzerContext) -> None:
         return None
 
     def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:

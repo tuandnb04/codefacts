@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
+    CallStep,
     call_args,
     callee_text,
     eval_string_expr,
@@ -21,7 +22,6 @@ from codefacts.languages.python.db.django_resolve import (
 )
 from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
-from codefacts.schema import DbAccess, UnresolvedItem
 
 _DJANGO_WRITE_PREFIXES = (
     "create_",
@@ -188,41 +188,17 @@ def _extract_q_filters(
 
 
 def _extract_raw_django_steps(
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    steps: list[CallStep],
     dj_ctx: DbCallContext,
 ) -> None:
     for method_name, _, pos_args, _ in steps:
         if method_name != "raw" or not pos_args:
             continue
-        sql_str = resolve_sql_expr(
-            pos_args[0],
-            dj_ctx.src,
-            dj_ctx.scope,
-            dj_ctx.consts,
-            dj_ctx.index,
-            rel_path=dj_ctx.rel_path,
-            imap=dj_ctx.imap,
-        )
+        sql_str = resolve_sql_expr(pos_args[0], dj_ctx)
         if sql_str:
-            extract_sql(
-                sql_str,
-                dj_ctx.rel_path,
-                dj_ctx.line,
-                dj_ctx.fn,
-                dj_ctx.ctx,
-                dj_ctx.index,
-                dj_ctx.accesses,
-                dj_ctx.unresolved,
-            )
+            extract_sql(sql_str, dj_ctx)
         elif sql_str is None:
-            dj_ctx.unresolved.append(
-                UnresolvedItem(
-                    file=dj_ctx.rel_path,
-                    line=dj_ctx.line,
-                    kind="db_access",
-                    reason="Dynamic raw SQL expression could not be resolved statically",
-                )
-            )
+            dj_ctx.add_unresolved("Dynamic raw SQL expression could not be resolved statically")
 
 
 def _collect_f_expr_relations(
@@ -251,7 +227,7 @@ def _collect_f_expr_relations(
 
 def _collect_django_chain_state(
     dj_model: DjangoModelInfo,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    steps: list[CallStep],
     dj_ctx: DbCallContext,
 ) -> _DjangoChainState:
     state = _DjangoChainState(
@@ -301,35 +277,21 @@ def _emit_django_accesses(
 
     if has_both:
         # `get_or_create` / `update_or_create` first query by filters, then insert/update a row
-        dj_ctx.accesses.append(
-            DbAccess(
-                file=dj_ctx.rel_path,
-                line=dj_ctx.line,
-                function=dj_ctx.fn,
-                op="read",
-                table=table,
-                filter_columns=state.filter_cols,
-                join_columns=state.join_cols,
-                conditions=state.conditions,
-            )
+        dj_ctx.add_access(
+            "read",
+            table,
+            filter_columns=state.filter_cols,
+            join_columns=state.join_cols,
+            conditions=state.conditions,
         )
-        dj_ctx.accesses.append(
-            DbAccess(
-                file=dj_ctx.rel_path, line=dj_ctx.line, function=dj_ctx.fn, op="write", table=table
-            )
-        )
+        dj_ctx.add_access("write", table)
     elif has_write or has_read:
-        dj_ctx.accesses.append(
-            DbAccess(
-                file=dj_ctx.rel_path,
-                line=dj_ctx.line,
-                function=dj_ctx.fn,
-                op="write" if has_write else "read",
-                table=table,
-                filter_columns=state.filter_cols,
-                join_columns=state.join_cols,
-                conditions=state.conditions,
-            )
+        dj_ctx.add_access(
+            "write" if has_write else "read",
+            table,
+            filter_columns=state.filter_cols,
+            join_columns=state.join_cols,
+            conditions=state.conditions,
         )
 
     merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
@@ -341,23 +303,18 @@ def _emit_django_accesses(
             jc_acc.extend(extra_jc)
             cond_acc.extend(extra_conds)
     for resolved_table, (fc_acc, jc_acc, cond_acc) in merged_extra.items():
-        dj_ctx.accesses.append(
-            DbAccess(
-                file=dj_ctx.rel_path,
-                line=dj_ctx.line,
-                function=dj_ctx.fn,
-                op="read",
-                table=resolved_table,
-                filter_columns=fc_acc,
-                join_columns=jc_acc,
-                conditions=cond_acc,
-            )
+        dj_ctx.add_access(
+            "read",
+            resolved_table,
+            filter_columns=fc_acc,
+            join_columns=jc_acc,
+            conditions=cond_acc,
         )
 
 
 def extract_django_chain(
     dj_model: DjangoModelInfo,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    steps: list[CallStep],
     step_names: list[str],
     dj_ctx: DbCallContext,
 ) -> None:
@@ -371,13 +328,6 @@ def extract_django_chain(
     state = _collect_django_chain_state(dj_model, steps, dj_ctx)
     table = dj_ctx.index.resolve_table(dj_model.table, dj_ctx.ctx)
     if table is None:
-        dj_ctx.unresolved.append(
-            UnresolvedItem(
-                file=dj_ctx.rel_path,
-                line=dj_ctx.line,
-                kind="db_access",
-                reason=f"Table '{dj_model.table}' not in --tables whitelist",
-            )
-        )
+        dj_ctx.add_unresolved(f"Table '{dj_model.table}' not in --tables whitelist")
         return
     _emit_django_accesses(table, step_names, dj_model, state, dj_ctx)

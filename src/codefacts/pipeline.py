@@ -5,11 +5,12 @@ from pathlib import Path
 from codefacts.analyzer import (
     AnalyzerContext,
     CompleteFn,
+    FileEntry,
     LanguageAnalyzer,
     compute_analyzer_version,
     merge_into_report,
 )
-from codefacts.cache import FileEntry, load_previous_cache, partition_files, reuse_cached_facts
+from codefacts.cache import load_previous_cache, partition_files, reuse_cached_facts
 from codefacts.languages import register_builtin_analyzers
 from codefacts.llm import load_prompt_blob, resolve_with_llm
 from codefacts.registry import get_analyzers
@@ -27,9 +28,10 @@ def extract_repo(
     """Extract code facts from a repository, reusing cached facts when --previous is valid."""
     register_builtin_analyzers()
     tables = load_tables(tables_path)
-    ctx = AnalyzerContext(root=root, tables=tables, llm_complete=llm_complete)
+    ctx = AnalyzerContext(root=root, tables=tables)
     analyzers = get_analyzers()
-    files = _active_files(collect_files(root), analyzers)
+    active_suffixes: frozenset[str] = frozenset(s for a in analyzers for s in a.suffixes)
+    files = collect_files(root, exts=active_suffixes)
 
     prompt_blob = load_prompt_blob() if llm_complete is not None else None
     tables_blob = "\n".join(sorted(set(tables))).encode("utf-8") if tables else None
@@ -57,13 +59,6 @@ def get_analyzer_version(prompt_blob: bytes | None = None, tables_blob: bytes | 
     return compute_analyzer_version(
         rules_blob=_load_rules_blob(), prompt_blob=prompt_blob, tables_blob=tables_blob
     )
-
-
-def _active_files(files: list[FileEntry], analyzers: list[LanguageAnalyzer]) -> list[FileEntry]:
-    active_suffixes: frozenset[str] = frozenset(
-        suffix for analyzer in analyzers for suffix in analyzer.suffixes
-    )
-    return [(rel, p, digest) for rel, p, digest in files if p.suffix.lower() in active_suffixes]
 
 
 def _run_analyzers(

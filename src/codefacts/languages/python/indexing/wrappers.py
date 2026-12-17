@@ -7,6 +7,7 @@ from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     ImportMap,
+    attr_parts,
     call_args,
     callee_text,
     clean_type_annotation,
@@ -14,17 +15,30 @@ from codefacts.languages.python.ast_utils import (
     enclosing_class_name,
     eval_string_expr,
     field_text,
+    iter_assignments,
     iter_dict_literal_entries,
+    named_assignment,
     node_text,
     param_names,
     parse_imports,
+    quoted_text,
     strip_quotes,
     unwind_call_chain,
     unwrap_assignment,
     walk,
 )
-from codefacts.languages.python.client_specs import is_http_client_ctor
-from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
+from codefacts.languages.python.client_specs import (
+    active_sdk_specs,
+    is_http_client_ctor,
+    is_os_env_call,
+    is_os_environ,
+    match_sdk_ctor,
+)
+from codefacts.languages.python.constants import (
+    LOGGER_FACTORY_NAMES,
+    LOGGER_IMPORT_MODULES,
+    SQL_KEYWORDS,
+)
 from codefacts.languages.python.indexing.models import (
     DispatchWrapperSpec,
     EnvWrapperSpec,
@@ -75,11 +89,9 @@ def _index_env_wrapper(
     matched_param: str | None = None
     for sub in walk(body):
         if sub.type == "call":
-            fn_text = callee_text(sub, src)
-            is_env_call = fn_text in ("os.getenv", "os.environ.get") or (
-                imap.symbols.get(fn_text) == ("os", "getenv")
-            )
-            if is_env_call:
+            fn_node = sub.child_by_field_name("function")
+            fn_text = node_text(fn_node, src)
+            if is_os_env_call(fn_node, fn_text, imap, src, include_setdefault=False):
                 pos_args, _ = call_args(sub)
                 if pos_args and pos_args[0].type == "identifier":
                     cand = node_text(pos_args[0], src)
@@ -90,7 +102,7 @@ def _index_env_wrapper(
             target_text = field_text(sub, "value", src)
             key_node = sub.child_by_field_name("subscript")
             if (
-                (target_text == "os.environ" or imap.symbols.get(target_text) == ("os", "environ"))
+                is_os_environ(target_text, imap)
                 and key_node is not None
                 and key_node.type == "identifier"
             ):
@@ -107,7 +119,6 @@ def _index_env_wrapper(
         else None
     )
     index.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
-        name=fn_name,
         var_param_idx=param_idx,
         var_param_name=matched_param,
         default_param_idx=default_idx,
@@ -138,20 +149,17 @@ def _index_dispatch_wrapper(
                     method_text = node_text(getattr_pos[1], src)
                     if obj_text in param_list and method_text in param_list:
                         index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
-                            name=fn_name,
                             obj_param_idx=param_list.index(obj_text),
                             method_param_idx=param_list.index(method_text),
                         )
         elif dispatch_methods and callee_node is not None and callee_node.type == "attribute":
-            attr_name = field_text(callee_node, "attribute", src)
-            obj_name = field_text(callee_node, "object", src)
+            obj_name, attr_name = attr_parts(callee_node, src)
             if attr_name in dispatch_methods and obj_name in param_list:
                 call_pos, _ = call_args(call_node)
                 if call_pos and call_pos[0].type == "identifier":
                     endpoint_text = node_text(call_pos[0], src)
                     if endpoint_text in param_list:
                         index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
-                            name=fn_name,
                             obj_param_idx=param_list.index(obj_name),
                             method_param_idx=param_list.index(endpoint_text),
                         )
@@ -165,14 +173,14 @@ def _index_logger_factory(
     src: bytes,
     index: RepoIndex,
 ) -> None:
-    if not any(imap.has_package(m) for m in LOGGER_IMPORT_MODULES):
+    if not imap.has_any_package(LOGGER_IMPORT_MODULES):
         return
     for sub in walk(body):
         if sub.type != "call":
             continue
         callee_short = callee_text(sub, src).split(".")[-1]
         if callee_short in LOGGER_FACTORY_NAMES:
-            index.logger_factories_by_file[(rel_path, fn_name)] = True
+            index.logger_factories_by_file.add((rel_path, fn_name))
             return
 
 
@@ -195,7 +203,7 @@ def _resolve_factory_hint(spec: SdkFactorySpec, pos_args: list[Node], src: bytes
         and spec.service_param_idx < len(pos_args)
         and pos_args[spec.service_param_idx].type == "string"
     ):
-        return strip_quotes(node_text(pos_args[spec.service_param_idx], src))
+        return quoted_text(pos_args[spec.service_param_idx], src)
     return spec.service_hint
 
 
@@ -238,29 +246,9 @@ def resolve_chained_sdk_factory(
     return factory_spec.sdk_name, f"{hint}.{step_str}" if hint else step_str
 
 
-def _match_sdk_factory(
-    rhs_node: Node,
-    active_specs: dict[str, SdkSpec],
-    src: bytes,
-) -> str | None:
-    callee_name = callee_text(rhs_node, src)
-    callee_short = callee_name.split(".")[-1]
-    for sdk_name, sdk_spec in active_specs.items():
-        if (
-            callee_short in sdk_spec.client_classes
-            or callee_name in sdk_spec.factory_funcs
-            or callee_short in sdk_spec.factory_funcs
-        ):
-            return sdk_name
-    return None
-
-
 def _find_assigned_rhs(body: Node, var_name: str, src: bytes) -> Node | None:
-    for body_stmt in body.named_children:
-        if body_stmt.type != "expression_statement" or not body_stmt.named_children:
-            continue
-        expr_stmt = body_stmt.named_children[0]
-        if expr_stmt.type == "assignment" and field_text(expr_stmt, "left", src) == var_name:
+    for expr_stmt in iter_assignments(body):
+        if field_text(expr_stmt, "left", src) == var_name:
             return expr_stmt.child_by_field_name("right")
     return None
 
@@ -372,9 +360,25 @@ class _FileWrapperIndexer:
                 fn_scope = collect_scope(fn_node, self.src, self.file_consts)
                 scope_consts = ChainMap(fn_scope.var_strings, self.file_consts)
             sql_val = eval_string_expr(ret_val, self.src, scope_consts)
-            if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
+            if sql_val and SQL_KEYWORDS.search(sql_val):
                 self.index.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
         return scope_consts
+
+    def _record_log_dict_helper(self, dict_node: Node, fn_name: str) -> None:
+        templates = _extract_dict_log_templates(dict_node, self.src)
+        if templates:
+            self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+
+    def _record_sdk_var_factory(self, rhs_node: Node, fn_name: str) -> bool:
+        if rhs_node.type != "call" or not self.active_specs:
+            return False
+        matched_sdk = match_sdk_ctor(callee_text(rhs_node, self.src), self.active_specs)
+        if not matched_sdk:
+            return False
+        self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+            sdk_name=matched_sdk
+        )
+        return True
 
     def _index_return_log_and_sdk(
         self,
@@ -384,23 +388,15 @@ class _FileWrapperIndexer:
         body: Node,
     ) -> None:
         if ret_val.type == "dictionary":
-            templates = _extract_dict_log_templates(ret_val, self.src)
-            if templates:
-                self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+            self._record_log_dict_helper(ret_val, fn_name)
             return
 
         if ret_val.type == "identifier":
             rhs_node = _find_assigned_rhs(body, node_text(ret_val, self.src), self.src)
             if rhs_node is not None and rhs_node.type == "dictionary":
-                templates = _extract_dict_log_templates(rhs_node, self.src)
-                if templates:
-                    self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
-            elif rhs_node is not None and rhs_node.type == "call" and self.active_specs:
-                matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
-                if matched_sdk:
-                    self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
-                        sdk_name=matched_sdk
-                    )
+                self._record_log_dict_helper(rhs_node, fn_name)
+            elif rhs_node is not None:
+                self._record_sdk_var_factory(rhs_node, fn_name)
             return
 
         if ret_val.type in ("tuple", "expression_list") and self.active_specs:
@@ -408,13 +404,8 @@ class _FileWrapperIndexer:
                 if elem.type != "identifier":
                     continue
                 rhs_node = _find_assigned_rhs(body, node_text(elem, self.src), self.src)
-                if rhs_node is not None and rhs_node.type == "call":
-                    matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
-                    if matched_sdk:
-                        self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
-                            sdk_name=matched_sdk
-                        )
-                        break
+                if rhs_node is not None and self._record_sdk_var_factory(rhs_node, fn_name):
+                    break
 
         ret_calls = (
             [ret_val]
@@ -428,7 +419,7 @@ class _FileWrapperIndexer:
         for ret_call in ret_calls:
             if not self.active_specs:
                 break
-            matched_sdk = _match_sdk_factory(ret_call, self.active_specs, self.src)
+            matched_sdk = match_sdk_ctor(callee_text(ret_call, self.src), self.active_specs)
             if not matched_sdk:
                 continue
             pos_args, _ = call_args(ret_call)
@@ -437,7 +428,7 @@ class _FileWrapperIndexer:
             svc_idx = self.active_specs[matched_sdk].service_arg_idx
             if svc_idx is not None and svc_idx < len(pos_args):
                 if pos_args[svc_idx].type == "string":
-                    svc_hint = strip_quotes(node_text(pos_args[svc_idx], self.src))
+                    svc_hint = quoted_text(pos_args[svc_idx], self.src)
                 elif pos_args[svc_idx].type == "identifier":
                     arg_id = node_text(pos_args[svc_idx], self.src)
                     if arg_id in param_list:
@@ -477,11 +468,7 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> N
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         file_consts = index.resolve_consts_for_file(rel_path, imap)
-        active_specs = {
-            sdk_name: sdk_spec
-            for sdk_name, sdk_spec in specs.items()
-            if any(imap.has_package(imp) for imp in sdk_spec.imports)
-        }
+        active_specs = active_sdk_specs(specs, imap)
         indexer = _FileWrapperIndexer(rel_path, src, imap, file_consts, active_specs, index)
         for node in walk(tree.root_node):
             if node.type == "function_definition":
@@ -611,7 +598,7 @@ def _collect_local_sdks(
     body: Node,
     rel_path: str,
     imap: ImportMap,
-    specs: dict[str, SdkSpec],
+    active_specs: dict[str, SdkSpec],
     src: bytes,
     index: RepoIndex,
 ) -> dict[str, tuple[str, str]]:
@@ -619,18 +606,10 @@ def _collect_local_sdks(
     for sub in walk(body):
         if sub.type != "assignment":
             continue
-        assign_left = sub.child_by_field_name("left")
-        assign_right = sub.child_by_field_name("right")
-        if (
-            assign_left is None
-            or assign_left.type != "identifier"
-            or assign_right is None
-            or assign_right.type != "call"
-        ):
+        pair = named_assignment(sub, src)
+        if pair is None or pair[1].type != "call":
             continue
-        target_name = node_text(assign_left, src)
-        callee_name = callee_text(assign_right, src)
-        callee_short = callee_name.split(".")[-1]
+        target_name, assign_right = pair
         direct_factory = resolve_direct_sdk_factory(assign_right, rel_path, imap, src, index)
         if direct_factory is not None:
             local_sdks[target_name] = direct_factory
@@ -639,14 +618,9 @@ def _collect_local_sdks(
         if chained_factory is not None:
             local_sdks[target_name] = chained_factory
             continue
-        for sdk_name, sdk_spec in specs.items():
-            if any(imap.has_package(imp) for imp in sdk_spec.imports) and (
-                callee_short in sdk_spec.client_classes
-                or callee_name in sdk_spec.factory_funcs
-                or callee_short in sdk_spec.factory_funcs
-            ):
-                local_sdks[target_name] = (sdk_name, "")
-                break
+        matched_sdk = match_sdk_ctor(callee_text(assign_right, src), active_specs)
+        if matched_sdk:
+            local_sdks[target_name] = (matched_sdk, "")
     return local_sdks
 
 
@@ -655,11 +629,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
     specs = get_sdk_specs()
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
-        active_specs = {
-            sdk_name: sdk_spec
-            for sdk_name, sdk_spec in specs.items()
-            if any(imap.has_package(imp) for imp in sdk_spec.imports)
-        }
+        active_specs = active_sdk_specs(specs, imap)
         has_imported_factory = any(
             index.resolve_from_map(rel_path, local_name, index.sdk_factories_by_file, imap)
             is not None
@@ -683,7 +653,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
             body = node.child_by_field_name("body")
             if body is None:
                 continue
-            local_sdks = _collect_local_sdks(body, rel_path, imap, specs, src, index)
+            local_sdks = _collect_local_sdks(body, rel_path, imap, active_specs, src, index)
             if not local_sdks:
                 continue
             for sub in walk(body):

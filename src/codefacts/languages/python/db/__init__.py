@@ -6,6 +6,7 @@ from tree_sitter import Node, Tree
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
+    CallStep,
     FunctionScope,
     ImportMap,
     ScopeCache,
@@ -20,6 +21,7 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
+from codefacts.languages.python.constants import SQL_KEYWORDS
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.db.django import extract_django_chain
 from codefacts.languages.python.db.django_resolve import (
@@ -28,7 +30,7 @@ from codefacts.languages.python.db.django_resolve import (
     resolve_expr_model,
     resolve_relation_path_models,
 )
-from codefacts.languages.python.db.sql import SQL_KEYWORDS, extract_sql, resolve_sql_expr
+from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
@@ -91,22 +93,12 @@ def _extract_prefetch_related_objects(node: Node, db_call: DbCallContext) -> Non
         pos_args[1:], db_call.src, db_call.scope, db_call.consts
     ):
         for rel_model in resolve_relation_path_models(base_model, lookup_path, db_call.index):
-            resolved_table = db_call.index.resolve_table(rel_model.table, db_call.ctx)
-            if resolved_table:
-                db_call.accesses.append(
-                    DbAccess(
-                        file=db_call.rel_path,
-                        line=db_call.line,
-                        function=db_call.fn,
-                        op="read",
-                        table=resolved_table,
-                    )
-                )
+            db_call.emit_table(rel_model.table, "read", emit_unresolved=False)
 
 
 def _handle_raw_sql_call(
     root_text: str,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    steps: list[CallStep],
     step_names: list[str],
     db_call: DbCallContext,
 ) -> bool:
@@ -114,36 +106,12 @@ def _handle_raw_sql_call(
         return False
     pos_args = steps[0][2]
     if pos_args and _is_sql_receiver(root_text, db_call.scope, db_call.imap, db_call.src):
-        sql_str = resolve_sql_expr(
-            pos_args[0],
-            db_call.src,
-            db_call.scope,
-            db_call.consts,
-            db_call.index,
-            rel_path=db_call.rel_path,
-            imap=db_call.imap,
-        )
+        sql_str = resolve_sql_expr(pos_args[0], db_call)
         is_fetch = step_names[0].startswith("fetch")
         if sql_str and SQL_KEYWORDS.search(sql_str):
-            extract_sql(
-                sql_str,
-                db_call.rel_path,
-                db_call.line,
-                db_call.fn,
-                db_call.ctx,
-                db_call.index,
-                db_call.accesses,
-                db_call.unresolved,
-            )
+            extract_sql(sql_str, db_call)
         elif sql_str is None and (not is_fetch or db_call.imap.has_package("asyncpg")):
-            db_call.unresolved.append(
-                UnresolvedItem(
-                    file=db_call.rel_path,
-                    line=db_call.line,
-                    kind="db_access",
-                    reason="Dynamic SQL expression could not be resolved statically",
-                )
-            )
+            db_call.add_unresolved("Dynamic SQL expression could not be resolved statically")
     return True
 
 
@@ -169,42 +137,25 @@ def _resolve_vectorstore_table(root_text: str, db_call: DbCallContext) -> tuple[
 
 def _handle_vectorstore_call(
     root_text: str,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
+    steps: list[CallStep],
     step_names: list[str],
     db_call: DbCallContext,
 ) -> bool:
     if len(steps) != 1 or step_names[0] not in _VECTORSTORE_METHODS:
         return False
-    if not any(db_call.imap.has_package(pkg) for pkg in _VECTORSTORE_PACKAGES):
+    if not db_call.imap.has_any_package(_VECTORSTORE_PACKAGES):
         return False
     static_tbl, from_cfg = _resolve_vectorstore_table(root_text, db_call)
     if static_tbl is not None:
-        resolved = db_call.index.resolve_table(static_tbl, db_call.ctx)
-        if resolved:
-            op = "write" if step_names[0] in _VECTORSTORE_WRITE_METHODS else "read"
-            db_call.accesses.append(
-                DbAccess(
-                    file=db_call.rel_path,
-                    line=db_call.line,
-                    function=db_call.fn,
-                    op=op,
-                    table=resolved,
-                )
-            )
+        op = "write" if step_names[0] in _VECTORSTORE_WRITE_METHODS else "read"
+        if db_call.emit_table(static_tbl, op, emit_unresolved=False):
             return True
     reason = (
         "VectorStore table_name comes from configuration variable"
         if from_cfg
         else "Dynamic VectorStore table_name could not be statically resolved"
     )
-    db_call.unresolved.append(
-        UnresolvedItem(
-            file=db_call.rel_path,
-            line=db_call.line,
-            kind="db_access",
-            reason=reason,
-        )
-    )
+    db_call.add_unresolved(reason)
     return True
 
 
@@ -215,13 +166,15 @@ def extract_db_accesses(
     imap: ImportMap,
     index: RepoIndex,
     ctx: AnalyzerContext,
+    scopes: ScopeCache | None = None,
 ) -> tuple[list[DbAccess], list[UnresolvedItem]]:
     """Extract db_accesses and db unresolved items from a Python file."""
     accesses: list[DbAccess] = []
     unresolved: list[UnresolvedItem] = []
 
     consts = index.resolve_consts_for_file(rel_path, imap)
-    scopes = ScopeCache(tree, src, consts)
+    if scopes is None:
+        scopes = ScopeCache(tree, src, consts)
 
     for node in walk(tree.root_node):
         if not is_outermost_chain_call(node):

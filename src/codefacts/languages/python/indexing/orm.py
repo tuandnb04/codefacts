@@ -13,9 +13,12 @@ from codefacts.languages.python.ast_utils import (
     camel_to_snake,
     field_text,
     iter_assignments,
+    iter_named_assignments,
     node_text,
+    quoted_field_text,
     quoted_text,
     strip_quotes,
+    unwrap_assignment,
     walk,
 )
 from codefacts.languages.python.indexing.models import (
@@ -39,12 +42,7 @@ _COMPOSITE_DJANGO_FIELDS: dict[str, tuple[str, ...]] = {
 def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
     if body is None:
         return False
-    for stmt in body.named_children:
-        if stmt.type != "expression_statement" or not stmt.named_children:
-            continue
-        expr = stmt.named_children[0]
-        if expr.type != "assignment":
-            continue
+    for expr in iter_assignments(body):
         left = expr.child_by_field_name("left")
         right = expr.child_by_field_name("right")
         if (
@@ -93,7 +91,7 @@ def _register_relation_raw(
         return
     raw_targets[fname] = raw_target
     rel_name = (
-        strip_quotes(node_text(kw_args["related_name"], src))
+        quoted_text(kw_args["related_name"], src)
         if "related_name" in kw_args
         else f"{info.name.lower()}_set"
     )
@@ -141,12 +139,7 @@ def _parse_class_meta(body: Node, src: bytes) -> tuple[bool, str, str]:
         meta_body = stmt.child_by_field_name("body")
         if meta_body is None:
             continue
-        for meta_stmt in meta_body.named_children:
-            if meta_stmt.type != "expression_statement" or not meta_stmt.named_children:
-                continue
-            expr = meta_stmt.named_children[0]
-            if expr.type != "assignment":
-                continue
+        for expr in iter_assignments(meta_body):
             key = field_text(expr, "left", src)
             val = field_text(expr, "right", src)
             if key == "abstract" and val == "True":
@@ -162,9 +155,9 @@ def _parse_sa_table_args_schema(expr: Node, src: bytes) -> str:
     def _from_dict(dict_node: Node) -> str:
         for pair in dict_node.named_children:
             if pair.type == "pair":
-                key = strip_quotes(field_text(pair, "key", src))
+                key = quoted_field_text(pair, "key", src)
                 if key == "schema":
-                    return strip_quotes(field_text(pair, "value", src))
+                    return quoted_field_text(pair, "value", src)
         return ""
 
     if expr.type == "dictionary":
@@ -186,17 +179,9 @@ def _parse_django_fields(
     raw_m2m: dict[str, str],
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]],
 ) -> None:
-    for stmt in body.named_children:
-        if stmt.type != "expression_statement" or not stmt.named_children:
+    for fname, right in iter_named_assignments(body, src):
+        if right.type != "call":
             continue
-        expr = stmt.named_children[0]
-        if expr.type != "assignment":
-            continue
-        left = expr.child_by_field_name("left")
-        right = expr.child_by_field_name("right")
-        if left is None or left.type != "identifier" or right is None or right.type != "call":
-            continue
-        fname = node_text(left, src)
         short_fn = callee_text(right, src).split(".")[-1]
         pos, kw = call_args(right)
 
@@ -228,11 +213,7 @@ def _parse_django_fields(
             info.pk_column = fname
 
         if short_fn in ("ForeignKey", "OneToOneField"):
-            db_col = (
-                strip_quotes(node_text(kw["db_column"], src))
-                if "db_column" in kw
-                else f"{fname}_id"
-            )
+            db_col = quoted_text(kw["db_column"], src) if "db_column" in kw else f"{fname}_id"
             info.fk_columns[fname] = db_col
             info.fields.update((fname, db_col))
             _register_relation_raw(pos, kw, src, info, raw_fk, fname, raw_reverse_specs)
@@ -258,9 +239,9 @@ def _resolve_dj_string_target(
         return source_model
     if "." in cleaned:
         app_part, model_part = cleaned.rsplit(".", 1)
-        for cand in index.django_models_by_name.get(model_part, ()):
-            if cand.app_label == app_part:
-                return cand
+        by_app = index.find_django_model_by_app(app_part, model_part)
+        if by_app is not None:
+            return by_app
         model_name = model_part
     else:
         model_name = cleaned
@@ -358,7 +339,7 @@ def _build_django_models(
     raw_rel_map: dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]] = {}
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]] = []
 
-    for (rel_path, cname), (cls_node, src, bases) in django_candidates.items():
+    for (rel_path, cname), (cls_node, src, _bases) in django_candidates.items():
         body = cls_node.child_by_field_name("body")
         abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
         app_label = meta_app or _infer_django_app_label(rel_path, app_dirs)
@@ -374,7 +355,6 @@ def _build_django_models(
             table=resolved_tbl,
             rel_path=rel_path,
             abstract=abstract,
-            bases=bases,
         )
         raw_fk: dict[str, str] = {}
         raw_m2m: dict[str, str] = {}
@@ -395,20 +375,17 @@ def _resolve_django_relations(
     # Resolve string FK/M2M/reverse relations only after all models are registered
     for (rel_path, cname), info in index.django_models_by_file.items():
         raw_fk, raw_m2m = raw_rel_map[(rel_path, cname)]
-        for fname, raw_target in raw_fk.items():
-            target_info = _resolve_dj_string_target(info, raw_target, index)
-            if target_info is not None:
-                info.fk_targets[fname] = target_info.name
-                info.fk_target_keys[fname] = (target_info.rel_path, target_info.name)
-            else:
-                info.fk_targets[fname] = raw_target.split(".")[-1]
-        for fname, raw_target in raw_m2m.items():
-            target_info = _resolve_dj_string_target(info, raw_target, index)
-            if target_info is not None:
-                info.m2m_targets[fname] = target_info.name
-                info.m2m_target_keys[fname] = (target_info.rel_path, target_info.name)
-            else:
-                info.m2m_targets[fname] = raw_target.split(".")[-1]
+        for raw_map, targets, target_keys in (
+            (raw_fk, info.fk_targets, info.fk_target_keys),
+            (raw_m2m, info.m2m_targets, info.m2m_target_keys),
+        ):
+            for fname, raw_target in raw_map.items():
+                target_info = _resolve_dj_string_target(info, raw_target, index)
+                if target_info is not None:
+                    targets[fname] = target_info.name
+                    target_keys[fname] = (target_info.rel_path, target_info.name)
+                else:
+                    targets[fname] = raw_target.split(".")[-1]
 
     for src_info, raw_target, rel_name in raw_reverse_specs:
         target_info = _resolve_dj_string_target(src_info, raw_target, index)
@@ -476,12 +453,7 @@ def _parse_sa_model_body(
     pk_col = "id"
     rels: dict[str, str] = {}
     fk_cols: dict[str, str] = {}
-    for expr in iter_assignments(body):
-        left = expr.child_by_field_name("left")
-        right = expr.child_by_field_name("right")
-        if left is None or left.type != "identifier" or right is None:
-            continue
-        field_name = node_text(left, src)
+    for field_name, right in iter_named_assignments(body, src):
         if field_name == "__tablename__":
             explicit_tbl = quoted_text(right, src)
         elif field_name == "__table_args__":
@@ -610,18 +582,16 @@ def _index_querysets_and_bindings(
                     owner_key = index.queryset_models_by_file.get(key)
                     if owner_key is not None:
                         index.django_write_methods_by_file.setdefault(owner_key, set()).add(mname)
-            elif stmt.type == "expression_statement" and stmt.named_children:
-                expr = stmt.named_children[0]
-                if expr.type == "assignment" and field_text(expr, "left", src) == "model":
-                    m_ref = field_text(expr, "right", src).strip()
-                    model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
-                    if model_info is not None and not model_info.abstract:
-                        m_key = (model_info.rel_path, model_info.name)
-                        index.class_model_bindings_by_file.setdefault(key, []).append(m_key)
-                        for base_key in index.iter_class_mro(rel_path, cname)[1:]:
-                            index.class_model_bindings_by_file.setdefault(base_key, []).append(
-                                m_key
-                            )
+            elif (expr := unwrap_assignment(stmt)) is not None and field_text(
+                expr, "left", src
+            ) == "model":
+                m_ref = field_text(expr, "right", src).strip()
+                model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
+                if model_info is not None and not model_info.abstract:
+                    m_key = (model_info.rel_path, model_info.name)
+                    index.class_model_bindings_by_file.setdefault(key, []).append(m_key)
+                    for base_key in index.iter_class_mro(rel_path, cname)[1:]:
+                        index.class_model_bindings_by_file.setdefault(base_key, []).append(m_key)
 
 
 def index_orm_models(

@@ -46,7 +46,7 @@ Analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
        register_analyzer(GoAnalyzer)
    ```
 
-If `--llm` should cut function-level snippets for the new language, also register a `SnippetLanguageSpec` via `register_snippet_language(...)` in `src/codefacts/llm/snippets.py`.
+If `--llm` should cut function-level snippets for the new language, also call `register_snippet_language(...)` (imported from `codefacts.llm.snippets`) from the language package.
 
 ## Custom LLM hook
 

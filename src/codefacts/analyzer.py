@@ -19,6 +19,7 @@ from codefacts.schema import (
 
 # Pluggable LLM callback: complete(system_prompt, user_prompt) -> response_text
 CompleteFn = Callable[[str, str], str]
+FileEntry = tuple[str, Path, str]
 
 
 def _get_pkg_version() -> str:
@@ -53,7 +54,6 @@ class AnalyzerContext:
     root: Path
     tables: list[str] = field(default_factory=list)
     table_schemas: dict[str, set[str]] = field(default_factory=dict)
-    llm_complete: CompleteFn | None = None
 
 
 @dataclass
@@ -69,7 +69,7 @@ class FileFacts:
 class LanguageAnalyzer(Protocol):
     suffixes: frozenset[str]
 
-    def index_repo(self, files: list[tuple[str, Path, str]], ctx: AnalyzerContext) -> None: ...
+    def index_repo(self, files: list[FileEntry], ctx: AnalyzerContext) -> None: ...
 
     def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts: ...
 

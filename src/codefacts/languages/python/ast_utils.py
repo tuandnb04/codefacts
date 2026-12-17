@@ -2,7 +2,7 @@
 
 import re
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +36,10 @@ def quoted_text(node: Node | None, src: bytes) -> str:
     return strip_quotes(node_text(node, src))
 
 
+def quoted_field_text(node: Node | None, field_name: str, src: bytes) -> str:
+    return strip_quotes(field_text(node, field_name, src))
+
+
 def is_fstring(node: Node) -> bool:
     return node.type == "string" and any(c.type == "interpolation" for c in node.children)
 
@@ -50,6 +54,23 @@ def unwrap_assignment(stmt: Node) -> Node | None:
 
 def iter_assignments(body: Node) -> list[Node]:
     return [expr for stmt in body.named_children if (expr := unwrap_assignment(stmt)) is not None]
+
+
+def named_assignment(expr: Node, src: bytes) -> tuple[str, Node] | None:
+    left = expr.child_by_field_name("left")
+    right = expr.child_by_field_name("right")
+    if left is not None and left.type == "identifier" and right is not None:
+        return node_text(left, src), right
+    return None
+
+
+def iter_named_assignments(body: Node, src: bytes) -> list[tuple[str, Node]]:
+    return [
+        pair for expr in iter_assignments(body) if (pair := named_assignment(expr, src)) is not None
+    ]
+
+
+CallStep = tuple[str, Node, list[Node], dict[str, Node]]
 
 
 def walk_scope(scope_node: Node) -> list[Node]:
@@ -165,21 +186,44 @@ def call_args(call_node: Node) -> tuple[list[Node], dict[str, Node]]:
     return pos, kw
 
 
-def param_names(fn_node: Node, src: bytes) -> list[str]:
-    """Return ordered parameter names of a function_definition node."""
+def iter_params(fn_node: Node, src: bytes) -> list[tuple[str, str]]:
+    """Return ordered `(name, clean_type_or_empty)` pairs for a function_definition node."""
     params_n = fn_node.child_by_field_name("parameters")
     if params_n is None:
         return []
-    names: list[str] = []
+    out: list[tuple[str, str]] = []
     for param in params_n.named_children:
         if param.type == "identifier":
-            names.append(node_text(param, src))
+            out.append((node_text(param, src), ""))
         elif param.type in ("default_parameter", "typed_parameter", "typed_default_parameter"):
+            name = ""
             for ch in param.named_children:
                 if ch.type == "identifier":
-                    names.append(node_text(ch, src))
+                    name = node_text(ch, src)
                     break
-    return names
+            if not name:
+                continue
+            type_node = (
+                param.child_by_field_name("type")
+                if param.type in ("typed_parameter", "typed_default_parameter")
+                else None
+            )
+            type_str = clean_type_annotation(node_text(type_node, src)) if type_node else ""
+            out.append((name, type_str))
+    return out
+
+
+def param_names(fn_node: Node, src: bytes) -> list[str]:
+    """Return ordered parameter names of a function_definition node."""
+    return [name for name, _ in iter_params(fn_node, src)]
+
+
+def alias_target_name(alias_node: Node | None, src: bytes) -> str:
+    """Return identifier name from an `as` alias target node, or empty string."""
+    if alias_node is None:
+        return ""
+    target = alias_node.named_children[0] if alias_node.named_children else alias_node
+    return node_text(target, src) if target.type == "identifier" else ""
 
 
 def iter_dict_literal_entries(
@@ -199,7 +243,7 @@ def iter_dict_literal_entries(
             continue
         if pair.type != "pair":
             continue
-        key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
+        key = quoted_field_text(pair, "key", src)
         val = pair.child_by_field_name("value")
         if not key or val is None:
             continue
@@ -238,17 +282,15 @@ def is_outermost_chain_call(node: Node) -> bool:
     return True
 
 
-def unwind_call_chain(
-    call_node: Node, src: bytes
-) -> tuple[Node, list[tuple[str, Node, list[Node], dict[str, Node]]]]:
+def unwind_call_chain(call_node: Node, src: bytes) -> tuple[Node, list[CallStep]]:
     """Unwind `root.m1(...).m2(...)` into (root_node, [(m1, call1, pos1, kw1), ...])."""
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]] = []
+    steps: list[CallStep] = []
     cur: Node = call_node
     while cur.type == "call":
         fn_node = cur.child_by_field_name("function")
         pos, kw = call_args(cur)
         if fn_node is not None and fn_node.type == "attribute":
-            attr = node_text(fn_node.child_by_field_name("attribute"), src)
+            attr = field_text(fn_node, "attribute", src)
             obj = unwrap_parens(fn_node.child_by_field_name("object"))
             steps.append((attr, cur, pos, kw))
             if obj is not None and obj.type == "call":
@@ -329,6 +371,9 @@ class ImportMap:
 
     def has_package(self, pkg: str) -> bool:
         return pkg in self._pkg_prefixes
+
+    def has_any_package(self, pkgs: Iterable[str]) -> bool:
+        return any(pkg in self._pkg_prefixes for pkg in pkgs)
 
 
 def rel_path_to_modules(rel_path: str) -> tuple[str, ...]:
@@ -467,7 +512,6 @@ class FunctionScope:
     var_strings: dict[str, str] = field(default_factory=dict)
     var_augments: dict[str, list[Node]] = field(default_factory=dict)
     for_iterables: dict[str, Node] = field(default_factory=dict)
-    with_exprs: dict[str, Node] = field(default_factory=dict)
     list_strings: dict[str, list[str]] = field(default_factory=dict)
     except_types: dict[str, str] = field(default_factory=dict)
 
@@ -485,21 +529,9 @@ def _extract_str_list(node: Node, src: bytes, lookup: Mapping[str, str]) -> list
 def _collect_param_types(scope_node: Node, src: bytes, scope: FunctionScope) -> None:
     if scope_node.type != "function_definition":
         return
-    params = scope_node.child_by_field_name("parameters")
-    if params is None:
-        return
-    for param in params.named_children:
-        if param.type not in ("typed_parameter", "typed_default_parameter"):
-            continue
-        name_node = param.child_by_field_name("name")
-        if name_node is None:
-            # In tree-sitter-python, typed_parameter has no "name" field; use its first identifier
-            name_node = next((c for c in param.named_children if c.type == "identifier"), None)
-        type_node = param.child_by_field_name("type")
-        if name_node is not None and type_node is not None:
-            scope.param_types[node_text(name_node, src)] = clean_type_annotation(
-                node_text(type_node, src)
-            )
+    for name, type_str in iter_params(scope_node, src):
+        if type_str:
+            scope.param_types[name] = type_str
 
 
 def _record_assignment(
@@ -581,16 +613,9 @@ def _record_as_pattern(node: Node, src: bytes, scope: FunctionScope) -> None:
     alias_node = node.child_by_field_name("alias")
     if alias_node is None or not node.named_children:
         return
-    expr_node = node.named_children[0]
-    target_node = (
-        alias_node.named_children[0]
-        if alias_node.type == "as_pattern_target" and alias_node.named_children
-        else alias_node
-    )
-    if target_node.type == "identifier":
-        var_name = node_text(target_node, src)
-        scope.with_exprs[var_name] = expr_node
-        scope.var_exprs.setdefault(var_name, []).append(expr_node)
+    var_name = alias_target_name(alias_node, src)
+    if var_name:
+        scope.var_exprs.setdefault(var_name, []).append(node.named_children[0])
 
 
 def _record_except_clause(node: Node, src: bytes, scope: FunctionScope) -> None:
@@ -602,13 +627,7 @@ def _record_except_clause(node: Node, src: bytes, scope: FunctionScope) -> None:
         elif child.type == "as_pattern":
             if child.named_children:
                 err_type = node_text(child.named_children[0], src).split(".")[-1]
-            alias_node = child.child_by_field_name("alias")
-            if alias_node is not None:
-                target_node = (
-                    alias_node.named_children[0] if alias_node.named_children else alias_node
-                )
-                if target_node.type == "identifier":
-                    err_var = node_text(target_node, src)
+            err_var = alias_target_name(child.child_by_field_name("alias"), src)
     if err_type and err_var:
         scope.except_types[err_var] = err_type
 
@@ -619,7 +638,7 @@ def _record_list_mutation(
     fn_node = node.child_by_field_name("function")
     if fn_node is None or fn_node.type != "attribute":
         return
-    attr = node_text(fn_node.child_by_field_name("attribute"), src)
+    attr = field_text(fn_node, "attribute", src)
     obj_node = fn_node.child_by_field_name("object")
     if attr not in ("append", "extend") or obj_node is None or obj_node.type != "identifier":
         return
@@ -676,10 +695,6 @@ class ScopeCache:
         self._cache: dict[tuple[str, int], FunctionScope] = {
             (tree.root_node.type, tree.root_node.start_byte): self._mod_scope
         }
-
-    @property
-    def module_scope(self) -> FunctionScope:
-        return self._mod_scope
 
     def get(self, node: Node) -> FunctionScope:
         scope_node = enclosing_scope_node(node) or self._tree.root_node

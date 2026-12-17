@@ -1,7 +1,17 @@
 """Built-in declarative client SDK specifications for Python outbound_calls."""
 
-from codefacts.languages.python.ast_utils import ImportMap
-from codefacts.languages.python.constants import CONFIG_LIB_MODULES
+from collections.abc import Mapping
+
+from tree_sitter import Node
+
+from codefacts.languages.python.ast_utils import (
+    ImportMap,
+    call_args,
+    field_text,
+    node_text,
+    quoted_text,
+)
+from codefacts.languages.python.constants import CONFIG_LIB_MODULES, MOUNTED_CONFIG_PREFIXES
 from codefacts.registry import SdkSpec, register_sdk_spec
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
@@ -15,14 +25,12 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="braintree",
         imports=("braintree",),
         client_classes=("BraintreeGateway",),
-        factory_funcs=("BraintreeGateway", "braintree.BraintreeGateway"),
         chained_resource_style=True,
     ),
     SdkSpec(
         name="razorpay",
         imports=("razorpay",),
         client_classes=("Client",),
-        factory_funcs=("Client", "razorpay.Client"),
         chained_resource_style=True,
     ),
     SdkSpec(
@@ -92,7 +100,7 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="googleapiclient",
         imports=("googleapiclient",),
         client_classes=("Resource",),
-        factory_funcs=("build", "googleapiclient.discovery.build"),
+        factory_funcs=("build",),
         chained_resource_style=True,
         service_arg_idx=0,
         terminal_method="execute",
@@ -136,14 +144,6 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="duo_client",
         imports=("duo_client",),
         client_classes=("Auth", "Admin", "Accounts"),
-        factory_funcs=(
-            "Auth",
-            "Admin",
-            "Accounts",
-            "duo_client.Auth",
-            "duo_client.Admin",
-            "duo_client.Accounts",
-        ),
         module_call_style=True,
         deny_methods=frozenset({"Auth", "Admin", "Accounts"}),
     ),
@@ -277,3 +277,93 @@ def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
     if fn_text == "Env":
         return imap.has_package("environs")
     return False
+
+
+def active_sdk_specs(specs: Mapping[str, SdkSpec], imap: ImportMap) -> dict[str, SdkSpec]:
+    """Return subset of SdkSpecs whose imports are present in imap."""
+    return {
+        sdk_name: sdk_spec
+        for sdk_name, sdk_spec in specs.items()
+        if imap.has_any_package(sdk_spec.imports)
+    }
+
+
+def match_sdk_ctor(callee_name: str, active_specs: Mapping[str, SdkSpec]) -> str | None:
+    """Return sdk_name if callee_name matches a client_class or factory_func in active_specs."""
+    callee_short = callee_name.split(".")[-1]
+    for sdk_name, sdk_spec in active_specs.items():
+        if (
+            callee_short in sdk_spec.client_classes
+            or callee_name in sdk_spec.factory_funcs
+            or callee_short in sdk_spec.factory_funcs
+        ):
+            return sdk_name
+    return None
+
+
+def is_os_env_call(
+    func_node: Node | None,
+    func_text: str,
+    imap: ImportMap,
+    src: bytes,
+    *,
+    include_setdefault: bool = True,
+) -> bool:
+    """Return True if func_node/func_text calls os.getenv or os.environ.get/setdefault."""
+    attrs = ("get", "setdefault") if include_setdefault else ("get",)
+    if func_text in ("os.getenv", *(f"os.environ.{a}" for a in attrs)):
+        return True
+    if imap.symbols.get(func_text) == ("os", "getenv"):
+        return True
+    return (
+        func_node is not None
+        and func_node.type == "attribute"
+        and is_os_environ(field_text(func_node, "object", src), imap)
+        and field_text(func_node, "attribute", src) in attrs
+    )
+
+
+def is_mounted_config_open(
+    call_node: Node, func_text: str, imap: ImportMap, src: bytes
+) -> str | None:
+    """Return mounted config file path if call_node opens a mounted config/secret path."""
+    is_file_open = func_text in ("open", "Path", "pathlib.Path") or imap.symbols.get(
+        func_text
+    ) == ("pathlib", "Path")
+    if not is_file_open:
+        return None
+    pos_args, _ = call_args(call_node)
+    if pos_args and pos_args[0].type == "string":
+        file_path = quoted_text(pos_args[0], src)
+        if file_path.startswith(MOUNTED_CONFIG_PREFIXES):
+            return file_path
+    return None
+
+
+def extract_http_method_and_url(
+    method_attr: str,
+    pos_args: list[Node],
+    kw_args: dict[str, Node],
+    src: bytes,
+    *,
+    request_attrs: tuple[str, ...] = ("request",),
+    params: list[str] | None = None,
+) -> tuple[Node | None, str, int | None]:
+    """Extract (url_node, http_method, method_param_idx) from an HTTP client call."""
+    method_str = method_attr.upper()
+    method_param_idx: int | None = None
+    if method_attr in request_attrs:
+        method_node = pos_args[0] if pos_args else kw_args.get("method")
+        if method_node is not None:
+            if (
+                params is not None
+                and method_node.type == "identifier"
+                and node_text(method_node, src) in params
+            ):
+                method_param_idx = params.index(node_text(method_node, src))
+            elif method_node.type == "string":
+                method_str = quoted_text(method_node, src).upper() or "GET"
+        url_node = pos_args[1] if len(pos_args) >= 2 else kw_args.get("url")
+    else:
+        url_node = pos_args[0] if pos_args else kw_args.get("url")
+    return url_node, method_str, method_param_idx

@@ -3,11 +3,8 @@
 import json
 from pathlib import Path
 
-from codefacts.analyzer import FileFacts
+from codefacts.analyzer import FileEntry, FileFacts
 from codefacts.schema import CodeFactsReport
-
-# Matches scanner.collect_files() entries: (rel_posix_path, abs_path, "sha256:<hex>")
-FileEntry = tuple[str, Path, str]
 
 
 def load_previous_cache(

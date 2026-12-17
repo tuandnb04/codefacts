@@ -1,10 +1,11 @@
 """Pass 1 repository index for Python: ORM models, schemas, wrappers, and helpers."""
 
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 from tree_sitter import Node, Parser, Tree
 
-from codefacts.analyzer import AnalyzerContext
+from codefacts.analyzer import AnalyzerContext, FileEntry
 from codefacts.languages.python.ast_utils import (
     PY_LANGUAGE,
     ImportMap,
@@ -13,19 +14,28 @@ from codefacts.languages.python.ast_utils import (
     eval_string_expr,
     field_text,
     is_fstring,
+    iter_named_assignments,
+    named_assignment,
     node_text,
     parse_imports,
+    quoted_field_text,
     quoted_text,
     rel_path_to_modules,
     strip_quotes,
+    unwrap_assignment,
     walk,
 )
 from codefacts.languages.python.client_specs import (
     is_http_client_ctor,
+    is_mounted_config_open,
+    is_os_env_call,
     is_os_environ,
     is_starlette_or_decouple_ctor,
 )
-from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, MOUNTED_CONFIG_PREFIXES
+from codefacts.languages.python.constants import (
+    DJANGO_URL_CONFIG_FUNCS,
+    LOGGER_FACTORY_NAMES,
+)
 from codefacts.languages.python.indexing.http_wrappers import (
     index_class_http_wrappers,
     index_module_http_wrappers,
@@ -65,24 +75,17 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
                 return True
         elif sub.type == "call":
             callee = callee_text(sub, src)
-            sym_mod, sym_orig = imap.symbols.get(callee, ("", ""))
-            if callee in ("os.getenv", "os.environ.get", "os.environ.setdefault") or (
-                sym_mod == "os" and sym_orig == "getenv"
-            ):
+            fn_node = sub.child_by_field_name("function")
+            if is_os_env_call(fn_node, callee, imap, src):
                 return True
-            if callee in ("dj_database_url.config", "django_cache_url.config"):
+            if callee in DJANGO_URL_CONFIG_FUNCS:
                 return True
             if is_starlette_or_decouple_ctor(callee, imap, include_callable=True):
                 return True
             if imap.has_package("environs") and "." in callee:
                 return True
-            if callee in ("open", "Path", "pathlib.Path") or (
-                sym_mod == "pathlib" and sym_orig == "Path"
-            ):
-                pos_args, _ = call_args(sub)
-                if pos_args and pos_args[0].type == "string":
-                    if quoted_text(pos_args[0], src).startswith(MOUNTED_CONFIG_PREFIXES):
-                        return True
+            if is_mounted_config_open(sub, callee, imap, src) is not None:
+                return True
     return False
 
 
@@ -105,7 +108,7 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
             if k == "schema_translate_map":
                 dict_node = node.child_by_field_name("value")
         elif node.type == "pair":
-            k = strip_quotes(field_text(node, "key", src))
+            k = quoted_field_text(node, "key", src)
             if k == "schema_translate_map":
                 dict_node = node.child_by_field_name("value")
         if dict_node is None or dict_node.type != "dictionary":
@@ -137,7 +140,7 @@ def _is_django_settings_file(rel_path: str) -> bool:
     return p.name == "settings.py" or "settings" in p.parts[:-1]
 
 
-def _collect_django_app_dirs(files: list[tuple[str, Path, str]]) -> set[str]:
+def _collect_django_app_dirs(files: list[FileEntry]) -> set[str]:
     app_dirs: set[str] = set()
     for rel_path, abs_path, _ in files:
         rel_obj = Path(rel_path)
@@ -156,11 +159,10 @@ def _index_if_branch_constants(
         for branch_stmt in walk(branch):
             if branch_stmt.type != "assignment":
                 continue
-            branch_left = branch_stmt.child_by_field_name("left")
-            branch_right = branch_stmt.child_by_field_name("right")
-            if branch_left is None or branch_left.type != "identifier" or branch_right is None:
+            pair = named_assignment(branch_stmt, src)
+            if pair is None:
                 continue
-            var_name = node_text(branch_left, src)
+            var_name, branch_right = pair
             str_val = eval_string_expr(branch_right, src, consts)
             if str_val is not None:
                 index.constants_by_file.setdefault(rel_path, {}).setdefault(var_name, str_val)
@@ -179,7 +181,7 @@ def _index_sa_core_table(
         return
     raw_table = quoted_text(table_pos[0], src)
     schema_name = (
-        strip_quotes(node_text(table_kwargs["schema"], src))
+        quoted_text(table_kwargs["schema"], src)
         if "schema" in table_kwargs
         else index.sa_default_schema
     )
@@ -232,17 +234,13 @@ def _index_module_assignments(
         if stmt.type == "if_statement":
             _index_if_branch_constants(stmt, rel_path, src, index, imports)
             continue
-        if stmt.type != "expression_statement" or not stmt.named_children:
+        expr = unwrap_assignment(stmt)
+        if expr is None:
             continue
-        expr = stmt.named_children[0]
-        if expr.type != "assignment":
+        pair = named_assignment(expr, src)
+        if pair is None:
             continue
-        left = expr.child_by_field_name("left")
-        right = expr.child_by_field_name("right")
-        if left is None or left.type != "identifier" or right is None:
-            continue
-
-        var_name = node_text(left, src)
+        var_name, right = pair
         str_val = eval_string_expr(right, src, consts)
         if str_val is not None:
             consts.maps[0][var_name] = str_val
@@ -261,8 +259,6 @@ def _index_module_assignments(
                 index.sa_base_classes_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short in LOGGER_FACTORY_NAMES:
                 index.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
-            if is_http_client_ctor(callee_name, imports):
-                index.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short and callee_short[0].isupper():
                 raw_var_instantiations.append((rel_path, var_name, callee_name))
 
@@ -281,7 +277,7 @@ def _index_class_definitions(
     index: RepoIndex,
 ) -> None:
     imap = index.imports_by_file.get(rel_path) or ImportMap()
-    has_logging_pkg = any(imap.has_package(p) for p in _LOGGING_PKG_HINTS)
+    has_logging_pkg = imap.has_any_package(_LOGGING_PKG_HINTS)
 
     for node in walk(tree.root_node):
         if node.type != "class_definition":
@@ -348,12 +344,7 @@ def _resolve_class_bases(
         imap = index.imports_by_file.get(rel_path)
         resolved: list[tuple[str, str]] = []
         for bname in base_names:
-            target = index.resolve_symbol_target(
-                rel_path,
-                bname,
-                imap,
-                predicate=lambda f, s: s in index.defined_classes_by_file.get(f, ()),
-            )
+            target = index.resolve_class_target(rel_path, bname, imap)
             if target is not None:
                 resolved.append(target)
                 continue
@@ -373,20 +364,16 @@ def _propagate_class_hierarchies(
         changed = False
         for (rel_path, cname), base_keys in index.class_bases_by_file.items():
             for base_rel, base_name in base_keys:
-                if base_name in index.formatter_classes_by_file.get(
-                    base_rel, ()
-                ) and cname not in index.formatter_classes_by_file.get(rel_path, ()):
-                    index.formatter_classes_by_file.setdefault(rel_path, set()).add(cname)
-                    changed = True
-                in_pyd = base_name in pydantic_classes.get(base_rel, set())
-                if in_pyd and cname not in pydantic_classes.get(rel_path, set()):
-                    pydantic_classes.setdefault(rel_path, set()).add(cname)
-                    changed = True
-                if base_name in index.pydantic_settings_classes_by_file.get(
-                    base_rel, ()
-                ) and cname not in index.pydantic_settings_classes_by_file.get(rel_path, ()):
-                    index.pydantic_settings_classes_by_file.setdefault(rel_path, set()).add(cname)
-                    changed = True
+                for cls_map in (
+                    index.formatter_classes_by_file,
+                    pydantic_classes,
+                    index.pydantic_settings_classes_by_file,
+                ):
+                    if base_name in cls_map.get(base_rel, ()) and cname not in cls_map.get(
+                        rel_path, ()
+                    ):
+                        cls_map.setdefault(rel_path, set()).add(cname)
+                        changed = True
                 base_cfg_attrs = index.config_classes_by_file.get((base_rel, base_name))
                 if base_cfg_attrs:
                     cur_attrs = index.config_classes_by_file.setdefault((rel_path, cname), set())
@@ -395,50 +382,22 @@ def _propagate_class_hierarchies(
                         changed = True
 
 
-def _index_env_wrapper_assignments(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
-    if not index.env_wrappers_by_file:
+def _index_call_assignments(
+    trees: dict[str, tuple[bytes, Tree]],
+    index: RepoIndex,
+    factory_keys: Collection[tuple[str, str]],
+    on_match: Callable[[str, str], None],
+) -> None:
+    if not factory_keys:
         return
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or ImportMap()
-        for stmt in tree.root_node.named_children:
-            if stmt.type != "expression_statement" or not stmt.named_children:
-                continue
-            expr = stmt.named_children[0]
-            if expr.type != "assignment":
-                continue
-            left = expr.child_by_field_name("left")
-            right = expr.child_by_field_name("right")
-            if left is None or left.type != "identifier" or right is None or right.type != "call":
+        for var_name, right in iter_named_assignments(tree.root_node, src):
+            if right.type != "call":
                 continue
             callee_ref = callee_text(right, src)
-            if (
-                index.resolve_from_map(rel_path, callee_ref, index.env_wrappers_by_file, imap)
-                is not None
-            ):
-                _record_config_var(rel_path, node_text(left, src), index)
-
-
-def _index_logger_var_factories(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
-    if not index.logger_factories_by_file:
-        return
-    for rel_path, (src, tree) in trees.items():
-        imap = index.imports_by_file.get(rel_path) or ImportMap()
-        for stmt in tree.root_node.named_children:
-            if stmt.type != "expression_statement" or not stmt.named_children:
-                continue
-            expr = stmt.named_children[0]
-            if expr.type != "assignment":
-                continue
-            left = expr.child_by_field_name("left")
-            right = expr.child_by_field_name("right")
-            if left is None or left.type != "identifier" or right is None or right.type != "call":
-                continue
-            callee_ref = callee_text(right, src)
-            if (
-                index.resolve_from_map(rel_path, callee_ref, index.logger_factories_by_file, imap)
-                is not None
-            ):
-                index.logger_vars_by_file.setdefault(rel_path, set()).add(node_text(left, src))
+            if index.resolve_in_keys(rel_path, callee_ref, factory_keys, imap) is not None:
+                on_match(rel_path, var_name)
 
 
 def _bind_module_config_instances(
@@ -452,12 +411,12 @@ def _bind_module_config_instances(
             imap,
             predicate=lambda f, s: (f, s) in index.config_classes_by_file,
         )
-        if target is not None and target in index.config_classes_by_file:
+        if target is not None:
             index.config_var_classes_by_file[(rel_path, var_name)] = target
 
 
 def build_repo_index(
-    files: list[tuple[str, Path, str]],
+    files: list[FileEntry],
     ctx: AnalyzerContext,
     trees: dict[str, tuple[bytes, Tree]],
 ) -> RepoIndex:
@@ -509,17 +468,7 @@ def build_repo_index(
     for rel_path, (src, tree) in trees.items():
         imports = index.imports_by_file[rel_path]
         consts = index.resolve_consts_for_file(rel_path, imports)
-        for stmt in tree.root_node.named_children:
-            if stmt.type != "expression_statement" or not stmt.named_children:
-                continue
-            expr = stmt.named_children[0]
-            if expr.type != "assignment":
-                continue
-            left = expr.child_by_field_name("left")
-            right = expr.child_by_field_name("right")
-            if left is None or left.type != "identifier" or right is None:
-                continue
-            var_name = node_text(left, src)
+        for var_name, right in iter_named_assignments(tree.root_node, src):
             if var_name not in index.constants_by_file.get(rel_path, ()):
                 str_val = eval_string_expr(right, src, consts)
                 if str_val is not None:
@@ -530,11 +479,21 @@ def build_repo_index(
     _bind_module_config_instances(raw_var_instantiations, index)
     index_orm_models(raw_classes, app_dirs, sa_mixin_cols, pydantic_classes, index, ctx)
     index_functions(trees, index)
-    _index_logger_var_factories(trees, index)
+    _index_call_assignments(
+        trees,
+        index,
+        index.logger_factories_by_file,
+        lambda rel, var: index.logger_vars_by_file.setdefault(rel, set()).add(var),
+    )
     index_class_attributes(raw_classes, index)
     index_class_http_wrappers(raw_classes, index)
     index_module_http_wrappers(trees, index)
     index_fn_param_sdks(trees, index)
-    _index_env_wrapper_assignments(trees, index)
+    _index_call_assignments(
+        trees,
+        index,
+        index.env_wrappers_by_file,
+        lambda rel, var: _record_config_var(rel, var, index),
+    )
     index.freeze_pass1_caches()
     return index

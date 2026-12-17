@@ -4,13 +4,12 @@ import argparse
 import json
 import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from codefacts.cli import main as codefacts_main
+from codefacts.pipeline import extract_repo
 
 PYTHON_SERVICES = frozenset(
     {
@@ -246,12 +245,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.facts is not None:
         facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
     else:
-        with tempfile.TemporaryDirectory() as tmp:
-            out_path = Path(tmp) / "facts.json"
-            rc = codefacts_main(["extract", str(args.repo_dir), "--out", str(out_path)])
-            if rc != 0:
-                return rc
-            facts_data = json.loads(out_path.read_text(encoding="utf-8"))
+        if not args.repo_dir.is_dir():
+            print(f"Error: directory not found: {args.repo_dir}", file=sys.stderr)
+            return 2
+        facts_data = extract_repo(args.repo_dir).to_dict()
 
     edges = build_service_graph(
         facts_data,

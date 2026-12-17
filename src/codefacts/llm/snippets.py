@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import tree_sitter_python as tspython
 from tree_sitter import Language, Node, Parser, Tree
 
 MAX_SNIPPET_LINES = 120
@@ -29,16 +28,10 @@ def register_snippet_language(suffixes: tuple[str, ...], spec: SnippetLanguageSp
         _SNIPPET_SPECS[suffix] = spec
 
 
-register_snippet_language(
-    (".py",),
-    SnippetLanguageSpec(
-        language=Language(tspython.language()),
-        func_types=frozenset({"function_definition"}),
-        class_types=frozenset({"class_definition"}),
-        import_types=frozenset({"import_statement", "import_from_statement"}),
-        wrapper_types=frozenset({"decorated_definition"}),
-    ),
-)
+def _clamp_window(target: int, lo: int, hi: int, width: int) -> tuple[int, int]:
+    start = max(lo, target - width // 2)
+    end = min(hi, start + width - 1)
+    return max(lo, end - width + 1), end
 
 
 class SnippetCutter:
@@ -58,10 +51,7 @@ class SnippetCutter:
             return "<module>", ""
 
         if tree is None or spec is None:
-            half = MAX_SNIPPET_LINES // 2
-            start = max(1, target_line - half)
-            end = min(len(lines), start + MAX_SNIPPET_LINES - 1)
-            start = max(1, end - MAX_SNIPPET_LINES + 1)
+            start, end = _clamp_window(target_line, 1, len(lines), MAX_SNIPPET_LINES)
             return "<module>", self._format_lines(lines, [(start, end)])
 
         import_ranges: list[tuple[int, int]] = []
@@ -93,11 +83,7 @@ class SnippetCutter:
 
         remaining = max(20, MAX_SNIPPET_LINES - import_count)
         if fn_end - fn_start + 1 > remaining:
-            orig_start = fn_start
-            half = remaining // 2
-            fn_start = max(orig_start, target_line - half)
-            fn_end = min(fn_end, fn_start + remaining - 1)
-            fn_start = max(orig_start, fn_end - remaining + 1)
+            fn_start, fn_end = _clamp_window(target_line, fn_start, fn_end, remaining)
 
         ranges = self._merge_ranges(import_ranges + [(fn_start, fn_end)])
         return fn_name, self._format_lines(lines, ranges)
@@ -142,7 +128,9 @@ class SnippetCutter:
         stack: list[Node] = [root]
         while stack:
             node = stack.pop()
-            if node.type in func_types and node.start_point[0] <= zero_line <= node.end_point[0]:
+            if not (node.start_point[0] <= zero_line <= node.end_point[0]):
+                continue
+            if node.type in func_types:
                 best = node
             for child in reversed(node.named_children):
                 stack.append(child)

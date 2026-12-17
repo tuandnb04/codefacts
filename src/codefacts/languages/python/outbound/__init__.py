@@ -1,11 +1,9 @@
 """Python outbound_calls extractor (HTTP, gRPC, Kafka, AMQP, Redis, and client SDKs)."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
+    CallStep,
     FunctionScope,
     ImportMap,
     ScopeCache,
@@ -18,26 +16,27 @@ from codefacts.languages.python.ast_utils import (
     is_outermost_chain_call,
     node_text,
     quoted_text,
-    strip_quotes,
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.constants import HTTP_LIBS, HTTP_METHODS
+from codefacts.languages.python.client_specs import active_sdk_specs, extract_http_method_and_url
+from codefacts.languages.python.constants import (
+    AMQP_PACKAGES,
+    HTTP_LIBS,
+    HTTP_METHODS,
+    KAFKA_PACKAGES,
+)
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import HttpWrapperSpec
-from codefacts.languages.python.outbound.bindings import (
-    ScopeBindingContext,
-    ScopeBindings,
-    bind_scope_vars,
-)
+from codefacts.languages.python.outbound.bindings import bind_scope_vars
+from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.sdk_calls import (
-    SdkCallContext,
     try_dispatch_wrapper,
     try_module_sdk_call,
     try_sdk_var_call,
 )
-from codefacts.languages.python.outbound.url_resolver import UrlResolveCtx, resolve_url_candidates
-from codefacts.registry import SdkSpec, get_sdk_specs
+from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
+from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
 
 __all__ = ["extract_outbound_calls"]
@@ -71,32 +70,7 @@ _REDIS_CMDS = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class _OutboundFileCtx:
-    rel_path: str
-    src: bytes
-    imap: ImportMap
-    index: RepoIndex
-    specs: dict[str, SdkSpec]
-    consts: Mapping[str, str]
-    config_names: set[str]
-    config_objects: dict[str, set[str]]
-    local_http_symbols: set[str]
-    sdk_url_consts: dict[str, str]
-    calls: list[OutboundCall]
-    unresolved: list[UnresolvedItem]
-
-
-@dataclass(frozen=True)
-class _CallSite:
-    line: int
-    fn: str
-    cls_name: str
-    scope: FunctionScope
-    bindings: ScopeBindings
-
-
-def _effective_config_objects(file_ctx: _OutboundFileCtx, site: _CallSite) -> dict[str, set[str]]:
+def _effective_config_objects(file_ctx: OutboundFileCtx, site: CallSite) -> dict[str, set[str]]:
     merged = {
         **file_ctx.config_objects,
         **site.bindings.local_config_objects,
@@ -113,8 +87,8 @@ def _effective_config_objects(file_ctx: _OutboundFileCtx, site: _CallSite) -> di
 def _emit_resolved_http_calls(
     url_node: Node | None,
     method: str,
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
     *,
     fallback_base: str = "",
     base_prefix: str = "",
@@ -123,17 +97,10 @@ def _emit_resolved_http_calls(
 ) -> None:
     candidates = resolve_url_candidates(
         url_node,
-        UrlResolveCtx(
-            src=file_ctx.src,
-            scope=site.scope,
-            consts=file_ctx.consts,
-            config_names=file_ctx.config_names,
-            sdk_url_consts=file_ctx.sdk_url_consts,
-            config_objects=_effective_config_objects(file_ctx, site),
-            index=file_ctx.index,
-            rel_path=file_ctx.rel_path,
-            cls_name=site.cls_name,
-        ),
+        file_ctx,
+        scope=site.scope,
+        config_objects=_effective_config_objects(file_ctx, site),
+        cls_name=site.cls_name,
     )
     if candidates:
         for cand_base, cand_path in candidates:
@@ -146,48 +113,17 @@ def _emit_resolved_http_calls(
                         resolved_path = base_prefix.rstrip("/") + resolved_path
                 elif fallback_base and not resolved_path.startswith(("http://", "https://")):
                     resolved_base = fallback_base
-            file_ctx.calls.append(
-                OutboundCall(
-                    file=file_ctx.rel_path,
-                    line=site.line,
-                    function=site.fn,
-                    protocol="http",
-                    method=method,
-                    base=resolved_base,
-                    path=resolved_path,
-                )
-            )
+            file_ctx.add_call(site, "http", method, resolved_base, resolved_path)
     else:
-        file_ctx.unresolved.append(
-            UnresolvedItem(
-                file=file_ctx.rel_path,
-                line=site.line,
-                kind="outbound_call",
-                reason=unresolved_reason,
-            )
-        )
-
-
-def _build_sdk_call_ctx(file_ctx: _OutboundFileCtx, site: _CallSite) -> SdkCallContext:
-    return SdkCallContext(
-        rel_path=file_ctx.rel_path,
-        line=site.line,
-        function=site.fn,
-        src=file_ctx.src,
-        imap=file_ctx.imap,
-        index=file_ctx.index,
-        scope=site.scope,
-        sdk_vars=site.bindings.sdk_vars,
-        specs=file_ctx.specs,
-    )
+        file_ctx.add_unresolved(site.line, unresolved_reason)
 
 
 def _emit_http_wrapper_call(
     wrapper_spec: HttpWrapperSpec,
     pos_args: list[Node],
     kw_args: dict[str, Node],
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
     *,
     unresolved_reason: str,
 ) -> None:
@@ -217,10 +153,10 @@ def _emit_http_wrapper_call(
 
 def _handle_standalone_call(
     node: Node,
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
 ) -> None:
-    wrapped = try_dispatch_wrapper(node, _build_sdk_call_ctx(file_ctx, site))
+    wrapped = try_dispatch_wrapper(node, file_ctx, site)
     if wrapped is not None:
         file_ctx.calls.append(wrapped)
         return
@@ -247,9 +183,9 @@ def _handle_standalone_call(
 
 def _handle_class_http_wrapper(
     root_text: str,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    steps: list[CallStep],
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
 ) -> bool:
     if root_text != "self" or not steps or not site.cls_name:
         return False
@@ -281,9 +217,9 @@ def _is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
 
 def _handle_http_client_call(
     root_text: str,
-    steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    steps: list[CallStep],
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
 ) -> bool:
     self_attr = root_text.split(".", 1)[1] if root_text.startswith("self.") else ""
     self_client_pair = (
@@ -309,13 +245,13 @@ def _handle_http_client_call(
         return False
 
     step_attr, _, step_pos_args, step_kwargs = http_step
-    method = step_attr.upper()
-    url_node = step_pos_args[0] if step_pos_args else step_kwargs.get("url")
-    if method in ("REQUEST", "SEND_REQUEST"):
-        method_node = step_pos_args[0] if step_pos_args else step_kwargs.get("method")
-        if method_node is not None and method_node.type == "string":
-            method = quoted_text(method_node, file_ctx.src).upper() or "GET"
-        url_node = step_pos_args[1] if len(step_pos_args) >= 2 else step_kwargs.get("url")
+    url_node, method, _ = extract_http_method_and_url(
+        step_attr,
+        step_pos_args,
+        step_kwargs,
+        file_ctx.src,
+        request_attrs=("request", "send_request"),
+    )
 
     if self_client_pair is not None:
         base_cfg, base_pfx = self_client_pair
@@ -344,8 +280,8 @@ def _handle_messaging_call(
     last_attr: str,
     last_pos: list[Node],
     last_kw: dict[str, Node],
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
 ) -> None:
     if (
         file_ctx.imap.has_package("redis")
@@ -362,23 +298,11 @@ def _handle_messaging_call(
         )
     ):
         key = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
-        file_ctx.calls.append(
-            OutboundCall(
-                file=file_ctx.rel_path,
-                line=site.line,
-                function=site.fn,
-                protocol="redis",
-                method=last_attr.upper(),
-                base=site.bindings.redis_vars.get(root_text, ""),
-                path=key,
-            )
+        file_ctx.add_call(
+            site, "redis", last_attr.upper(), site.bindings.redis_vars.get(root_text, ""), key
         )
     elif (
-        (
-            file_ctx.imap.has_package("kafka")
-            or file_ctx.imap.has_package("confluent_kafka")
-            or file_ctx.imap.has_package("aiokafka")
-        )
+        file_ctx.imap.has_any_package(KAFKA_PACKAGES)
         and last_attr in ("send", "produce", "send_and_wait")
         and (
             root_text in site.bindings.kafka_vars
@@ -386,23 +310,15 @@ def _handle_messaging_call(
         )
     ):
         topic = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
-        file_ctx.calls.append(
-            OutboundCall(
-                file=file_ctx.rel_path,
-                line=site.line,
-                function=site.fn,
-                protocol="kafka",
-                method="PRODUCE",
-                base=site.bindings.kafka_vars.get(root_text, ""),
-                path=topic,
-            )
+        file_ctx.add_call(
+            site, "kafka", "PRODUCE", site.bindings.kafka_vars.get(root_text, ""), topic
         )
-    elif (file_ctx.imap.has_package("pika") or file_ctx.imap.has_package("aio_pika")) and (
+    elif file_ctx.imap.has_any_package(AMQP_PACKAGES) and (
         last_attr == "basic_publish"
         or (last_attr == "publish" and file_ctx.imap.has_package("aio_pika"))
     ):
         routing_key = (
-            strip_quotes(node_text(last_kw["routing_key"], file_ctx.src))
+            quoted_text(last_kw["routing_key"], file_ctx.src)
             if "routing_key" in last_kw
             else (
                 quoted_text(last_pos[1], file_ctx.src)
@@ -410,16 +326,8 @@ def _handle_messaging_call(
                 else ""
             )
         )
-        file_ctx.calls.append(
-            OutboundCall(
-                file=file_ctx.rel_path,
-                line=site.line,
-                function=site.fn,
-                protocol="amqp",
-                method="PUBLISH",
-                base=site.bindings.amqp_vars.get(root_text, ""),
-                path=routing_key,
-            )
+        file_ctx.add_call(
+            site, "amqp", "PUBLISH", site.bindings.amqp_vars.get(root_text, ""), routing_key
         )
 
 
@@ -439,9 +347,8 @@ def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex
 
 def _dispatch_chain_call(
     node: Node,
-    file_ctx: _OutboundFileCtx,
-    site: _CallSite,
-    active_specs: dict[str, SdkSpec],
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
 ) -> None:
     root, steps = unwind_call_chain(node, file_ctx.src)
     if not steps:
@@ -450,27 +357,15 @@ def _dispatch_chain_call(
 
     root_text = node_text(root, file_ctx.src)
     last_attr, _, last_pos, last_kw = steps[-1]
-    fn_short_scope = site.fn.split(".")[-1]
 
     if len(steps) == 1 and root_text in site.bindings.grpc_stubs:
         svc, base_addr = site.bindings.grpc_stubs[root_text]
-        file_ctx.calls.append(
-            OutboundCall(
-                file=file_ctx.rel_path,
-                line=site.line,
-                function=site.fn,
-                protocol="grpc",
-                method="CALL",
-                base=base_addr,
-                path=f"{svc}/{last_attr}",
-            )
-        )
+        file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{last_attr}")
         return
 
-    sdk_ctx = _build_sdk_call_ctx(file_ctx, site)
-    if try_sdk_var_call(root_text, steps, last_attr, fn_short_scope, sdk_ctx, file_ctx.calls):
+    if try_sdk_var_call(root_text, steps, last_attr, file_ctx, site):
         return
-    if try_module_sdk_call(root_text, steps, last_attr, sdk_ctx, active_specs, file_ctx.calls):
+    if try_module_sdk_call(root_text, steps, last_attr, file_ctx, site):
         return
     if _handle_class_http_wrapper(root_text, steps, file_ctx, site):
         return
@@ -486,17 +381,14 @@ def extract_outbound_calls(
     imap: ImportMap,
     index: RepoIndex,
     local_config_names: set[str],
+    scopes: ScopeCache | None = None,
 ) -> tuple[list[OutboundCall], list[UnresolvedItem]]:
     """Extract outbound_calls and outbound_call unresolved items from a Python file."""
     calls: list[OutboundCall] = []
     unresolved: list[UnresolvedItem] = []
 
     specs = get_sdk_specs()
-    active_specs = {
-        sdk_name: sdk_spec
-        for sdk_name, sdk_spec in specs.items()
-        if any(imap.has_package(imp) for imp in sdk_spec.imports)
-    }
+    active_specs = active_sdk_specs(specs, imap)
     sdk_url_consts: dict[str, str] = {
         k: v for sdk_spec in active_specs.values() for k, v in sdk_spec.url_constants
     }
@@ -507,28 +399,13 @@ def extract_outbound_calls(
     consts = index.resolve_consts_for_file(rel_path, imap)
     local_http_symbols = _collect_local_http_symbols(rel_path, imap, index)
 
-    def _binding_ctx(fn_name: str) -> ScopeBindingContext:
-        return ScopeBindingContext(
-            rel_path=rel_path,
-            fn_name=fn_name,
-            src=src,
-            imap=imap,
-            index=index,
-            specs=specs,
-            config_names=config_names,
-            config_objects=config_objects,
-            consts=consts,
-            sdk_url_consts=sdk_url_consts,
-        )
-
-    mod_bindings = bind_scope_vars(tree.root_node, _binding_ctx("<module>"))
-    scopes = ScopeCache(tree, src, consts)
-    file_ctx = _OutboundFileCtx(
+    file_ctx = OutboundFileCtx(
         rel_path=rel_path,
         src=src,
         imap=imap,
         index=index,
         specs=specs,
+        active_specs=active_specs,
         consts=consts,
         config_names=config_names,
         config_objects=config_objects,
@@ -537,6 +414,9 @@ def extract_outbound_calls(
         calls=calls,
         unresolved=unresolved,
     )
+    mod_bindings = bind_scope_vars(tree.root_node, "<module>", file_ctx)
+    if scopes is None:
+        scopes = ScopeCache(tree, src, consts)
     bindings_cache: dict[tuple[str, int], ScopeBindings] = {
         (tree.root_node.type, tree.root_node.start_byte): mod_bindings
     }
@@ -546,22 +426,8 @@ def extract_outbound_calls(
         scope_node = enclosing_scope_node(node) or tree.root_node
         scope_id = (scope_node.type, scope_node.start_byte)
         if scope_id not in bindings_cache:
-            local_bindings = bind_scope_vars(scope_node, _binding_ctx(fn_name))
-            bindings_cache[scope_id] = ScopeBindings(
-                sdk_vars={**mod_bindings.sdk_vars, **local_bindings.sdk_vars},
-                grpc_stubs={**mod_bindings.grpc_stubs, **local_bindings.grpc_stubs},
-                local_http_clients={
-                    **mod_bindings.local_http_clients,
-                    **local_bindings.local_http_clients,
-                },
-                redis_vars={**mod_bindings.redis_vars, **local_bindings.redis_vars},
-                kafka_vars={**mod_bindings.kafka_vars, **local_bindings.kafka_vars},
-                amqp_vars={**mod_bindings.amqp_vars, **local_bindings.amqp_vars},
-                local_config_objects={
-                    **mod_bindings.local_config_objects,
-                    **local_bindings.local_config_objects,
-                },
-            )
+            local_bindings = bind_scope_vars(scope_node, fn_name, file_ctx)
+            bindings_cache[scope_id] = mod_bindings.merge(local_bindings)
         return fn_scope, bindings_cache[scope_id]
 
     for node in walk(tree.root_node):
@@ -569,10 +435,9 @@ def extract_outbound_calls(
             continue
         line = node.start_point[0] + 1
         fn = enclosing_function(node, src)
-        fn_short_scope = fn.split(".")[-1]
         cls_name = enclosing_class_name(node, src)
-        scope, bindings = get_ctx(node, fn_short_scope)
-        site = _CallSite(line=line, fn=fn, cls_name=cls_name, scope=scope, bindings=bindings)
-        _dispatch_chain_call(node, file_ctx, site, active_specs)
+        scope, bindings = get_ctx(node, fn.split(".")[-1])
+        site = CallSite(line=line, fn=fn, cls_name=cls_name, scope=scope, bindings=bindings)
+        _dispatch_chain_call(node, file_ctx, site)
 
     return calls, unresolved

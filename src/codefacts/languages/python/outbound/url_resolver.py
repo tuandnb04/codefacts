@@ -1,32 +1,34 @@
 """URL AST expression resolver for Python outbound_calls."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
+    attr_parts,
     call_args,
     field_text,
     is_fstring,
     node_text,
     quoted_text,
+    unwrap_parens,
 )
-from codefacts.languages.python.indexing import RepoIndex
+
+if TYPE_CHECKING:
+    from codefacts.languages.python.outbound.context import OutboundFileCtx
 
 
 @dataclass(frozen=True)
-class UrlResolveCtx:
-    src: bytes
+class _UrlState:
+    file: OutboundFileCtx
     scope: FunctionScope
-    consts: Mapping[str, str]
-    config_names: set[str]
-    sdk_url_consts: dict[str, str]
-    config_objects: Mapping[str, set[str]] = field(default_factory=dict)
-    index: RepoIndex | None = None
-    rel_path: str = ""
+    config_objects: Mapping[str, set[str]]
     cls_name: str = ""
 
 
@@ -67,49 +69,49 @@ def _substitute_template(
     return [(base_out, built)] if base_out else [_split_url(built, config_names)]
 
 
-def _lookup_self_string_attr(uctx: UrlResolveCtx, attr: str) -> str | None:
-    if uctx.index is None or not uctx.cls_name:
+def _lookup_self_string_attr(state: _UrlState, attr: str) -> str | None:
+    if not state.cls_name:
         return None
-    return uctx.index.resolve_class_member(
-        uctx.rel_path, uctx.cls_name, attr, uctx.index.class_string_attrs_by_file
+    return state.file.index.resolve_class_member(
+        state.file.rel_path, state.cls_name, attr, state.file.index.class_string_attrs_by_file
     )
 
 
-def _is_config_object_attr(obj_text: str, attr: str, uctx: UrlResolveCtx) -> bool:
-    if obj_text in uctx.config_objects:
-        return attr in uctx.config_objects[obj_text]
-    if obj_text == "self" and attr in uctx.config_objects.get("self", ()):
-        return True
-    if obj_text == "django.conf.settings":
-        return attr in uctx.config_objects.get("django.conf.settings", ())
-    return False
+def _lookup_config_or_self_attr(
+    obj_text: str, attr: str, state: _UrlState
+) -> tuple[str, str | None]:
+    if attr in state.config_objects.get(obj_text, ()):
+        return attr, None
+    if obj_text == "self":
+        return "", _lookup_self_string_attr(state, attr)
+    return "", None
 
 
 def _resolve_fstring_attr(
-    expr: Node, uctx: UrlResolveCtx, parts: list[str], *, can_set_base: bool
+    expr: Node, state: _UrlState, parts: list[str], *, can_set_base: bool
 ) -> str:
-    attr = field_text(expr, "attribute", uctx.src)
-    obj_text = field_text(expr, "object", uctx.src)
-    if _is_config_object_attr(obj_text, attr, uctx) and can_set_base:
-        return attr
-    if obj_text == "self":
-        value = _lookup_self_string_attr(uctx, attr)
-        if value is not None:
-            if value in uctx.config_names and can_set_base:
-                return value
-            parts.append(value)
-            return ""
+    obj_text, attr = attr_parts(expr, state.file.src)
+    cfg_base, self_val = _lookup_config_or_self_attr(obj_text, attr, state)
+    if cfg_base and can_set_base:
+        return cfg_base
+    if self_val is not None:
+        if self_val in state.file.config_names and can_set_base:
+            return self_val
+        parts.append(self_val)
+        return ""
     parts.append(f"{{{attr}}}")
     return ""
 
 
-def _resolve_fstring(node: Node, uctx: UrlResolveCtx) -> list[tuple[str, str]]:
+def _resolve_fstring(node: Node, state: _UrlState) -> list[tuple[str, str]]:
     parts: list[str] = []
     base_found = ""
+    src = state.file.src
+    config_names = state.file.config_names
     # Keep a leading config var (e.g. f"{API_BASE}/v1") in base instead of inlining it
     for child in node.children:
         if child.type == "string_content":
-            parts.append(node_text(child, uctx.src))
+            parts.append(node_text(child, src))
             continue
         if child.type != "interpolation":
             continue
@@ -118,80 +120,92 @@ def _resolve_fstring(node: Node, uctx: UrlResolveCtx) -> list[tuple[str, str]]:
             continue
         can_set_base = not parts and not base_found
         if expr.type == "identifier":
-            identifier = node_text(expr, uctx.src)
-            if identifier in uctx.config_names and can_set_base:
+            identifier = node_text(expr, src)
+            if identifier in config_names and can_set_base:
                 base_found = identifier
-            elif identifier in uctx.scope.var_strings:
-                parts.append(uctx.scope.var_strings[identifier])
-            elif identifier in uctx.consts:
-                parts.append(uctx.consts[identifier])
+            elif identifier in state.scope.var_strings:
+                parts.append(state.scope.var_strings[identifier])
+            elif identifier in state.file.consts:
+                parts.append(state.file.consts[identifier])
             else:
                 parts.append(f"{{{identifier}}}")
         elif expr.type == "attribute":
-            found = _resolve_fstring_attr(expr, uctx, parts, can_set_base=can_set_base)
+            found = _resolve_fstring_attr(expr, state, parts, can_set_base=can_set_base)
             if found:
                 base_found = found
         else:
             parts.append("{expr}")
     joined = "".join(parts).split("?", 1)[0]
-    return [(base_found, joined)] if base_found else [_split_url(joined, uctx.config_names)]
+    return [(base_found, joined)] if base_found else [_split_url(joined, config_names)]
 
 
-def _resolve_identifier(node: Node, uctx: UrlResolveCtx, depth: int) -> list[tuple[str, str]]:
-    identifier = node_text(node, uctx.src)
-    if identifier in uctx.config_names:
+def _resolve_identifier(node: Node, state: _UrlState, depth: int) -> list[tuple[str, str]]:
+    identifier = node_text(node, state.file.src)
+    if identifier in state.file.config_names:
         return [(identifier, "")]
-    if identifier in uctx.scope.var_exprs:
+    if identifier in state.scope.var_exprs:
         candidates: list[tuple[str, str]] = []
-        for rhs in uctx.scope.var_exprs[identifier]:
-            candidates.extend(_resolve_node(rhs, uctx, depth + 1))
+        for rhs in state.scope.var_exprs[identifier]:
+            candidates.extend(_resolve_node(rhs, state, depth + 1))
         if candidates:
             return candidates
-    if identifier in uctx.consts:
-        return [_split_url(uctx.consts[identifier], uctx.config_names)]
+    if identifier in state.file.consts:
+        return [_split_url(state.file.consts[identifier], state.file.config_names)]
     return []
 
 
-def _resolve_attribute(node: Node, uctx: UrlResolveCtx) -> list[tuple[str, str]]:
-    attr = field_text(node, "attribute", uctx.src)
-    obj_text = field_text(node, "object", uctx.src)
-    if attr in uctx.sdk_url_consts:
-        return [("", uctx.sdk_url_consts[attr])]
-    if _is_config_object_attr(obj_text, attr, uctx):
-        return [(attr, "")]
-    if obj_text == "self":
-        value = _lookup_self_string_attr(uctx, attr)
-        if value is not None:
-            if value in uctx.config_names:
-                return [(value, "")]
-            return [_split_url(value, uctx.config_names)]
+def _resolve_attribute(node: Node, state: _UrlState) -> list[tuple[str, str]]:
+    obj_text, attr = attr_parts(node, state.file.src)
+    if attr in state.file.sdk_url_consts:
+        return [("", state.file.sdk_url_consts[attr])]
+    cfg_base, self_val = _lookup_config_or_self_attr(obj_text, attr, state)
+    if cfg_base:
+        return [(cfg_base, "")]
+    if self_val is not None:
+        if self_val in state.file.config_names:
+            return [(self_val, "")]
+        return [_split_url(self_val, state.file.config_names)]
     return []
 
 
-def _resolve_call_url(node: Node, uctx: UrlResolveCtx, depth: int) -> list[tuple[str, str]]:
+def _resolve_template_args(
+    arg_nodes: list[Node],
+    state: _UrlState,
+    depth: int,
+    *,
+    default_name: str = "",
+) -> list[tuple[str, str]]:
+    resolved_args: list[tuple[str, str]] = []
+    for arg_node in arg_nodes:
+        arg_candidates = _resolve_node(arg_node, state, depth + 1)
+        if arg_candidates:
+            resolved_args.append(arg_candidates[0])
+        else:
+            arg_name = node_text(arg_node, state.file.src).split(".")[-1] or default_name
+            resolved_args.append(("", f"{{{arg_name}}}"))
+    return resolved_args
+
+
+def _resolve_call_url(node: Node, state: _UrlState, depth: int) -> list[tuple[str, str]]:
+    src = state.file.src
     func_node = node.child_by_field_name("function")
-    func_text = node_text(func_node, uctx.src)
+    func_text = node_text(func_node, src)
     call_pos_args, _ = call_args(node)
 
     if func_node is not None and func_node.type == "attribute":
-        attr = field_text(func_node, "attribute", uctx.src)
+        attr = field_text(func_node, "attribute", src)
         obj_node = func_node.child_by_field_name("object")
         if attr == "format" and obj_node is not None and obj_node.type == "string":
             # TODO: support named placeholders in str.format(**kwargs)
-            template = quoted_text(obj_node, uctx.src)
-            resolved_args: list[tuple[str, str]] = []
-            for arg_node in call_pos_args:
-                arg_candidates = _resolve_node(arg_node, uctx, depth + 1)
-                if arg_candidates:
-                    resolved_args.append(arg_candidates[0])
-                else:
-                    arg_name = node_text(arg_node, uctx.src).split(".")[-1] or "arg"
-                    resolved_args.append(("", f"{{{arg_name}}}"))
-            return _substitute_template(r"\{[^}]*\}", template, resolved_args, uctx.config_names)
+            template = quoted_text(obj_node, src)
+            resolved_args = _resolve_template_args(call_pos_args, state, depth, default_name="arg")
+            return _substitute_template(
+                r"\{[^}]*\}", template, resolved_args, state.file.config_names
+            )
 
     if func_text in ("urljoin", "urllib.parse.urljoin") and len(call_pos_args) >= 2:
-        left = _resolve_node(call_pos_args[0], uctx, depth + 1)
-        right = _resolve_node(call_pos_args[1], uctx, depth + 1)
+        left = _resolve_node(call_pos_args[0], state, depth + 1)
+        right = _resolve_node(call_pos_args[1], state, depth + 1)
         if left and right:
             left_base, left_path = left[0]
             _right_base, right_path = right[0]
@@ -202,34 +216,28 @@ def _resolve_call_url(node: Node, uctx: UrlResolveCtx, depth: int) -> list[tuple
     return []
 
 
-def _resolve_binary_url(node: Node, uctx: UrlResolveCtx, depth: int) -> list[tuple[str, str]]:
+def _resolve_binary_url(node: Node, state: _UrlState, depth: int) -> list[tuple[str, str]]:
+    src = state.file.src
     operator_node = node.child_by_field_name("operator")
-    operator_text = node_text(operator_node, uctx.src) if operator_node is not None else ""
+    operator_text = node_text(operator_node, src) if operator_node is not None else ""
     left_node = node.child_by_field_name("left")
     right_node = node.child_by_field_name("right")
 
     if operator_text == "%":
         if left_node is None or left_node.type != "string" or right_node is None:
             return []
-        template = quoted_text(left_node, uctx.src)
+        template = quoted_text(left_node, src)
         right_items = (
             list(right_node.named_children) if right_node.type == "tuple" else [right_node]
         )
-        right_values: list[tuple[str, str]] = []
-        for item_node in right_items:
-            item_candidates = _resolve_node(item_node, uctx, depth + 1)
-            right_values.append(
-                item_candidates[0]
-                if item_candidates
-                else ("", f"{{{node_text(item_node, uctx.src).split('.')[-1]}}}")
-            )
-        return _substitute_template(r"%[sd]", template, right_values, uctx.config_names)
+        right_values = _resolve_template_args(right_items, state, depth)
+        return _substitute_template(r"%[sd]", template, right_values, state.file.config_names)
 
     if operator_text == "+":
-        left = _resolve_node(left_node, uctx, depth + 1)
+        left = _resolve_node(left_node, state, depth + 1)
         if not left:
             return []
-        right = _resolve_node(right_node, uctx, depth + 1)
+        right = _resolve_node(right_node, state, depth + 1)
         if right:
             return [
                 (left_base, (left_path + right_path).split("?", 1)[0])
@@ -237,32 +245,44 @@ def _resolve_binary_url(node: Node, uctx: UrlResolveCtx, depth: int) -> list[tup
                 for _right_base, right_path in right
             ]
         right_hint = (
-            node_text(right_node, uctx.src).split("(")[0].split(".")[-1] if right_node else "param"
+            node_text(right_node, src).split("(")[0].split(".")[-1] if right_node else "param"
         )
         return [(left_base, f"{left_path}{{{right_hint}}}") for left_base, left_path in left]
     return []
 
 
-def _resolve_node(node: Node | None, uctx: UrlResolveCtx, depth: int) -> list[tuple[str, str]]:
-    if node is None or depth > 5:
+def _resolve_node(node: Node | None, state: _UrlState, depth: int) -> list[tuple[str, str]]:
+    unwrapped = unwrap_parens(node)
+    if unwrapped is None or depth > 5:
         return []
-    if node.type == "parenthesized_expression":
-        return _resolve_node(node.named_children[0], uctx, depth + 1) if node.named_children else []
-    if node.type == "string":
-        if not is_fstring(node):
-            return [_split_url(quoted_text(node, uctx.src), uctx.config_names)]
-        return _resolve_fstring(node, uctx)
-    if node.type == "identifier":
-        return _resolve_identifier(node, uctx, depth)
-    if node.type == "attribute":
-        return _resolve_attribute(node, uctx)
-    if node.type == "call":
-        return _resolve_call_url(node, uctx, depth)
-    if node.type == "binary_operator":
-        return _resolve_binary_url(node, uctx, depth)
+    if unwrapped.type == "string":
+        if not is_fstring(unwrapped):
+            return [_split_url(quoted_text(unwrapped, state.file.src), state.file.config_names)]
+        return _resolve_fstring(unwrapped, state)
+    if unwrapped.type == "identifier":
+        return _resolve_identifier(unwrapped, state, depth)
+    if unwrapped.type == "attribute":
+        return _resolve_attribute(unwrapped, state)
+    if unwrapped.type == "call":
+        return _resolve_call_url(unwrapped, state, depth)
+    if unwrapped.type == "binary_operator":
+        return _resolve_binary_url(unwrapped, state, depth)
     return []
 
 
-def resolve_url_candidates(node: Node | None, uctx: UrlResolveCtx) -> list[tuple[str, str]]:
+def resolve_url_candidates(
+    node: Node | None,
+    file_ctx: OutboundFileCtx,
+    *,
+    scope: FunctionScope | None = None,
+    config_objects: Mapping[str, set[str]] | None = None,
+    cls_name: str = "",
+) -> list[tuple[str, str]]:
     """Resolve URL AST node into a list of (base, path) candidates; empty if unresolved."""
-    return _resolve_node(node, uctx, 0)
+    state = _UrlState(
+        file=file_ctx,
+        scope=scope if scope is not None else FunctionScope(),
+        config_objects=config_objects if config_objects is not None else file_ctx.config_objects,
+        cls_name=cls_name,
+    )
+    return _resolve_node(node, state, 0)

@@ -223,23 +223,14 @@ class CodeFactsReport:
 
 
 def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
+    unique: dict[str, dict[str, Any]] = {}
     for item in items:
-        key = _canonical_json(item)
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    unique.sort(key=_sort_key)
-    return unique
-
-
-def _sort_key(item: dict[str, Any]) -> tuple[str, int, str]:
-    return (
-        str(item.get("file", "")),
-        int(item.get("line", 0)),
-        _canonical_json(item),
+        unique.setdefault(_canonical_json(item), item)
+    ordered = sorted(
+        unique.items(),
+        key=lambda kv: (str(kv[1].get("file", "")), int(kv[1].get("line", 0)), kv[0]),
     )
+    return [item for _, item in ordered]
 
 
 def _canonical_json(item: dict[str, Any]) -> str:

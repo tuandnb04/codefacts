@@ -1,6 +1,6 @@
 """Shared context, literal formatting, and model-name helpers for DB extractors."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -33,6 +33,60 @@ class DbCallContext:
     accesses: list[DbAccess]
     unresolved: list[UnresolvedItem]
 
+    def add_unresolved(self, reason: str) -> None:
+        """Record an unresolved db_access item at this call site."""
+        self.unresolved.append(
+            UnresolvedItem(file=self.rel_path, line=self.line, kind="db_access", reason=reason)
+        )
+
+    def add_access(
+        self,
+        op: str,
+        table: str,
+        *,
+        filter_columns: list[str] | None = None,
+        join_columns: list[str] | None = None,
+        conditions: list[str] | None = None,
+    ) -> None:
+        """Append a resolved DbAccess fact at this call site."""
+        self.accesses.append(
+            DbAccess(
+                file=self.rel_path,
+                line=self.line,
+                function=self.fn,
+                op=op,
+                table=table,
+                filter_columns=filter_columns or [],
+                join_columns=join_columns or [],
+                conditions=conditions or [],
+            )
+        )
+
+    def emit_table(
+        self,
+        raw_table: str,
+        op: str,
+        *,
+        filter_columns: list[str] | None = None,
+        join_columns: list[str] | None = None,
+        conditions: list[str] | None = None,
+        emit_unresolved: bool = True,
+    ) -> bool:
+        """Resolve raw_table against --tables and emit DbAccess or unresolved."""
+        table = self.index.resolve_table(raw_table, self.ctx)
+        if table:
+            self.add_access(
+                op,
+                table,
+                filter_columns=filter_columns,
+                join_columns=join_columns,
+                conditions=conditions,
+            )
+            return True
+        if emit_unresolved:
+            self.add_unresolved(f"Table '{raw_table}' not in --tables whitelist")
+        return False
+
 
 def literal_str(node: Node | None, src: bytes) -> str | None:
     """Format a literal AST node for DbAccess.conditions, or None if non-literal."""
@@ -43,31 +97,3 @@ def literal_str(node: Node | None, src: bytes) -> str | None:
     if node.type == "string" and not is_fstring(node):
         return f"'{quoted_text(node, src)}'"
     return None
-
-
-def _snake_to_model(var_name: str, models: Mapping[str, object]) -> str | None:
-    """Map a snake_case variable name to a matching ORM model name if present."""
-    parts = var_name.strip("_").split("_")
-    cand = "".join(p.capitalize() for p in parts if p)
-    if cand in models:
-        return cand
-    low = var_name.replace("_", "").lower()
-    for model_name in models:
-        if model_name.lower() == low:
-            return model_name
-    return None
-
-
-def guess_model_by_var_name[M](
-    var_name: str,
-    scoped_models: Mapping[str, M],
-    models_by_name: Mapping[str, Sequence[M]],
-) -> M | None:
-    """Guess an ORM model from a variable name, preferring scoped models."""
-    if scoped_models:
-        guessed = _snake_to_model(var_name, scoped_models)
-        if guessed:
-            return scoped_models[guessed]
-    unique_models = {name: cands[0] for name, cands in models_by_name.items() if len(cands) == 1}
-    guessed = _snake_to_model(var_name, unique_models)
-    return unique_models[guessed] if guessed else None

@@ -1,7 +1,7 @@
 """Data models and scoped resolution helpers for Pass 1 Python repository indexing."""
 
 from collections import ChainMap
-from collections.abc import Callable
+from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from codefacts.analyzer import AnalyzerContext
@@ -23,7 +23,6 @@ class DjangoModelInfo:
     fk_target_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
     m2m_target_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
     custom_managers: set[str] = field(default_factory=set)
-    bases: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -40,7 +39,6 @@ class SqlAlchemyModelInfo:
 
 @dataclass(frozen=True)
 class HttpWrapperSpec:
-    name: str
     method: str = ""
     method_param_idx: int | None = None
     url_param_idx: int = 0
@@ -49,7 +47,6 @@ class HttpWrapperSpec:
 
 @dataclass(frozen=True)
 class EnvWrapperSpec:
-    name: str
     var_param_idx: int
     var_param_name: str
     default_param_idx: int | None = None
@@ -65,7 +62,6 @@ class SdkFactorySpec:
 
 @dataclass(frozen=True)
 class DispatchWrapperSpec:
-    name: str
     obj_param_idx: int
     method_param_idx: int
 
@@ -75,6 +71,41 @@ class LogFieldTemplate:
     name: str
     obj_hint: str
     attr_name: str
+
+
+def is_django_manager_attr(model: DjangoModelInfo | None, attr: str) -> bool:
+    """Return True if attr is a built-in or custom Django model manager."""
+    return attr in ("objects", "_default_manager") or (
+        model is not None and attr in model.custom_managers
+    )
+
+
+def _snake_to_model(var_name: str, models: Mapping[str, object]) -> str | None:
+    """Map a snake_case variable name to a matching ORM model name if present."""
+    parts = var_name.strip("_").split("_")
+    cand = "".join(p.capitalize() for p in parts if p)
+    if cand in models:
+        return cand
+    low = var_name.replace("_", "").lower()
+    for model_name in models:
+        if model_name.lower() == low:
+            return model_name
+    return None
+
+
+def guess_model_by_var_name[M](
+    var_name: str,
+    scoped_models: Mapping[str, M],
+    models_by_name: Mapping[str, Sequence[M]],
+) -> M | None:
+    """Guess an ORM model from a variable name, preferring scoped models."""
+    if scoped_models:
+        guessed = _snake_to_model(var_name, scoped_models)
+        if guessed:
+            return scoped_models[guessed]
+    unique_models = {name: cands[0] for name, cands in models_by_name.items() if len(cands) == 1}
+    guessed = _snake_to_model(var_name, unique_models)
+    return unique_models[guessed] if guessed else None
 
 
 def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
@@ -157,7 +188,7 @@ class RepoIndex:
     )
     formatter_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     logger_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
-    logger_factories_by_file: dict[tuple[str, str], bool] = field(default_factory=dict)
+    logger_factories_by_file: set[tuple[str, str]] = field(default_factory=set)
     constants_by_file: dict[str, dict[str, str]] = field(default_factory=dict)
     imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
     sa_default_schema: str = ""
@@ -245,6 +276,21 @@ class RepoIndex:
         self._cache.module_file[cache_key] = res
         return res
 
+    def _is_local_symbol(self, rel_path: str, ident: str) -> bool:
+        return (
+            ident in self.defined_classes_by_file.get(rel_path, ())
+            or ident in self.defined_functions_by_file.get(rel_path, ())
+            or ident in self.constants_by_file.get(rel_path, ())
+            or ident in self.config_vars_by_file.get(rel_path, ())
+        )
+
+    def _matches_in_file(
+        self, rel_path: str, ident: str, predicate: Callable[[str, str], bool] | None
+    ) -> bool:
+        if predicate is not None:
+            return predicate(rel_path, ident)
+        return self._is_local_symbol(rel_path, ident)
+
     def resolve_symbol_target(
         self,
         from_rel: str,
@@ -256,16 +302,8 @@ class RepoIndex:
         """Resolve an identifier in from_rel to (defining_file, symbol_name) following imports."""
         if not ident:
             return None
-        if predicate is None or predicate(from_rel, ident):
-            if (
-                ident in self.defined_classes_by_file.get(from_rel, ())
-                or ident in self.defined_functions_by_file.get(from_rel, ())
-                or ident in self.constants_by_file.get(from_rel, ())
-                or ident in self.config_vars_by_file.get(from_rel, ())
-            ):
-                return (from_rel, ident)
-            if predicate is not None and predicate(from_rel, ident):
-                return (from_rel, ident)
+        if self._matches_in_file(from_rel, ident, predicate):
+            return (from_rel, ident)
 
         cur_imap = imap or self.imports_by_file.get(from_rel)
         if cur_imap is None:
@@ -279,16 +317,8 @@ class RepoIndex:
 
         for star_mod in cur_imap.star_modules:
             star_file = self.resolve_module_file(from_rel, star_mod)
-            if star_file is not None:
-                if predicate is None or predicate(star_file, ident):
-                    if (
-                        ident in self.defined_classes_by_file.get(star_file, ())
-                        or ident in self.defined_functions_by_file.get(star_file, ())
-                        or ident in self.constants_by_file.get(star_file, ())
-                        or ident in self.config_vars_by_file.get(star_file, ())
-                        or (predicate is not None and predicate(star_file, ident))
-                    ):
-                        return (star_file, ident)
+            if star_file is not None and self._matches_in_file(star_file, ident, predicate):
+                return (star_file, ident)
         return None
 
     def _follow_import(
@@ -314,12 +344,7 @@ class RepoIndex:
 
         if predicate is not None and predicate(target_file, orig):
             return key
-        if (
-            orig in self.defined_classes_by_file.get(target_file, ())
-            or orig in self.defined_functions_by_file.get(target_file, ())
-            or orig in self.constants_by_file.get(target_file, ())
-            or orig in self.config_vars_by_file.get(target_file, ())
-        ):
+        if self._is_local_symbol(target_file, orig):
             return key if predicate is None else None
 
         target_imap = self.imports_by_file.get(target_file)
@@ -378,6 +403,21 @@ class RepoIndex:
                 return res
         return None
 
+    def resolve_in_keys(
+        self,
+        from_rel: str,
+        ref_text: str,
+        keys: Container[tuple[str, str]],
+        imap: ImportMap | None = None,
+    ) -> tuple[str, str] | None:
+        """Resolve a symbol reference to a `(rel_path, symbol)` key in `keys`."""
+        return self.resolve_dotted_target(
+            from_rel,
+            ref_text,
+            imap,
+            predicate=lambda f, s: (f, s) in keys,
+        )
+
     def resolve_from_map[T](
         self,
         from_rel: str,
@@ -386,15 +426,27 @@ class RepoIndex:
         imap: ImportMap | None = None,
     ) -> tuple[tuple[str, str], T] | None:
         """Resolve a symbol reference to its entry in a `(rel_path, symbol) -> value` dict."""
-        target = self.resolve_dotted_target(
+        target = self.resolve_in_keys(from_rel, ref_text, by_file, imap)
+        if target is not None:
+            return target, by_file[target]
+        return None
+
+    def resolve_class_target(
+        self,
+        from_rel: str,
+        ref_text: str,
+        imap: ImportMap | None = None,
+        *,
+        dotted: bool = False,
+    ) -> tuple[str, str] | None:
+        """Resolve a class name (or dotted ref) against defined_classes_by_file."""
+        resolver = self.resolve_dotted_target if dotted else self.resolve_symbol_target
+        return resolver(
             from_rel,
             ref_text,
             imap,
-            predicate=lambda f, s: (f, s) in by_file,
+            predicate=lambda f, s: s in self.defined_classes_by_file.get(f, ()),
         )
-        if target is not None and target in by_file:
-            return target, by_file[target]
-        return None
 
     def iter_class_mro(self, rel_path: str, class_name: str) -> list[tuple[str, str]]:
         """Yield `(rel_path, class_name)` and its base classes in BFS order (bounded)."""
@@ -491,6 +543,31 @@ class RepoIndex:
             self.sa_models_by_name,
             imap,
             allow_unique_fallback,
+        )
+
+    def find_django_model_by_app(self, app_label: str, model_name: str) -> DjangoModelInfo | None:
+        """Find a Django model by exact `(app_label, model_name)`."""
+        for cand in self.django_models_by_name.get(model_name, ()):
+            if cand.app_label == app_label:
+                return cand
+        return None
+
+    def guess_django_model(
+        self, var_name: str, rel_path: str, imap: ImportMap | None = None
+    ) -> DjangoModelInfo | None:
+        if not self.django_models_by_file:
+            return None
+        return guess_model_by_var_name(
+            var_name, self.get_scoped_django_models(rel_path, imap), self.django_models_by_name
+        )
+
+    def guess_sa_model(
+        self, var_name: str, rel_path: str, imap: ImportMap | None = None
+    ) -> SqlAlchemyModelInfo | None:
+        if not self.sa_models_by_file:
+            return None
+        return guess_model_by_var_name(
+            var_name, self.get_scoped_sa_models(rel_path, imap), self.sa_models_by_name
         )
 
     def resolve_django_relation_target(
