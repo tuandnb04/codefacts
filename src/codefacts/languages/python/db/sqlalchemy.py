@@ -1,5 +1,3 @@
-"""SQLAlchemy 1.x and 2.0 db_accesses extraction."""
-
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (

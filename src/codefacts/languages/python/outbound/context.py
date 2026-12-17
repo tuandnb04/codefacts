@@ -1,5 +1,3 @@
-"""Shared context dataclasses for Python outbound_calls extraction."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping

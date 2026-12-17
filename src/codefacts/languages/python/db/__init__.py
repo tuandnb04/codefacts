@@ -75,7 +75,7 @@ def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src:
                 return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
                 return True
-    # Match whole tokens so "security" or "currency" does not match "cur"
+    # Compare split tokens so names like "currency" or "security" do not match "cur".
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 

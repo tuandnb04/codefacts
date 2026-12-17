@@ -202,7 +202,7 @@ def extract_sql_facts(
         if isinstance(parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except))
         else "write"
     )
-    # TODO: project CTE columns instead of skipping CTE names
+    # Skip CTE names so synthetic aliases are not emitted as real tables.
     cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
     tables_in_query, alias_to_table = _collect_sql_tables(
         parsed, cte_names, ctx, file=file, line=line, unresolved=unresolved

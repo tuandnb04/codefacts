@@ -35,10 +35,7 @@ from codefacts.languages.python.constants import (
     DJANGO_URL_CONFIG_FUNCS,
     LOGGER_FACTORY_NAMES,
 )
-from codefacts.languages.python.indexing.http_wrappers import (
-    index_class_http_wrappers,
-    index_module_http_wrappers,
-)
+from codefacts.languages.python.indexing.http_wrappers import index_http_wrappers
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
     RepoIndex,
@@ -420,6 +417,8 @@ def build_repo_index(
     trees: dict[str, tuple[bytes, Tree]],
 ) -> RepoIndex:
     """Run Pass 1 over all Python files to build RepoIndex."""
+    # Order matters: imports & module map -> assignments/classes -> cross-file constants
+    # -> class MRO & ORM models -> wrappers/factories that depend on resolved models.
     index = RepoIndex()
     app_dirs = _collect_django_app_dirs(files)
     raw_classes: list[tuple[str, Node, bytes, list[str]]] = []
@@ -482,8 +481,7 @@ def build_repo_index(
         lambda rel, var: index.logger_vars_by_file.setdefault(rel, set()).add(var),
     )
     index_class_attributes(raw_classes, index)
-    index_class_http_wrappers(raw_classes, index)
-    index_module_http_wrappers(trees, index)
+    index_http_wrappers(raw_classes, trees, index)
     index_fn_param_sdks(trees, index)
     _index_call_assignments(
         trees,

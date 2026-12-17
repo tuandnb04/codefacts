@@ -4,6 +4,5 @@ from codefacts.registry import register_analyzer
 
 
 def register_builtin_analyzers() -> None:
-    # TODO(M3): register GoAnalyzer and JavaAnalyzer once implemented
     register_analyzer(PythonAnalyzer)
     register_analyzer(ConfigFileAnalyzer)

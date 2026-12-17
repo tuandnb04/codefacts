@@ -96,14 +96,14 @@ def test_structlog_bound_logger_lineage(extract: ExtractFn) -> None:
 def test_loguru_inline_bind_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
-            "hidden_cfg/models.py": (
+            "accounts/models.py": (
                 "from django.db import models\n"
                 "class User(models.Model):\n"
                 "    email = models.EmailField()\n"
             ),
-            "hidden_cfg/svc.py": (
+            "accounts/svc.py": (
                 "from loguru import logger as loguru_logger\n"
-                "from hidden_cfg.models import User\n\n"
+                "from accounts.models import User\n\n"
                 "def run_log(user: User) -> None:\n"
                 '    loguru_logger.bind(user_id=user.id).info("bound loguru")\n'
             ),
@@ -111,7 +111,7 @@ def test_loguru_inline_bind_lineage(extract: ExtractFn) -> None:
     )
     assert len(data["log_writes"]) == 1
     assert data["log_writes"][0]["fields"] == [
-        {"name": "user_id", "from": "public.hidden_cfg_user.id"}
+        {"name": "user_id", "from": "public.accounts_user.id"}
     ]
 
 

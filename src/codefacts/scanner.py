@@ -6,7 +6,6 @@ from pathlib import Path
 
 from codefacts.analyzer import FileEntry
 
-# TODO: read .gitignore or an exclude list for non-standard fixture dirs
 SKIP_DIRS = frozenset(
     {
         ".git",

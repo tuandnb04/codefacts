@@ -1,5 +1,3 @@
-"""Raw SQL expression resolution and sqlglot-based table/column extraction."""
-
 import re
 
 from tree_sitter import Node

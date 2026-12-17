@@ -1,5 +1,3 @@
-"""Django and SQLAlchemy ORM model, field, relation, and queryset indexing."""
-
 import re
 from pathlib import Path
 
@@ -397,8 +395,7 @@ def _resolve_django_relations(
 
 
 def _propagate_django_inheritance(index: RepoIndex) -> None:
-    # TODO: handle Django Meta.proxy and multi-table inheritance
-    # Repeat until stable so fields from multi-level abstract bases reach leaf models
+    # Propagates fields from abstract bases only (Meta.proxy and multi-table are not modeled).
     changed = True
     while changed:
         changed = False
@@ -590,6 +587,7 @@ def _index_querysets_and_bindings(
                 if model_info is not None and not model_info.abstract:
                     m_key = (model_info.rel_path, model_info.name)
                     index.class_model_bindings_by_file.setdefault(key, []).append(m_key)
+                    # Propagate `model = X` onto base classes for `self.model.objects`.
                     for base_key in index.iter_class_mro(rel_path, cname)[1:]:
                         index.class_model_bindings_by_file.setdefault(base_key, []).append(m_key)
 

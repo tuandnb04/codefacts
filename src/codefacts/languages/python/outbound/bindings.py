@@ -1,5 +1,3 @@
-"""Scope-level client bindings (HTTP, gRPC, Redis, Kafka, AMQP, SDKs)."""
-
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 

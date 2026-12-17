@@ -50,25 +50,20 @@ def compute_analyzer_version(
 
 
 @dataclass
-class _TableWhitelistCache:
-    key: tuple[str, ...] | None = None
-    exact: set[str] = field(default_factory=set)
-    by_bare: dict[str, list[str]] = field(default_factory=dict)
-    by_norm: dict[str, list[str]] = field(default_factory=dict)
-
-
-@dataclass
 class AnalyzerContext:
     root: Path
     tables: list[str] = field(default_factory=list)
     table_schemas: dict[str, set[str]] = field(default_factory=dict)
-    _table_cache: _TableWhitelistCache = field(
-        default_factory=_TableWhitelistCache, init=False, repr=False, compare=False
-    )
+
+    def __post_init__(self) -> None:
+        self._wl_key: tuple[str, ...] | None = None
+        self._wl_exact: set[str] = set()
+        self._wl_by_bare: dict[str, list[str]] = {}
+        self._wl_by_norm: dict[str, list[str]] = {}
 
     def _ensure_table_cache(self) -> None:
         key = tuple(self.tables)
-        if self._table_cache.key == key:
+        if self._wl_key == key:
             return
         exact: set[str] = set()
         by_bare: dict[str, list[str]] = {}
@@ -78,20 +73,24 @@ class AnalyzerContext:
             bare = tbl.split(".")[-1]
             by_bare.setdefault(bare, []).append(tbl)
             by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
-        self._table_cache.key = key
-        self._table_cache.exact = exact
-        self._table_cache.by_bare = by_bare
-        self._table_cache.by_norm = by_norm
+        self._wl_key = key
+        self._wl_exact = exact
+        self._wl_by_bare = by_bare
+        self._wl_by_norm = by_norm
 
     def resolve_table(self, raw_table: str, *, strict_whitelist: bool = True) -> str | None:
-        """Resolve a table name against --tables whitelist if provided."""
+        """Resolve a table name against the --tables whitelist when provided.
+
+        Falls back to bare-name and underscore-normalized matching when unambiguous,
+        preferring `public.<bare>` if multiple schemas share the same bare name.
+        """
         if not self.tables:
             return raw_table
         self._ensure_table_cache()
-        if raw_table in self._table_cache.exact:
+        if raw_table in self._wl_exact:
             return raw_table
         raw_bare = raw_table.rsplit(".", maxsplit=1)[-1]
-        matches = self._table_cache.by_bare.get(raw_bare, [])
+        matches = self._wl_by_bare.get(raw_bare, [])
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -101,11 +100,11 @@ class AnalyzerContext:
                     if m.startswith(raw_schema + "."):
                         return m
             public_match = f"public.{raw_bare}"
-            if public_match in self._table_cache.exact:
+            if public_match in self._wl_exact:
                 return public_match
             return None if strict_whitelist else raw_table
         raw_norm = raw_bare.replace("_", "")
-        norm_matches = self._table_cache.by_norm.get(raw_norm, [])
+        norm_matches = self._wl_by_norm.get(raw_norm, [])
         if len(norm_matches) == 1:
             return norm_matches[0]
         return None if strict_whitelist else raw_table

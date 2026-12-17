@@ -39,4 +39,4 @@ Manual test scripts (such as `email_client.py` or `client.py` in `microservices-
 
 ## Pending languages
 
-Go and Java analyzers are not implemented yet (planned for M3).
+Go and Java analyzers are not implemented yet.

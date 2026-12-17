@@ -9,14 +9,12 @@ from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregi
 from tests.conftest import ExtractFn
 
 
-def test_http_clients_and_url_expressions(extract: ExtractFn) -> None:
+def test_http_client_sessions_and_base_url(extract: ExtractFn) -> None:
     data = extract(
         {
             "svc/clients.py": """import os
-from urllib.parse import urljoin
 import requests
 import httpx
-import aiohttp
 
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 
@@ -25,50 +23,83 @@ class Settings:
 
 settings = Settings()
 
+def call_all() -> None:
+    s = requests.Session()
+    s.get(f"{settings.PAYMENTS_URL}/v1/charges")
+    with httpx.Client(base_url=API_BASE) as hc:
+        hc.post("/v1/orders")
+"""
+        }
+    )
+    paths = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert paths == {
+        ("GET", "PAYMENTS_URL", "/v1/charges"),
+        ("POST", "API_BASE", "/v1/orders"),
+    }
+
+
+def test_http_url_formatting_variants(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc/clients.py": """import os
+from urllib.parse import urljoin
+import requests
+import aiohttp
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+
+async def call_all() -> None:
+    async with aiohttp.ClientSession() as ac:
+        await ac.delete("{}/{}".format(API_BASE, "items/1"))
+    requests.get("%s/v1/items" % API_BASE)
+    requests.put(urljoin(API_BASE, "/v1/sync"))
+"""
+        }
+    )
+    paths = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert paths == {
+        ("DELETE", "API_BASE", "/items/1"),
+        ("GET", "API_BASE", "/v1/items"),
+        ("PUT", "API_BASE", "/v1/sync"),
+    }
+
+
+def test_http_two_hop_module_wrapper(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc/clients.py": """import os
+import requests
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+
 def _raw_call(method: str, path: str) -> None:
     requests.request(method, f"{API_BASE}{path}")
 
 def api_post(path: str) -> None:
     _raw_call("POST", path)
 
-async def call_all() -> None:
-    s = requests.Session()
-    s.get(f"{settings.PAYMENTS_URL}/v1/charges")
-    with httpx.Client(base_url=API_BASE) as hc:
-        hc.post("/v1/orders")
-    async with aiohttp.ClientSession() as ac:
-        await ac.delete("{}/{}".format(API_BASE, "items/1"))
-    requests.get("%s/v1/items" % API_BASE)
-    requests.put(urljoin(API_BASE, "/v1/sync"))
+def run() -> None:
     api_post("/v1/events")
 """
         }
     )
-    paths = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
-    assert ("GET", "PAYMENTS_URL", "/v1/charges") in paths
-    assert ("POST", "API_BASE", "/v1/orders") in paths
-    assert ("DELETE", "API_BASE", "/items/1") in paths
-    assert ("GET", "API_BASE", "/v1/items") in paths
-    assert ("PUT", "API_BASE", "/v1/sync") in paths
-    assert ("POST", "API_BASE", "/v1/events") in paths
+    assert any(
+        c["function"] == "run"
+        and c["method"] == "POST"
+        and c["base"] == "API_BASE"
+        and c["path"] == "/v1/events"
+        for c in data["outbound_calls"]
+    )
 
 
-def test_class_http_wrapper_and_messaging(extract: ExtractFn) -> None:
+def test_class_http_wrapper_and_async_client(extract: ExtractFn) -> None:
     data = extract(
         {
             "net.py": """import os
 import requests
 import httpx
-import grpc
-import redis
-from kafka import KafkaProducer
-import aio_pika
 
 PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://localhost:8080")
-GRPC_HOST = os.getenv("GRPC_HOST", "localhost:50051")
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
-KAFKA_BROKERS = os.getenv("KAFKA_BROKERS", "localhost:9092")
-AMQP_URL = os.getenv("AMQP_URL", "amqp://localhost")
 
 class PaymentClient:
     def __init__(self) -> None:
@@ -83,19 +114,6 @@ class PaymentClient:
 
 async def fetch_data(client: httpx.AsyncClient) -> None:
     await client.get(f"{PAYMENTS_URL}/v1/data")
-
-async def messaging(ws) -> None:
-    ws.send("not-kafka")
-    r = redis.from_url(REDIS_URL)
-    r.set("k", "v")
-    p = KafkaProducer(bootstrap_servers=KAFKA_BROKERS)
-    p.send("order-events", b"1")
-    conn = await aio_pika.connect_robust(AMQP_URL)
-    await conn.default_exchange.publish(b"msg", routing_key="order.created")
-
-def grpc_inline() -> None:
-    stub = BillingServiceStub(grpc.insecure_channel(GRPC_HOST))
-    stub.CreateInvoice(None)
 """
         }
     )
@@ -112,6 +130,32 @@ def grpc_inline() -> None:
         c["function"] == "fetch_data" and c["base"] == "PAYMENTS_URL" and c["path"] == "/v1/data"
         for c in calls
     )
+
+
+def test_messaging_clients_redis_kafka_amqp(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import redis
+from kafka import KafkaProducer
+import aio_pika
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+KAFKA_BROKERS = os.getenv("KAFKA_BROKERS", "localhost:9092")
+AMQP_URL = os.getenv("AMQP_URL", "amqp://localhost")
+
+async def messaging(ws) -> None:
+    ws.send("not-kafka")
+    r = redis.from_url(REDIS_URL)
+    r.set("k", "v")
+    p = KafkaProducer(bootstrap_servers=KAFKA_BROKERS)
+    p.send("order-events", b"1")
+    conn = await aio_pika.connect_robust(AMQP_URL)
+    await conn.default_exchange.publish(b"msg", routing_key="order.created")
+"""
+        }
+    )
+    calls = data["outbound_calls"]
     assert any(c["protocol"] == "redis" and c["base"] == "REDIS_URL" for c in calls)
     assert any(
         c["protocol"] == "kafka" and c["base"] == "KAFKA_BROKERS" and c["path"] == "order-events"
@@ -119,30 +163,43 @@ def grpc_inline() -> None:
     )
     assert not any(c["protocol"] == "kafka" and c["path"] == "not-kafka" for c in calls)
     assert any(c["protocol"] == "amqp" and c["path"] == "order.created" for c in calls)
-    assert any(
-        c["protocol"] == "grpc"
-        and c["base"] == "GRPC_HOST"
-        and c["path"] == "BillingService/CreateInvoice"
-        for c in calls
-    )
 
 
-def test_grpc_kafka_redis_and_custom_sdk(extract: ExtractFn) -> None:
-    register_sdk_spec(
-        SdkSpec(
-            name="mycustomsdk",
-            imports=("mycustomsdk",),
-            client_classes=("CustomClient",),
-        )
+def test_grpc_inline_channel_stub(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import grpc
+
+GRPC_HOST = os.getenv("GRPC_HOST", "localhost:50051")
+
+def grpc_inline() -> None:
+    stub = BillingServiceStub(grpc.insecure_channel(GRPC_HOST))
+    stub.CreateInvoice(None)
+"""
+        }
     )
-    try:
-        data = extract(
-            {
-                "net/client.py": """import os
+    assert data["outbound_calls"] == [
+        {
+            "file": "net.py",
+            "line": 8,
+            "function": "grpc_inline",
+            "protocol": "grpc",
+            "method": "CALL",
+            "base": "GRPC_HOST",
+            "path": "BillingService/CreateInvoice",
+            "found_by": "rule",
+        }
+    ]
+
+
+def test_grpc_module_channel_and_messaging_literals(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net/client.py": """import os
 import grpc
 import redis
 from kafka import KafkaProducer
-import mycustomsdk
 
 CATALOG_ADDR = os.getenv("CATALOG_ADDR", "localhost:50051")
 channel = grpc.insecure_channel(CATALOG_ADDR)
@@ -154,44 +211,76 @@ def call_all() -> None:
     r.get("session:1")
     p = KafkaProducer(bootstrap_servers="localhost:9092")
     p.send("orders.created", b"1")
+"""
+        }
+    )
+    by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
+    assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
+    assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
+    assert by_proto["redis"]["method"] == "GET"
+    assert by_proto["kafka"]["path"] == "orders.created"
+
+
+def test_custom_sdk_registration(extract: ExtractFn) -> None:
+    register_sdk_spec(
+        SdkSpec(
+            name="mycustomsdk",
+            imports=("mycustomsdk",),
+            client_classes=("CustomClient",),
+        )
+    )
+    try:
+        data = extract(
+            {
+                "net/client.py": """import mycustomsdk
+
+def call_all() -> None:
     c = mycustomsdk.CustomClient()
     c.send_event(id=1)
 """
             }
         )
-        by_proto = {c["protocol"]: c for c in data["outbound_calls"]}
-        assert by_proto["grpc"]["path"] == "ProductCatalogService/ListProducts"
-        assert by_proto["grpc"]["base"] == "CATALOG_ADDR"
-        assert by_proto["redis"]["method"] == "GET"
-        assert by_proto["kafka"]["path"] == "orders.created"
-        assert any(c["path"] == "mycustomsdk/send_event" for c in data["outbound_calls"])
+        assert [c["path"] for c in data["outbound_calls"]] == ["mycustomsdk/send_event"]
     finally:
         unregister_sdk_spec("mycustomsdk")
 
 
-def test_grpc_literal_host_and_chained_http(extract: ExtractFn) -> None:
+def test_grpc_literal_host_empty_base(extract: ExtractFn) -> None:
     data = extract(
         {
             "svc/client.py": """import grpc
-import requests
-from google.cloud import secretmanager_v1
 
 ch = grpc.insecure_channel("localhost:50051")
 stub = PingServiceStub(ch)
-sm = secretmanager_v1.SecretManagerServiceClient()
 
 def run() -> None:
     stub.Ping(None)
-    requests.get("https://example.com/jwks").json()["keys"]
-    sm.access_secret_version(request={"name": "x"})
 """
         }
     )
     grpc_calls = [c for c in data["outbound_calls"] if c["protocol"] == "grpc"]
     assert len(grpc_calls) == 1
     assert grpc_calls[0]["base"] == ""
-    assert any(c["path"] == "https://example.com/jwks" for c in data["outbound_calls"])
-    assert any("access_secret_version" in c["path"] for c in data["outbound_calls"])
+    assert grpc_calls[0]["path"] == "PingService/Ping"
+
+
+def test_chained_http_call_and_secretmanager_sdk(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc/client.py": """import requests
+from google.cloud import secretmanager_v1
+
+sm = secretmanager_v1.SecretManagerServiceClient()
+
+def run() -> None:
+    requests.get("https://example.com/jwks").json()["keys"]
+    sm.access_secret_version(request={"name": "x"})
+"""
+        }
+    )
+    paths = [c["path"] for c in data["outbound_calls"]]
+    assert "https://example.com/jwks" in paths
+    assert any("access_secret_version" in p for p in paths)
 
 
 def test_sdk_tuple_factory_unpacking(extract: ExtractFn) -> None:

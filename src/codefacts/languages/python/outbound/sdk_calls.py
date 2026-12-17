@@ -1,5 +1,3 @@
-"""SDK client calls, module-style SDKs, and method-dispatch wrapper extraction."""
-
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (

@@ -14,50 +14,45 @@ def test_django_orm_whitelist(extract: ExtractFn) -> None:
             "shop/apps.py": "name = 'shop'\n",
             "shop/models.py": """from django.db import models
 
-class CustomerEvent(models.Model):
+class AccountEvent(models.Model):
     user = models.ForeignKey("User", on_delete=models.CASCADE)
     is_active = models.BooleanField(default=True)
 
-class CustomCheckout(models.Model):
+class CartSession(models.Model):
     token = models.UUIDField(primary_key=True)
     email = models.EmailField()
 """,
-            "shop/views.py": """from shop.models import CustomerEvent, CustomCheckout
+            "shop/views.py": """from shop.models import AccountEvent, CartSession
 
-def run(checkout: CustomCheckout, dyn_model) -> None:
-    CustomerEvent.objects.using("replica").filter(user=1, is_active=True).update(is_active=False)
-    CustomCheckout.objects.filter(pk__in=["a", "b"]).first()
+def run(checkout: CartSession, dyn_model) -> None:
+    AccountEvent.objects.using("replica").filter(user=1, is_active=True).update(is_active=False)
+    CartSession.objects.filter(pk__in=["a", "b"]).first()
     checkout.save()
     dyn_model.objects.filter(id=1)
 """,
         },
-        tables=["public.shop_customerevent", "public.shop_customcheckout"],
+        tables=["public.shop_accountevent", "public.shop_cartsession"],
     )
 
     dbs = data["db_accesses"]
-    assert {d["table"] for d in dbs} == {"public.shop_customerevent", "public.shop_customcheckout"}
-    ce_update = [d for d in dbs if d["table"] == "public.shop_customerevent"][0]
-    assert ce_update["op"] == "write"
-    assert "user_id" in ce_update["filter_columns"]
-    assert "is_active = True" in ce_update["conditions"]
+    assert {d["table"] for d in dbs} == {"public.shop_accountevent", "public.shop_cartsession"}
+    ae_update = [d for d in dbs if d["table"] == "public.shop_accountevent"][0]
+    assert ae_update["op"] == "write"
+    assert "user_id" in ae_update["filter_columns"]
+    assert "is_active = True" in ae_update["conditions"]
 
-    cc_read = [d for d in dbs if d["table"] == "public.shop_customcheckout" and d["op"] == "read"][
-        0
-    ]
-    assert cc_read["filter_columns"] == ["token"]
+    cs_read = [d for d in dbs if d["table"] == "public.shop_cartsession" and d["op"] == "read"][0]
+    assert cs_read["filter_columns"] == ["token"]
     assert any(u["kind"] == "db_access" for u in data["unresolved"])
 
 
-def test_django_in_bulk_and_through(extract: ExtractFn) -> None:
+def test_django_in_bulk_dict_ignored(extract: ExtractFn) -> None:
     data = extract(
         {
             "shop/models.py": """from django.db import models
 
-class GiftCard(models.Model):
-    code = models.CharField(max_length=20)
-
 class Order(models.Model):
-    gift_cards = models.ManyToManyField(GiftCard)
+    status = models.CharField(max_length=20)
 """,
             "shop/views.py": """from shop.models import Order
 
@@ -66,23 +61,41 @@ def run(keys: list[int], order: dict) -> None:
     _ = orders.get(1)
     _ = list(orders.values())
     _ = order.get("notes")
-    qs = Order.gift_cards.through.objects.all()
+""",
+        }
+    )
+    dbs = [d for d in data["db_accesses"] if d["table"] == "public.shop_order"]
+    assert len(dbs) == 1
+    assert dbs[0]["op"] == "read"
+
+
+def test_django_m2m_through_delete(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "shop/models.py": """from django.db import models
+
+class Coupon(models.Model):
+    code = models.CharField(max_length=20)
+
+class Order(models.Model):
+    coupons = models.ManyToManyField(Coupon)
+""",
+            "shop/views.py": """from shop.models import Order
+
+def run() -> None:
+    qs = Order.coupons.through.objects.all()
     qs.delete()
 """,
         }
     )
     dbs = data["db_accesses"]
-    tables = [d["table"] for d in dbs]
-    assert "public.shop_order" in tables
-    assert "public.shop_order_gift_cards" in tables
-    assert len([d for d in dbs if d["table"] == "public.shop_order"]) == 1
+    assert any(d["table"] == "public.shop_order_coupons" and d["op"] == "write" for d in dbs)
 
 
-def test_django_save_and_qs_factory(extract: ExtractFn) -> None:
+def test_django_instance_save_and_refresh(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": """from django.db import models
-from django.db.models import QuerySet
 
 class Order(models.Model):
     status = models.CharField(max_length=20)
@@ -90,6 +103,22 @@ class Order(models.Model):
     def mark_paid(self) -> None:
         self.save()
         self.refresh_from_db()
+"""
+        }
+    )
+    dbs = data["db_accesses"]
+    assert any(d["table"] == "public.app_order" and d["op"] == "write" for d in dbs)
+    assert any(d["table"] == "public.app_order" and d["op"] == "read" for d in dbs)
+
+
+def test_django_queryset_factory_function(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+from django.db.models import QuerySet
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
 
 def active_orders() -> QuerySet[Order]:
     return Order.objects.filter(status="active")
@@ -100,7 +129,6 @@ def run() -> None:
         }
     )
     dbs = data["db_accesses"]
-    assert any(d["table"] == "public.app_order" and d["op"] == "write" for d in dbs)
     assert any(
         d["table"] == "public.app_order" and d["op"] == "read" and d["filter_columns"] == ["status"]
         for d in dbs
@@ -109,27 +137,27 @@ def run() -> None:
 
 _ABSTRACT_HIERARCHY = """from django.db import models
 
-class SortableModel(models.Model):
+class OrderedModel(models.Model):
     sort_order = models.IntegerField(null=True)
     class Meta:
         abstract = True
-    def get_ordering_queryset(self):
+    def get_base_queryset(self):
         raise NotImplementedError()
     def delete(self):
-        qs = self.get_ordering_queryset()
+        qs = self.get_base_queryset()
         qs.filter(sort_order__gt=self.sort_order).update(sort_order=0)
 
 class Tag(models.Model):
     name = models.CharField(max_length=20)
 
-class Alpha(SortableModel):
+class Alpha(OrderedModel):
     tags = models.ManyToManyField(Tag)
     status = models.CharField(max_length=20)
-    def get_ordering_queryset(self):
+    def get_base_queryset(self):
         return Alpha.objects.all()
 
-class Beta(SortableModel):
-    def get_ordering_queryset(self):
+class Beta(OrderedModel):
+    def get_base_queryset(self):
         return Beta.objects.all()
 """
 
@@ -137,8 +165,8 @@ class Beta(SortableModel):
 def test_django_abstract_model_not_emitted(extract: ExtractFn) -> None:
     data = extract(
         {
-            "audit_db/models.py": _ABSTRACT_HIERARCHY,
-            "audit_db/ops.py": """from audit_db.models import Alpha
+            "inventory/models.py": _ABSTRACT_HIERARCHY,
+            "inventory/ops.py": """from inventory.models import Alpha
 
 def run(alpha: Alpha) -> None:
     Alpha(status="new").save()
@@ -147,9 +175,9 @@ def run(alpha: Alpha) -> None:
         }
     )
     dbs = data["db_accesses"]
-    assert any(d["table"] == "public.audit_db_alpha" and d["op"] == "write" for d in dbs)
+    assert any(d["table"] == "public.inventory_alpha" and d["op"] == "write" for d in dbs)
     assert not any(
-        d["function"] == "SortableModel.delete" and d["table"] == "public.audit_db_beta"
+        d["function"] == "OrderedModel.delete" and d["table"] == "public.inventory_beta"
         for d in dbs
     )
 
@@ -157,8 +185,8 @@ def run(alpha: Alpha) -> None:
 def test_django_annotated_alias_excluded_from_filters(extract: ExtractFn) -> None:
     data = extract(
         {
-            "audit_db/models.py": _ABSTRACT_HIERARCHY,
-            "audit_db/ops.py": """from audit_db.models import Alpha
+            "inventory/models.py": _ABSTRACT_HIERARCHY,
+            "inventory/ops.py": """from inventory.models import Alpha
 
 def run() -> None:
     Alpha.objects.annotate(computed=1).filter(computed__isnull=True, status="ok").first()
@@ -168,33 +196,45 @@ def run() -> None:
     alpha_reads = [
         d
         for d in data["db_accesses"]
-        if d["table"] == "public.audit_db_alpha" and "status" in d["filter_columns"]
+        if d["table"] == "public.inventory_alpha" and "status" in d["filter_columns"]
     ]
     assert alpha_reads and "computed" not in alpha_reads[0]["filter_columns"]
 
 
-def test_django_m2m_add_and_dynamic_raw_sql(extract: ExtractFn) -> None:
+def test_django_m2m_add_writes_join_table(extract: ExtractFn) -> None:
     data = extract(
         {
-            "audit_db/models.py": _ABSTRACT_HIERARCHY,
-            "audit_db/ops.py": """from audit_db.models import Alpha, Tag
+            "inventory/models.py": _ABSTRACT_HIERARCHY,
+            "inventory/ops.py": """from inventory.models import Alpha, Tag
 
-def run(dyn_sql: str, alpha: Alpha, tag: Tag) -> None:
-    Alpha.objects.raw(dyn_sql)
+def run(alpha: Alpha, tag: Tag) -> None:
     alpha.tags.add(tag)
 """,
         }
     )
     dbs = data["db_accesses"]
-    assert any(d["table"] == "public.audit_db_alpha_tags" and d["op"] == "write" for d in dbs)
-    assert not any(d["table"] == "public.audit_db_tag" for d in dbs)
+    assert any(d["table"] == "public.inventory_alpha_tags" and d["op"] == "write" for d in dbs)
+    assert not any(d["table"] == "public.inventory_tag" for d in dbs)
+
+
+def test_django_dynamic_raw_sql_unresolved(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "inventory/models.py": _ABSTRACT_HIERARCHY,
+            "inventory/ops.py": """from inventory.models import Alpha
+
+def run(dyn_sql: str) -> None:
+    Alpha.objects.raw(dyn_sql)
+""",
+        }
+    )
     assert any(u["kind"] == "db_access" for u in data["unresolved"])
 
 
 def test_django_class_model_binding(extract: ExtractFn) -> None:
     data = extract(
         {
-            "hidden_db/models.py": """from django.db import models
+            "loaders/models.py": """from django.db import models
 
 class SomeModel(models.Model):
     code = models.CharField(max_length=20)
@@ -210,7 +250,7 @@ class ChildLoader(BaseLoader):
         }
     )
     assert any(
-        d["table"] == "public.hidden_db_somemodel" and d["filter_columns"] == ["code"]
+        d["table"] == "public.loaders_somemodel" and d["filter_columns"] == ["code"]
         for d in data["db_accesses"]
     )
 
@@ -269,10 +309,7 @@ def find_item(db_session: Session) -> None:
     assert tag_q["filter_columns"] == ["label"]
 
 
-def test_sqlalchemy_v2_statements(extract: ExtractFn) -> None:
-    data = extract(
-        {
-            "sa2/models.py": """class User(Base):
+_SA2_MODELS = """class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
     email = Column(String)
@@ -283,23 +320,23 @@ class Order(Base):
     user_id = Column(Integer, ForeignKey("users.id"))
     status = Column(String)
     user = relationship("User")
-""",
-            "sa2/repo.py": """from sqlalchemy import select, update, delete, insert
-from sqlalchemy.orm import Session
-from sa2.models import Order, User
+"""
 
-def run_v2(session: Session, dyn_sql: str, unknown_cls) -> None:
+
+def test_sqlalchemy_v2_select_join_and_reassignment(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa2/models.py": _SA2_MODELS,
+            "sa2/repo.py": """from sqlalchemy import select
+from sqlalchemy.orm import Session
+from sa2.models import Order
+
+def run_v2(session: Session) -> None:
     stmt = select(Order).join(Order.user).where(Order.status == "paid")
     session.scalars(stmt)
     stmt2 = select(Order)
     stmt2 = stmt2.where(Order.status == "active")
     session.execute(stmt2)
-    session.execute(update(Order).where(Order.id == 1).values(status="done"))
-    session.execute(delete(Order).where(Order.id == 2))
-    session.execute(insert(User).values(email="a@b.com"))
-    session.bulk_save_objects([User(email="x@y.com")])
-    session.execute(dyn_sql)
-    session.query(unknown_cls).all()
 """,
         }
     )
@@ -312,10 +349,42 @@ def run_v2(session: Session, dyn_sql: str, unknown_cls) -> None:
     ]
     assert len(sa_active) == 1
     assert sa_active[0]["filter_columns"] == ["status"]
+
+
+def test_sqlalchemy_v2_writes_and_bulk(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa2/models.py": _SA2_MODELS,
+            "sa2/repo.py": """from sqlalchemy import update, delete, insert
+from sqlalchemy.orm import Session
+from sa2.models import Order, User
+
+def run_v2(session: Session) -> None:
+    session.execute(update(Order).where(Order.id == 1).values(status="done"))
+    session.execute(delete(Order).where(Order.id == 2))
+    session.execute(insert(User).values(email="a@b.com"))
+    session.bulk_save_objects([User(email="x@y.com")])
+""",
+        }
+    )
+    dbs = data["db_accesses"]
     assert any(
         d["table"] == "orders" and d["op"] == "write" and "id" in d["filter_columns"] for d in dbs
     )
     assert any(d["table"] == "users" and d["op"] == "write" for d in dbs)
+
+
+def test_sqlalchemy_dynamic_sql_and_unknown_model_unresolved(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa2/repo.py": """from sqlalchemy.orm import Session
+
+def run_v2(session: Session, dyn_sql: str, unknown_cls) -> None:
+    session.execute(dyn_sql)
+    session.query(unknown_cls).all()
+""",
+        }
+    )
     assert len([u for u in data["unresolved"] if u["kind"] == "db_access"]) >= 2
 
 
@@ -377,40 +446,41 @@ def run_core(session: Session) -> None:
     assert any(d["table"] == "audit_logs" and d["op"] == "write" for d in dbs)
 
 
-def test_raw_sql_joins_cte_and_builder(extract: ExtractFn) -> None:
+def test_raw_sql_builder_and_fstring(extract: ExtractFn) -> None:
     data = extract(
         {
-            "ops.py": """import asyncpg
-
-TBL = "accounts"
+            "ops.py": """TBL = "accounts"
 
 def build_query() -> str:
     q = "SELECT i.id FROM invoices i "
     q += "WHERE i.status = 'paid'"
     return q
 
-async def run(cursor, conn, uid: int) -> None:
+def run(cursor, uid: int) -> None:
     cursor.execute(build_query())
+    cursor.execute(f"SELECT id FROM {TBL} WHERE id = {uid}")
+"""
+        }
+    )
+    dbs = data["db_accesses"]
+    assert all("__param__" not in c for d in dbs for c in d["conditions"])
+    assert any(d["table"] == "invoices" and "status = 'paid'" in d["conditions"] for d in dbs)
+    assert any(d["table"] == "accounts" and d["filter_columns"] == ["id"] for d in dbs)
+
+
+def test_raw_sql_joins_and_using(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """def run(cursor, conn) -> None:
     cursor.execute(
         "SELECT o.id FROM orders o JOIN users u ON o.user_id = u.id "
         "WHERE o.status = 'open' AND u.email = 'a@b.com'"
     )
-    cursor.execute(f"SELECT id FROM {TBL} WHERE id = {uid}")
-    cursor.execute(
-        "WITH recent AS (SELECT id FROM accounts WHERE status = 'open') "
-        "SELECT id FROM recent WHERE id = 1"
-    )
-    await conn.fetch("SELECT id FROM accounts WHERE status = $1", "open")
-    with conn.cursor() as c:
-        c.execute("SELECT id FROM users WHERE 'active' = status")
     conn.execute("SELECT u.id FROM users u JOIN audit_logs a USING (id)")
 """
         }
     )
     dbs = data["db_accesses"]
-
-    assert all("__param__" not in c for d in dbs for c in d["conditions"])
-    assert any(d["table"] == "invoices" and "status = 'paid'" in d["conditions"] for d in dbs)
     sql_orders = [
         d
         for d in dbs
@@ -421,11 +491,30 @@ async def run(cursor, conn, uid: int) -> None:
     sql_users = [d for d in dbs if d["table"] == "users" and "email" in d["filter_columns"]]
     assert sql_orders and "email" not in sql_orders[0]["filter_columns"]
     assert sql_users and "status" not in sql_users[0]["filter_columns"]
+    assert any(d["table"] == "users" and d["join_columns"] == ["id"] for d in dbs)
+    assert any(d["table"] == "audit_logs" and d["join_columns"] == ["id"] for d in dbs)
+
+
+def test_raw_sql_cte_postgres_params_and_reversed_eq(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """import asyncpg
+
+async def run(cursor, conn) -> None:
+    cursor.execute(
+        "WITH recent AS (SELECT id FROM accounts WHERE status = 'open') "
+        "SELECT id FROM recent WHERE id = 1"
+    )
+    await conn.fetch("SELECT id FROM accounts WHERE status = $1", "open")
+    with conn.cursor() as c:
+        c.execute("SELECT id FROM users WHERE 'active' = status")
+"""
+        }
+    )
+    dbs = data["db_accesses"]
     assert any(d["table"] == "accounts" and "status = 'open'" in d["conditions"] for d in dbs)
     assert any(d["table"] == "accounts" and d["filter_columns"] == ["status"] for d in dbs)
     assert any(d["table"] == "users" and d["conditions"] == ["status = 'active'"] for d in dbs)
-    assert any(d["table"] == "users" and d["join_columns"] == ["id"] for d in dbs)
-    assert any(d["table"] == "audit_logs" and d["join_columns"] == ["id"] for d in dbs)
 
 
 def test_sqlalchemy_cyclic_bulk_assignment(extract: ExtractFn) -> None:

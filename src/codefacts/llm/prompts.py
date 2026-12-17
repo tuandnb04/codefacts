@@ -1,5 +1,3 @@
-"""Prompt templates and prompt_blob loader for optional LLM resolution."""
-
 from pathlib import Path
 
 SYSTEM_PROMPT = (

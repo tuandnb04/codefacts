@@ -358,6 +358,8 @@ def _dispatch_chain_call(
     root_text = node_text(root, file_ctx.src)
     last_attr, _, last_pos, last_kw = steps[-1]
 
+    # Precedence: gRPC -> SDK vars -> module SDKs -> class wrappers -> HTTP -> messaging,
+    # avoiding double-counting SDKs built on top of HTTP libraries.
     if len(steps) == 1 and root_text in site.bindings.grpc_stubs:
         svc, base_addr = site.bindings.grpc_stubs[root_text]
         file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{last_attr}")

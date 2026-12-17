@@ -1,4 +1,4 @@
-"""Python log_writes and log_formats extractor."""
+"""Extract structured log writes and log format strings from Python ASTs."""
 
 from collections import ChainMap
 
@@ -38,462 +38,407 @@ _LOGGER_PARAM_TYPES = frozenset({"Logger", "BoundLogger", "FilteringBoundLogger"
 _STDLIB_LOG_KWARGS = frozenset({"extra", "exc_info", "stack_info", "stacklevel", "msg", "args"})
 
 
-class _LogExtractor:
-    def __init__(
-        self,
-        rel_path: str,
-        tree: Tree,
-        src: bytes,
-        index: RepoIndex,
-        *,
-        imap: ImportMap | None = None,
-        scopes: ScopeCache | None = None,
-    ) -> None:
-        self.rel_path = rel_path
-        self.tree = tree
-        self.src = src
-        self.index = index
-        self.imap: ImportMap = imap or index.imports_by_file.get(rel_path) or ImportMap()
-        self.consts: ChainMap[str, str] = index.resolve_consts_for_file(rel_path, self.imap)
-        self.scopes = scopes if scopes is not None else ScopeCache(tree, src, self.consts)
-        self.has_log_ctx = self._has_logging_context()
-        self.log_writes: list[LogWrite] = []
-        self.log_formats: list[LogFormat] = []
-        self.unresolved: list[UnresolvedItem] = []
-
-    def run(self) -> tuple[list[LogWrite], list[LogFormat], list[UnresolvedItem]]:
-        self._extract_dict_config_formats()
-
-        for node in walk(self.tree.root_node):
-            if node.type != "call":
-                continue
-            line = node.start_point[0] + 1
-            func_node = node.child_by_field_name("function")
-            func_text = node_text(func_node, self.src)
-
-            if self._extract_formatter_call(node, func_text, line):
-                continue
-
-            if func_node is None or func_node.type != "attribute":
-                continue
-            attr = field_text(func_node, "attribute", self.src)
-            if attr not in _LOG_LEVELS:
-                continue
-            obj_node = func_node.child_by_field_name("object")
-            obj_text = node_text(obj_node, self.src)
-            scope = self.scopes.get(node)
-            pos_args, kw_args = call_args(node)
-            if obj_node is not None and obj_node.type == "call":
-                is_bound_logger, bound_fields = self._extract_inline_bind_fields(obj_node, scope)
-            else:
-                is_bound_logger, bound_fields = self._get_bound_log_fields(obj_text, scope)
-            if not self._is_logger_receiver(obj_text, is_bound_logger, scope):
-                continue
-
-            fields: list[LogField] = list(bound_fields)
-            has_dynamic_extra = (
-                self._collect_extra_fields(kw_args["extra"], node, scope, fields)
-                if "extra" in kw_args
-                else False
-            )
-            has_dynamic_json = (
-                self._collect_json_dump_fields(pos_args, node, scope, fields)
-                if not fields
-                else False
-            )
-
-            # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs
-            for kw_name, kw_val in kw_args.items():
-                if kw_name not in _STDLIB_LOG_KWARGS:
-                    lineage = self._resolve_value_lineage(kw_val, scope)
-                    fields.append(LogField(name=kw_name, from_=lineage))
-            if fields:
-                func_name = enclosing_function(node, self.src)
-                self.log_writes.append(
-                    LogWrite(file=self.rel_path, line=line, function=func_name, fields=fields)
-                )
-            elif has_dynamic_extra:
-                self.unresolved.append(
-                    UnresolvedItem(
-                        file=self.rel_path,
-                        line=line,
-                        kind="log_write",
-                        reason="Dynamic log extra argument could not be resolved statically",
-                    )
-                )
-            elif has_dynamic_json:
-                self.unresolved.append(
-                    UnresolvedItem(
-                        file=self.rel_path,
-                        line=line,
-                        kind="log_write",
-                        reason="Dynamic json.dumps log payload could not be resolved statically",
-                    )
-                )
-
-        return self.log_writes, self.log_formats, self.unresolved
-
-    def _has_logging_context(self) -> bool:
-        if self.imap.has_any_package(LOGGER_IMPORT_MODULES):
-            return True
-        if self.index.logger_vars_by_file.get(self.rel_path):
-            return True
-        if self.index.logger_factories_by_file:
-            for local_name in self.imap.symbols:
-                if (
-                    self.index.resolve_in_keys(
-                        self.rel_path, local_name, self.index.logger_factories_by_file, self.imap
-                    )
-                    is not None
-                ):
-                    return True
-        return False
-
-    def _resolve_model_for_hint(
-        self, obj_hint: str, scope: FunctionScope
-    ) -> tuple[DjangoModelInfo | None, SqlAlchemyModelInfo | None]:
-        model_name = scope.param_types.get(obj_hint, "")
-        if model_name:
-            dj = self.index.resolve_django_model(model_name, self.rel_path, self.imap)
-            if dj is not None:
-                return dj, None
-            sa = self.index.resolve_sa_model(model_name, self.rel_path, self.imap)
-            if sa is not None:
-                return None, sa
-
-        dj_guess = self.index.guess_django_model(obj_hint, self.rel_path, self.imap)
-        if dj_guess is not None:
-            return dj_guess, None
-        sa_guess = self.index.guess_sa_model(obj_hint, self.rel_path, self.imap)
-        if sa_guess is not None:
-            return None, sa_guess
-        return None, None
-
-    def _resolve_column_lineage(self, obj_hint: str, attr_name: str, scope: FunctionScope) -> str:
-        """Resolve `obj.attr` to `schema.table.column` if obj maps to a known ORM model."""
-        if not obj_hint or not attr_name:
-            return ""
-        django_model, sa_model = self._resolve_model_for_hint(obj_hint, scope)
-        if django_model is not None and not django_model.abstract:
-            column = (
-                django_model.pk_column
-                if attr_name == "pk"
-                else django_model.fk_columns.get(attr_name, attr_name)
-            )
+def _has_logging_context(rel_path: str, imap: ImportMap, index: RepoIndex) -> bool:
+    if imap.has_any_package(LOGGER_IMPORT_MODULES):
+        return True
+    if index.logger_vars_by_file.get(rel_path):
+        return True
+    if index.logger_factories_by_file:
+        for local_name in imap.symbols:
             if (
-                column in django_model.fields
-                or column == django_model.pk_column
-                or attr_name in django_model.fields
+                index.resolve_in_keys(rel_path, local_name, index.logger_factories_by_file, imap)
+                is not None
             ):
-                return f"{django_model.table}.{column}"
-        elif sa_model is not None:
-            if attr_name in sa_model.columns or attr_name == sa_model.pk_column:
-                return f"{sa_model.table}.{attr_name}"
+                return True
+    return False
+
+
+def _resolve_model_for_hint(
+    obj_hint: str,
+    rel_path: str,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> tuple[DjangoModelInfo | None, SqlAlchemyModelInfo | None]:
+    model_name = scope.param_types.get(obj_hint, "")
+    if model_name:
+        dj = index.resolve_django_model(model_name, rel_path, imap)
+        if dj is not None:
+            return dj, None
+        sa = index.resolve_sa_model(model_name, rel_path, imap)
+        if sa is not None:
+            return None, sa
+
+    dj_guess = index.guess_django_model(obj_hint, rel_path, imap)
+    if dj_guess is not None:
+        return dj_guess, None
+    sa_guess = index.guess_sa_model(obj_hint, rel_path, imap)
+    if sa_guess is not None:
+        return None, sa_guess
+    return None, None
+
+
+def _resolve_column_lineage(
+    obj_hint: str,
+    attr_name: str,
+    rel_path: str,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> str:
+    if not obj_hint or not attr_name:
         return ""
-
-    def _resolve_attr_node_lineage(self, attr_node: Node, scope: FunctionScope) -> str:
-        obj_hint = field_text(attr_node, "object", self.src).split(".")[-1]
-        attr_name = field_text(attr_node, "attribute", self.src)
-        return self._resolve_column_lineage(obj_hint, attr_name, scope)
-
-    def _resolve_value_lineage(self, value_node: Node, scope: FunctionScope) -> str:
-        if value_node.type == "attribute":
-            return self._resolve_attr_node_lineage(value_node, scope)
-        if value_node.type == "identifier":
-            var_name = node_text(value_node, self.src)
-            for rhs in reversed(scope.var_exprs.get(var_name, [])):
-                if rhs.type == "attribute":
-                    lineage = self._resolve_attr_node_lineage(rhs, scope)
-                    if lineage:
-                        return lineage
-        return ""
-
-    def _is_logger_receiver(
-        self, obj_text: str, is_bound_logger: bool, scope: FunctionScope
-    ) -> bool:
-        if is_bound_logger:
-            return True
-        if obj_text == "logging":
-            return self.imap.has_package("logging")
-        if obj_text in self.index.logger_vars_by_file.get(self.rel_path, ()):
-            return True
-        base_ident = obj_text.split(".")[0]
-        mod, _orig = self.imap.symbols.get(base_ident, ("", ""))
-        if any(mod == m or mod.startswith(m + ".") for m in LOGGER_IMPORT_MODULES):
-            return True
-        if scope.param_types.get(base_ident, "") in _LOGGER_PARAM_TYPES:
-            return True
-        for rhs in scope.var_exprs.get(obj_text, []):
-            if rhs.type == "call":
-                callee_ref = callee_text(rhs, self.src)
-                callee_short = callee_ref.split(".")[-1]
-                if callee_short in LOGGER_FACTORY_NAMES:
-                    return True
-                if (
-                    self.index.logger_factories_by_file
-                    and self.index.resolve_in_keys(
-                        self.rel_path, callee_ref, self.index.logger_factories_by_file, self.imap
-                    )
-                    is not None
-                ):
-                    return True
-        if obj_text in ("logger", "slog", "loguru", "self.logger", "self.log"):
-            return True
-        if not self.has_log_ctx:
-            return False
-        # Match whole tokens so "catalog" or "dialog" does not match "log"
-        tokens = ident_tokens(obj_text)
-        return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
-
-    def _extract_bind_call(
-        self, call_node: Node, scope: FunctionScope
-    ) -> tuple[Node | None, list[LogField]] | None:
-        if call_node.type != "call" or not self.has_log_ctx:
-            return None
-        callee = call_node.child_by_field_name("function")
-        if (
-            callee is None
-            or callee.type != "attribute"
-            or field_text(callee, "attribute", self.src) != "bind"
-        ):
-            return None
-        _, bind_kwargs = call_args(call_node)
-        fields = [
-            LogField(name=field_name, from_=self._resolve_value_lineage(field_value, scope))
-            for field_name, field_value in bind_kwargs.items()
-        ]
-        return callee.child_by_field_name("object"), fields
-
-    def _get_bound_log_fields(
-        self, obj_text: str, scope: FunctionScope
-    ) -> tuple[bool, list[LogField]]:
-        bound_fields: list[LogField] = []
-        is_bound = False
-        for rhs in scope.var_exprs.get(obj_text, []):
-            extracted = self._extract_bind_call(rhs, scope)
-            if extracted is not None:
-                is_bound = True
-                bound_fields.extend(extracted[1])
-        return is_bound, bound_fields
-
-    def _extract_inline_bind_fields(
-        self, obj_node: Node | None, scope: FunctionScope
-    ) -> tuple[bool, list[LogField]]:
-        bound_fields: list[LogField] = []
-        is_bound = False
-        cur = obj_node
-        while cur is not None:
-            extracted = self._extract_bind_call(cur, scope)
-            if extracted is None:
-                break
-            is_bound = True
-            next_obj, fields = extracted
-            bound_fields.extend(fields)
-            cur = next_obj
-        if cur is not None:
-            var_bound, var_fields = self._get_bound_log_fields(node_text(cur, self.src), scope)
-            is_bound = is_bound or var_bound
-            bound_fields = var_fields + bound_fields
-        return is_bound, bound_fields
-
-    def _extract_dict_fields(
-        self,
-        dict_node: Node,
-        scope: FunctionScope,
-        *,
-        splat_vars: list[str] | None = None,
-    ) -> list[LogField]:
-        fields: list[LogField] = []
-        for full_key, value_node in iter_dict_literal_entries(
-            dict_node, self.src, splat_vars=splat_vars
-        ):
-            if value_node.type in ("attribute", "identifier"):
-                lineage = self._resolve_value_lineage(value_node, scope)
-                fields.append(LogField(name=full_key, from_=lineage))
-            else:
-                fields.append(LogField(name=full_key))
-        return fields
-
-    def _extract_dict_config_formats(self) -> None:
-        for node in walk(self.tree.root_node):
-            if node.type != "pair":
-                continue
-            key = quoted_field_text(node, "key", self.src)
-            value_node = node.child_by_field_name("value")
-            if key != "formatters" or value_node is None or value_node.type != "dictionary":
-                continue
-            for formatter_pair in value_node.named_children:
-                if formatter_pair.type != "pair":
-                    continue
-                formatter_dict = formatter_pair.child_by_field_name("value")
-                if formatter_dict is None or formatter_dict.type != "dictionary":
-                    continue
-                for sub_pair in formatter_dict.named_children:
-                    if sub_pair.type != "pair":
-                        continue
-                    sub_key = quoted_field_text(sub_pair, "key", self.src)
-                    sub_value = sub_pair.child_by_field_name("value")
-                    if sub_key == "format" and sub_value is not None:
-                        fmt_str = eval_string_expr(sub_value, self.src, self.consts)
-                        if fmt_str:
-                            self.log_formats.append(
-                                LogFormat(
-                                    file=self.rel_path,
-                                    line=sub_pair.start_point[0] + 1,
-                                    format=fmt_str,
-                                )
-                            )
-
-    def _extract_extra_var_fields(
-        self,
-        var_name: str,
-        node: Node,
-        scope: FunctionScope,
-        fields: list[LogField],
-    ) -> None:
-        for rhs in scope.var_exprs.get(var_name, []):
-            if rhs.type == "dictionary":
-                fields.extend(self._extract_dict_fields(rhs, scope))
-            elif rhs.type == "call":
-                helper_ref = callee_text(rhs, self.src)
-                helper_hit = self.index.resolve_from_map(
-                    self.rel_path, helper_ref, self.index.log_helpers_by_file, self.imap
-                )
-                if helper_hit is not None:
-                    self._append_template_fields(helper_hit[1], scope, fields)
-        scope_node = enclosing_scope_node(node) or self.tree.root_node
-        for sub_node in walk(scope_node):
-            if sub_node.type == "assignment":
-                left_node = sub_node.child_by_field_name("left")
-                if left_node is not None and left_node.type == "subscript":
-                    sub_val = field_text(left_node, "value", self.src)
-                    subscript_node = left_node.child_by_field_name("subscript")
-                    if (
-                        sub_val == var_name
-                        and subscript_node is not None
-                        and subscript_node.type == "string"
-                    ):
-                        key_name = quoted_text(subscript_node, self.src)
-                        if key_name and not any(f.name == key_name for f in fields):
-                            fields.append(LogField(name=key_name))
-
-    def _is_log_formatter_call(self, func_text: str) -> bool:
-        if func_text == "logging.Formatter" and self.imap.has_package("logging"):
-            return True
-        if (
-            func_text == "Formatter"
-            and self.imap.symbols.get("Formatter", ("", ""))[0] == "logging"
-        ):
-            return True
-        if func_text.split(".")[-1] in self.index.formatter_classes_by_file.get(self.rel_path, ()):
-            return True
-        target = self.index.resolve_dotted_target(
-            self.rel_path,
-            func_text,
-            self.imap,
-            predicate=lambda f, s: s in self.index.formatter_classes_by_file.get(f, ()),
+    django_model, sa_model = _resolve_model_for_hint(obj_hint, rel_path, scope, imap, index)
+    if django_model is not None and not django_model.abstract:
+        column = (
+            django_model.pk_column
+            if attr_name == "pk"
+            else django_model.fk_columns.get(attr_name, attr_name)
         )
-        return target is not None
+        if (
+            column in django_model.fields
+            or column == django_model.pk_column
+            or attr_name in django_model.fields
+        ):
+            return f"{django_model.table}.{column}"
+    elif sa_model is not None:
+        if attr_name in sa_model.columns or attr_name == sa_model.pk_column:
+            return f"{sa_model.table}.{attr_name}"
+    return ""
 
-    def _record_formatter_node(self, fmt_node: Node | None, node: Node, line: int) -> None:
-        if fmt_node is None:
-            return
-        scope = self.scopes.get(node)
-        fmt_str = eval_string_expr(fmt_node, self.src, ChainMap(scope.var_strings, self.consts))
-        if fmt_str:
-            self.log_formats.append(LogFormat(file=self.rel_path, line=line, format=fmt_str))
 
-    def _extract_formatter_call(self, node: Node, func_text: str, line: int) -> bool:
-        if self._is_log_formatter_call(func_text):
-            pos_args, kw_args = call_args(node)
-            self._record_formatter_node(
-                pos_args[0] if pos_args else kw_args.get("fmt"), node, line
-            )
-            return True
-        if func_text == "logging.basicConfig" and self.imap.has_package("logging"):
-            _pos_args, kw_args = call_args(node)
-            self._record_formatter_node(kw_args.get("format"), node, line)
-            return True
+def _resolve_value_lineage(
+    value_node: Node,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> str:
+    if value_node.type == "attribute":
+        obj_hint = field_text(value_node, "object", src).split(".")[-1]
+        attr_name = field_text(value_node, "attribute", src)
+        return _resolve_column_lineage(obj_hint, attr_name, rel_path, scope, imap, index)
+    if value_node.type == "identifier":
+        var_name = node_text(value_node, src)
+        for rhs in reversed(scope.var_exprs.get(var_name, [])):
+            if rhs.type == "attribute":
+                obj_hint = field_text(rhs, "object", src).split(".")[-1]
+                attr_name = field_text(rhs, "attribute", src)
+                lineage = _resolve_column_lineage(obj_hint, attr_name, rel_path, scope, imap, index)
+                if lineage:
+                    return lineage
+    return ""
+
+
+def _is_logger_receiver(
+    obj_text: str,
+    is_bound_logger: bool,
+    has_log_ctx: bool,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> bool:
+    if is_bound_logger:
+        return True
+    if obj_text == "logging":
+        return imap.has_package("logging")
+    if obj_text in index.logger_vars_by_file.get(rel_path, ()):
+        return True
+    base_ident = obj_text.split(".")[0]
+    mod, _orig = imap.symbols.get(base_ident, ("", ""))
+    if any(mod == m or mod.startswith(m + ".") for m in LOGGER_IMPORT_MODULES):
+        return True
+    if scope.param_types.get(base_ident, "") in _LOGGER_PARAM_TYPES:
+        return True
+    for rhs in scope.var_exprs.get(obj_text, []):
+        if rhs.type == "call":
+            callee_ref = callee_text(rhs, src)
+            callee_short = callee_ref.split(".")[-1]
+            if callee_short in LOGGER_FACTORY_NAMES:
+                return True
+            if (
+                index.logger_factories_by_file
+                and index.resolve_in_keys(
+                    rel_path, callee_ref, index.logger_factories_by_file, imap
+                )
+                is not None
+            ):
+                return True
+    if obj_text in ("logger", "slog", "loguru", "self.logger", "self.log"):
+        return True
+    if not has_log_ctx:
         return False
+    # Check split identifier parts instead of substrings ("catalog" != "log").
+    tokens = ident_tokens(obj_text)
+    return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 
-    def _append_template_fields(
-        self,
-        templates: list[LogFieldTemplate],
-        scope: FunctionScope,
-        fields: list[LogField],
-    ) -> None:
-        for field_template in templates:
-            lineage = self._resolve_column_lineage(
-                field_template.obj_hint, field_template.attr_name, scope
-            )
-            fields.append(LogField(name=field_template.name, from_=lineage))
 
-    def _collect_dict_or_var_fields(
-        self,
-        arg_node: Node,
-        node: Node,
-        scope: FunctionScope,
-        fields: list[LogField],
-        *,
-        follow_splat: bool = False,
-    ) -> bool:
-        is_dynamic = arg_node.type != "none" and not (
-            arg_node.type == "dictionary" and not arg_node.named_children
+def _extract_bind_call(
+    call_node: Node,
+    has_log_ctx: bool,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> tuple[Node | None, list[LogField]] | None:
+    if call_node.type != "call" or not has_log_ctx:
+        return None
+    callee = call_node.child_by_field_name("function")
+    if (
+        callee is None
+        or callee.type != "attribute"
+        or field_text(callee, "attribute", src) != "bind"
+    ):
+        return None
+    _, bind_kwargs = call_args(call_node)
+    fields = [
+        LogField(
+            name=field_name,
+            from_=_resolve_value_lineage(field_value, rel_path, src, scope, imap, index),
         )
-        if arg_node.type == "dictionary":
-            splat_vars: list[str] | None = [] if follow_splat else None
-            fields.extend(self._extract_dict_fields(arg_node, scope, splat_vars=splat_vars))
-            if splat_vars:
-                for splat_var in splat_vars:
-                    self._extract_extra_var_fields(splat_var, node, scope, fields)
-        elif arg_node.type == "identifier":
-            self._extract_extra_var_fields(node_text(arg_node, self.src), node, scope, fields)
-        return is_dynamic
+        for field_name, field_value in bind_kwargs.items()
+    ]
+    return callee.child_by_field_name("object"), fields
 
-    def _collect_extra_fields(
-        self,
-        extra_node: Node,
-        node: Node,
-        scope: FunctionScope,
-        fields: list[LogField],
-    ) -> bool:
-        has_dynamic_extra = self._collect_dict_or_var_fields(
-            extra_node, node, scope, fields, follow_splat=True
+
+def _get_bound_log_fields(
+    obj_text: str,
+    has_log_ctx: bool,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> tuple[bool, list[LogField]]:
+    bound_fields: list[LogField] = []
+    is_bound = False
+    for rhs in scope.var_exprs.get(obj_text, []):
+        extracted = _extract_bind_call(rhs, has_log_ctx, rel_path, src, scope, imap, index)
+        if extracted is not None:
+            is_bound = True
+            bound_fields.extend(extracted[1])
+    return is_bound, bound_fields
+
+
+def _extract_inline_bind_fields(
+    obj_node: Node | None,
+    has_log_ctx: bool,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+) -> tuple[bool, list[LogField]]:
+    bound_fields: list[LogField] = []
+    is_bound = False
+    cur = obj_node
+    while cur is not None:
+        extracted = _extract_bind_call(cur, has_log_ctx, rel_path, src, scope, imap, index)
+        if extracted is None:
+            break
+        is_bound = True
+        next_obj, fields = extracted
+        bound_fields.extend(fields)
+        cur = next_obj
+    if cur is not None:
+        var_bound, var_fields = _get_bound_log_fields(
+            node_text(cur, src), has_log_ctx, rel_path, src, scope, imap, index
         )
-        if extra_node.type == "attribute":
-            extra_obj = field_text(extra_node, "object", self.src).split(".")[-1]
-            extra_cls = scope.except_types.get(extra_obj) or scope.param_types.get(extra_obj, "")
-            if extra_cls:
-                cls_hit = self.index.resolve_from_map(
-                    self.rel_path, extra_cls, self.index.class_extra_fields_by_file, self.imap
-                )
-                if cls_hit is not None:
-                    self._append_template_fields(cls_hit[1], scope, fields)
-        elif extra_node.type == "call":
-            helper_ref = callee_text(extra_node, self.src)
-            helper_hit = self.index.resolve_from_map(
-                self.rel_path, helper_ref, self.index.log_helpers_by_file, self.imap
+        is_bound = is_bound or var_bound
+        bound_fields = var_fields + bound_fields
+    return is_bound, bound_fields
+
+
+def _extract_dict_fields(
+    dict_node: Node,
+    rel_path: str,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+    *,
+    splat_vars: list[str] | None = None,
+) -> list[LogField]:
+    fields: list[LogField] = []
+    for full_key, value_node in iter_dict_literal_entries(dict_node, src, splat_vars=splat_vars):
+        if value_node.type in ("attribute", "identifier"):
+            lineage = _resolve_value_lineage(value_node, rel_path, src, scope, imap, index)
+            fields.append(LogField(name=full_key, from_=lineage))
+        else:
+            fields.append(LogField(name=full_key))
+    return fields
+
+
+def _extract_dict_config_formats(
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    consts: ChainMap[str, str],
+    log_formats: list[LogFormat],
+) -> None:
+    for node in walk(tree.root_node):
+        if node.type != "pair":
+            continue
+        key = quoted_field_text(node, "key", src)
+        value_node = node.child_by_field_name("value")
+        if key != "formatters" or value_node is None or value_node.type != "dictionary":
+            continue
+        for formatter_pair in value_node.named_children:
+            if formatter_pair.type != "pair":
+                continue
+            formatter_dict = formatter_pair.child_by_field_name("value")
+            if formatter_dict is None or formatter_dict.type != "dictionary":
+                continue
+            for sub_pair in formatter_dict.named_children:
+                if sub_pair.type != "pair":
+                    continue
+                sub_key = quoted_field_text(sub_pair, "key", src)
+                sub_value = sub_pair.child_by_field_name("value")
+                if sub_key == "format" and sub_value is not None:
+                    fmt_str = eval_string_expr(sub_value, src, consts)
+                    if fmt_str:
+                        log_formats.append(
+                            LogFormat(
+                                file=rel_path,
+                                line=sub_pair.start_point[0] + 1,
+                                format=fmt_str,
+                            )
+                        )
+
+
+def _extract_extra_var_fields(
+    var_name: str,
+    node: Node,
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+    fields: list[LogField],
+) -> None:
+    for rhs in scope.var_exprs.get(var_name, []):
+        if rhs.type == "dictionary":
+            fields.extend(_extract_dict_fields(rhs, rel_path, src, scope, imap, index))
+        elif rhs.type == "call":
+            helper_ref = callee_text(rhs, src)
+            helper_hit = index.resolve_from_map(
+                rel_path, helper_ref, index.log_helpers_by_file, imap
             )
             if helper_hit is not None:
-                self._append_template_fields(helper_hit[1], scope, fields)
-        return has_dynamic_extra
+                for tmpl in helper_hit[1]:
+                    lineage = _resolve_column_lineage(
+                        tmpl.obj_hint, tmpl.attr_name, rel_path, scope, imap, index
+                    )
+                    fields.append(LogField(name=tmpl.name, from_=lineage))
+    scope_node = enclosing_scope_node(node) or tree.root_node
+    for sub_node in walk(scope_node):
+        if sub_node.type == "assignment":
+            left_node = sub_node.child_by_field_name("left")
+            if left_node is not None and left_node.type == "subscript":
+                sub_val = field_text(left_node, "value", src)
+                subscript_node = left_node.child_by_field_name("subscript")
+                if (
+                    sub_val == var_name
+                    and subscript_node is not None
+                    and subscript_node.type == "string"
+                ):
+                    key_name = quoted_text(subscript_node, src)
+                    if key_name and not any(f.name == key_name for f in fields):
+                        fields.append(LogField(name=key_name))
 
-    def _collect_json_dump_fields(
-        self,
-        pos_args: list[Node],
-        node: Node,
-        scope: FunctionScope,
-        fields: list[LogField],
-    ) -> bool:
-        if not pos_args:
-            return False
-        first_arg = pos_args[0]
-        if first_arg.type != "call" or not callee_text(first_arg, self.src).endswith("dumps"):
-            return False
-        json_pos_args, _ = call_args(first_arg)
-        if not json_pos_args:
-            return False
-        return self._collect_dict_or_var_fields(json_pos_args[0], node, scope, fields)
+
+def _is_log_formatter_call(
+    func_text: str, rel_path: str, imap: ImportMap, index: RepoIndex
+) -> bool:
+    if func_text == "logging.Formatter" and imap.has_package("logging"):
+        return True
+    if func_text == "Formatter" and imap.symbols.get("Formatter", ("", ""))[0] == "logging":
+        return True
+    if func_text.split(".")[-1] in index.formatter_classes_by_file.get(rel_path, ()):
+        return True
+    target = index.resolve_dotted_target(
+        rel_path,
+        func_text,
+        imap,
+        predicate=lambda f, s: s in index.formatter_classes_by_file.get(f, ()),
+    )
+    return target is not None
+
+
+def _collect_dict_or_var_fields(
+    arg_node: Node,
+    node: Node,
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+    fields: list[LogField],
+    *,
+    follow_splat: bool = False,
+) -> bool:
+    is_dynamic = arg_node.type != "none" and not (
+        arg_node.type == "dictionary" and not arg_node.named_children
+    )
+    if arg_node.type == "dictionary":
+        splat_vars: list[str] | None = [] if follow_splat else None
+        fields.extend(
+            _extract_dict_fields(arg_node, rel_path, src, scope, imap, index, splat_vars=splat_vars)
+        )
+        if splat_vars:
+            for splat_var in splat_vars:
+                _extract_extra_var_fields(
+                    splat_var, node, rel_path, tree, src, scope, imap, index, fields
+                )
+    elif arg_node.type == "identifier":
+        _extract_extra_var_fields(
+            node_text(arg_node, src), node, rel_path, tree, src, scope, imap, index, fields
+        )
+    return is_dynamic
+
+
+def _collect_extra_fields(
+    extra_node: Node,
+    node: Node,
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    scope: FunctionScope,
+    imap: ImportMap,
+    index: RepoIndex,
+    fields: list[LogField],
+) -> bool:
+    has_dynamic_extra = _collect_dict_or_var_fields(
+        extra_node, node, rel_path, tree, src, scope, imap, index, fields, follow_splat=True
+    )
+    templates: list[LogFieldTemplate] | None = None
+    if extra_node.type == "attribute":
+        extra_obj = field_text(extra_node, "object", src).split(".")[-1]
+        extra_cls = scope.except_types.get(extra_obj) or scope.param_types.get(extra_obj, "")
+        if extra_cls:
+            cls_hit = index.resolve_from_map(
+                rel_path, extra_cls, index.class_extra_fields_by_file, imap
+            )
+            if cls_hit is not None:
+                templates = cls_hit[1]
+    elif extra_node.type == "call":
+        helper_ref = callee_text(extra_node, src)
+        helper_hit = index.resolve_from_map(rel_path, helper_ref, index.log_helpers_by_file, imap)
+        if helper_hit is not None:
+            templates = helper_hit[1]
+    if templates:
+        for tmpl in templates:
+            lineage = _resolve_column_lineage(
+                tmpl.obj_hint, tmpl.attr_name, rel_path, scope, imap, index
+            )
+            fields.append(LogField(name=tmpl.name, from_=lineage))
+    return has_dynamic_extra
 
 
 def extract_logs(
@@ -505,5 +450,118 @@ def extract_logs(
     imap: ImportMap | None = None,
     scopes: ScopeCache | None = None,
 ) -> tuple[list[LogWrite], list[LogFormat], list[UnresolvedItem]]:
-    """Extract log_writes, log_formats, and log_write unresolved items from a Python file."""
-    return _LogExtractor(rel_path, tree, src, index, imap=imap, scopes=scopes).run()
+    """Extract structured log writes, format strings, and unresolved log calls."""
+    resolved_imap: ImportMap = imap or index.imports_by_file.get(rel_path) or ImportMap()
+    consts: ChainMap[str, str] = index.resolve_consts_for_file(rel_path, resolved_imap)
+    resolved_scopes = scopes if scopes is not None else ScopeCache(tree, src, consts)
+    has_log_ctx = _has_logging_context(rel_path, resolved_imap, index)
+
+    log_writes: list[LogWrite] = []
+    log_formats: list[LogFormat] = []
+    unresolved: list[UnresolvedItem] = []
+
+    _extract_dict_config_formats(rel_path, tree, src, consts, log_formats)
+
+    for node in walk(tree.root_node):
+        if node.type != "call":
+            continue
+        line = node.start_point[0] + 1
+        func_node = node.child_by_field_name("function")
+        func_text = node_text(func_node, src)
+
+        if _is_log_formatter_call(func_text, rel_path, resolved_imap, index):
+            pos_args, kw_args = call_args(node)
+            fmt_node = pos_args[0] if pos_args else kw_args.get("fmt")
+            if fmt_node is not None:
+                scope = resolved_scopes.get(node)
+                fmt_str = eval_string_expr(fmt_node, src, ChainMap(scope.var_strings, consts))
+                if fmt_str:
+                    log_formats.append(LogFormat(file=rel_path, line=line, format=fmt_str))
+            continue
+        if func_text == "logging.basicConfig" and resolved_imap.has_package("logging"):
+            _, kw_args = call_args(node)
+            fmt_node = kw_args.get("format")
+            if fmt_node is not None:
+                scope = resolved_scopes.get(node)
+                fmt_str = eval_string_expr(fmt_node, src, ChainMap(scope.var_strings, consts))
+                if fmt_str:
+                    log_formats.append(LogFormat(file=rel_path, line=line, format=fmt_str))
+            continue
+
+        if func_node is None or func_node.type != "attribute":
+            continue
+        attr = field_text(func_node, "attribute", src)
+        if attr not in _LOG_LEVELS:
+            continue
+        obj_node = func_node.child_by_field_name("object")
+        obj_text = node_text(obj_node, src)
+        scope = resolved_scopes.get(node)
+        pos_args, kw_args = call_args(node)
+        if obj_node is not None and obj_node.type == "call":
+            is_bound_logger, bound_fields = _extract_inline_bind_fields(
+                obj_node, has_log_ctx, rel_path, src, scope, resolved_imap, index
+            )
+        else:
+            is_bound_logger, bound_fields = _get_bound_log_fields(
+                obj_text, has_log_ctx, rel_path, src, scope, resolved_imap, index
+            )
+        if not _is_logger_receiver(
+            obj_text, is_bound_logger, has_log_ctx, rel_path, src, scope, resolved_imap, index
+        ):
+            continue
+
+        fields: list[LogField] = list(bound_fields)
+        has_dynamic_extra = (
+            _collect_extra_fields(
+                kw_args["extra"], node, rel_path, tree, src, scope, resolved_imap, index, fields
+            )
+            if "extra" in kw_args
+            else False
+        )
+        has_dynamic_json = False
+        if not fields and pos_args:
+            first_arg = pos_args[0]
+            if first_arg.type == "call" and callee_text(first_arg, src).endswith("dumps"):
+                json_pos_args, _ = call_args(first_arg)
+                if json_pos_args:
+                    has_dynamic_json = _collect_dict_or_var_fields(
+                        json_pos_args[0],
+                        node,
+                        rel_path,
+                        tree,
+                        src,
+                        scope,
+                        resolved_imap,
+                        index,
+                        fields,
+                    )
+
+        # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs
+        for kw_name, kw_val in kw_args.items():
+            if kw_name not in _STDLIB_LOG_KWARGS:
+                lineage = _resolve_value_lineage(kw_val, rel_path, src, scope, resolved_imap, index)
+                fields.append(LogField(name=kw_name, from_=lineage))
+
+        if fields:
+            func_name = enclosing_function(node, src)
+            log_writes.append(LogWrite(file=rel_path, line=line, function=func_name, fields=fields))
+        elif has_dynamic_extra:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="log_write",
+                    reason="Dynamic log extra argument could not be resolved statically",
+                )
+            )
+        elif has_dynamic_json:
+            unresolved.append(
+                UnresolvedItem(
+                    file=rel_path,
+                    line=line,
+                    kind="log_write",
+                    reason="Dynamic json.dumps log payload could not be resolved statically",
+                )
+            )
+
+    return log_writes, log_formats, unresolved

@@ -1,5 +1,3 @@
-"""Function/class wrapper, SDK factory, SQL builder, and SDK parameter indexing."""
-
 import re
 from collections import ChainMap
 

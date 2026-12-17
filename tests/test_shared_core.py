@@ -1,5 +1,3 @@
-"""Offline unit tests for shared M3-ready core utilities."""
-
 from pathlib import Path
 
 import pytest

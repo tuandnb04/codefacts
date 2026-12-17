@@ -159,7 +159,7 @@ def _score_silent_miss(
 def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
     if pred.get("file") != gold.get("file"):
         return False
-    # Spec 6.2 allows +-2 lines of slack
+    # Allow up to 2 lines of drift between extracted and labeled call sites.
     if abs(int(pred.get("line", 0)) - int(gold.get("line", 0))) > 2:
         return False
     if kind == "db_accesses":

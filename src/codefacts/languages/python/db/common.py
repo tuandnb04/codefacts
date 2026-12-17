@@ -1,5 +1,3 @@
-"""Shared context, literal formatting, and model-name helpers for DB extractors."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 

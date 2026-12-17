@@ -1,5 +1,3 @@
-"""Data models and scoped resolution helpers for Pass 1 Python repository indexing."""
-
 from collections import ChainMap
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -117,19 +115,7 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
 
 
 @dataclass
-class _RepoCaches:
-    module_file: dict[tuple[str, str], str | None] = field(default_factory=dict)
-    scoped_dj: dict[str, dict[str, DjangoModelInfo]] = field(default_factory=dict)
-    scoped_sa: dict[str, dict[str, SqlAlchemyModelInfo]] = field(default_factory=dict)
-    consts_frozen: bool = False
-    consts: dict[str, ChainMap[str, str]] = field(default_factory=dict)
-    config_scope: dict[str, tuple[set[str], dict[str, set[str]]]] = field(default_factory=dict)
-
-
-@dataclass
 class RepoIndex:
-    """Repository-wide index built in Pass 1 without executing repo code."""
-
     # File <-> module mapping & defined class registry
     module_to_files: dict[str, list[str]] = field(default_factory=dict)
     defined_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
@@ -187,21 +173,26 @@ class RepoIndex:
     constants_by_file: dict[str, dict[str, str]] = field(default_factory=dict)
     imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
     sa_default_schema: str = ""
-    _cache: _RepoCaches = field(default_factory=_RepoCaches, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._module_file_cache: dict[tuple[str, str], str | None] = {}
+        self._scoped_dj_cache: dict[str, dict[str, DjangoModelInfo]] = {}
+        self._scoped_sa_cache: dict[str, dict[str, SqlAlchemyModelInfo]] = {}
+        self._pass1_frozen: bool = False
+        self._consts_cache: dict[str, ChainMap[str, str]] = {}
+        self._config_scope_cache: dict[str, tuple[set[str], dict[str, set[str]]]] = {}
 
     def freeze_pass1_caches(self) -> None:
-        """Enable Pass 2 read-only caches once repo indexing is complete."""
-        self._cache.consts_frozen = True
-        self._cache.consts.clear()
-        self._cache.config_scope.clear()
+        self._pass1_frozen = True
+        self._consts_cache.clear()
+        self._config_scope_cache.clear()
 
     def resolve_module_file(self, from_rel: str, mod_name: str) -> str | None:
-        """Resolve an import module name to the best matching file in the repo."""
         if not mod_name:
             return None
         cache_key = (from_rel, mod_name)
-        if cache_key in self._cache.module_file:
-            return self._cache.module_file[cache_key]
+        if cache_key in self._module_file_cache:
+            return self._module_file_cache[cache_key]
         cands = self.module_to_files.get(mod_name)
         if not cands:
             # Handle service-root imports like `from logger import ...` inside `src/svc/...`
@@ -222,7 +213,7 @@ class RepoIndex:
                 sorted(cands),
                 key=lambda p: _longest_common_prefix_len(from_parts, tuple(p.split("/"))),
             )
-        self._cache.module_file[cache_key] = res
+        self._module_file_cache[cache_key] = res
         return res
 
     def _is_local_symbol(self, rel_path: str, ident: str) -> bool:
@@ -537,9 +528,8 @@ class RepoIndex:
         return None
 
     def resolve_consts_for_file(self, rel_path: str, imap: ImportMap) -> ChainMap[str, str]:
-        """Build scoped string constants (local module + explicitly imported constants)."""
-        if self._cache.consts_frozen and rel_path in self._cache.consts:
-            return self._cache.consts[rel_path]
+        if self._pass1_frozen and rel_path in self._consts_cache:
+            return self._consts_cache[rel_path]
         local = self.constants_by_file.get(rel_path, {})
         imported: dict[str, str] = {}
         if self.constants_by_file:
@@ -560,8 +550,8 @@ class RepoIndex:
                     for k, v in self.constants_by_file.get(star_file, {}).items():
                         imported.setdefault(k, v)
         res = ChainMap(dict(local), imported)
-        if self._cache.consts_frozen:
-            self._cache.consts[rel_path] = res
+        if self._pass1_frozen:
+            self._consts_cache[rel_path] = res
         return res
 
     def _get_scoped_models[M: (DjangoModelInfo, SqlAlchemyModelInfo)](
@@ -591,33 +581,30 @@ class RepoIndex:
     def get_scoped_django_models(
         self, rel_path: str, imap: ImportMap | None = None
     ) -> dict[str, DjangoModelInfo]:
-        """Return Django models defined in or explicitly imported into rel_path (cached)."""
         return self._get_scoped_models(
             rel_path,
             self.django_models_by_file,
             self.django_models_by_name,
-            self._cache.scoped_dj,
+            self._scoped_dj_cache,
             imap,
         )
 
     def get_scoped_sa_models(
         self, rel_path: str, imap: ImportMap | None = None
     ) -> dict[str, SqlAlchemyModelInfo]:
-        """Return SQLAlchemy models defined in or explicitly imported into rel_path (cached)."""
         return self._get_scoped_models(
             rel_path,
             self.sa_models_by_file,
             self.sa_models_by_name,
-            self._cache.scoped_sa,
+            self._scoped_sa_cache,
             imap,
         )
 
     def resolve_config_scope(
         self, rel_path: str, imap: ImportMap, local_config_names: set[str]
     ) -> tuple[set[str], dict[str, set[str]]]:
-        """Return (scoped_config_names, scoped_config_objects) visible in rel_path."""
-        if self._cache.consts_frozen and rel_path in self._cache.config_scope:
-            base_names, base_objects = self._cache.config_scope[rel_path]
+        if self._pass1_frozen and rel_path in self._config_scope_cache:
+            base_names, base_objects = self._config_scope_cache[rel_path]
             return base_names | local_config_names, {k: set(v) for k, v in base_objects.items()}
 
         names: set[str] = set(self.config_vars_by_file.get(rel_path, ()))
@@ -678,8 +665,8 @@ class RepoIndex:
                 if star_file is not None:
                     names.update(self.config_vars_by_file.get(star_file, ()))
 
-        if self._cache.consts_frozen:
-            self._cache.config_scope[rel_path] = (
+        if self._pass1_frozen:
+            self._config_scope_cache[rel_path] = (
                 set(names),
                 {k: set(v) for k, v in objects.items()},
             )
