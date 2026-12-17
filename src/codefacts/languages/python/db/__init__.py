@@ -18,6 +18,7 @@ from codefacts.languages.python.ast_utils import (
     is_outermost_chain_call,
     node_text,
     unwind_call_chain,
+    unwrap_await,
     walk,
 )
 from codefacts.languages.python.db.common import DbCallContext
@@ -41,6 +42,21 @@ _SQL_RECEIVER_TOKENS = frozenset({"cursor", "cur", "conn", "connection", "db", "
 _RAW_SQL_METHODS = frozenset(
     {"execute", "executemany", "executescript", "fetch", "fetchrow", "fetchval", "fetchmany"}
 )
+_RAW_SQL_FETCH_SUFFIXES = frozenset(
+    {
+        "fetchall",
+        "fetchone",
+        "fetchmany",
+        "scalar",
+        "scalars",
+        "all",
+        "first",
+        "one",
+        "close",
+        "mappings",
+    }
+)
+_RAW_SQL_CTOR_STEPS = frozenset({"cursor", "connect", "acquire"})
 _VECTORSTORE_READ_METHODS = frozenset(
     {
         "similarity_search",
@@ -68,12 +84,17 @@ _VECTORSTORE_PACKAGES = frozenset(
 
 
 def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes) -> bool:
-    for rhs in scope.var_exprs.get(root_text, []):
-        if rhs.type == "call":
+    for raw_rhs in scope.var_exprs.get(root_text, []):
+        rhs = unwrap_await(raw_rhs)
+        if rhs is not None and rhs.type == "call":
             fn_text = callee_text(rhs, src)
             if is_http_client_ctor(fn_text, imap):
                 return False
-            if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
+            if fn_text.endswith((".cursor", ".connect", ".acquire")) or fn_text in (
+                "cursor",
+                "connect",
+                "acquire",
+            ):
                 return True
     # Match whole identifier tokens to avoid false positives like "currency" matching "cur".
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
@@ -102,9 +123,21 @@ def _handle_raw_sql_call(
     step_names: list[str],
     call: DbCallContext,
 ) -> bool:
-    if len(steps) != 1 or step_names[0] not in _RAW_SQL_METHODS:
+    exec_idx = next((i for i, m in enumerate(step_names) if m in _RAW_SQL_METHODS), -1)
+    if exec_idx == -1:
         return False
-    pos_args, kw_args = steps[0][2], steps[0][3]
+    prefix = step_names[:exec_idx]
+    suffix = step_names[exec_idx + 1 :]
+    if prefix and prefix[-1] not in _RAW_SQL_CTOR_STEPS:
+        return False
+    if any(s not in _RAW_SQL_FETCH_SUFFIXES for s in suffix):
+        return False
+    is_receiver = _is_sql_receiver(root_text, call.scope, call.imap, call.src)
+    if exec_idx == 0 and not is_receiver:
+        return False
+    if exec_idx > 0 and not (is_receiver or any(s in _RAW_SQL_CTOR_STEPS for s in prefix)):
+        return False
+    pos_args, kw_args = steps[exec_idx][2], steps[exec_idx][3]
     sql_arg = (
         pos_args[0]
         if pos_args
@@ -115,9 +148,9 @@ def _handle_raw_sql_call(
             or kw_args.get("operation")
         )
     )
-    if sql_arg is not None and _is_sql_receiver(root_text, call.scope, call.imap, call.src):
+    if sql_arg is not None:
         sql_str = resolve_sql_expr(sql_arg, call)
-        is_fetch = step_names[0].startswith("fetch")
+        is_fetch = step_names[exec_idx].startswith("fetch")
         if sql_str and SQL_KEYWORDS.search(sql_str):
             extract_sql(sql_str, call)
         elif sql_str is None and (not is_fetch or call.imap.has_package("asyncpg")):

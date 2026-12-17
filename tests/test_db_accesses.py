@@ -1435,3 +1435,52 @@ def run(db: Session, conn: sqlite3.Connection) -> None:
     unres_reasons = [u["reason"] for u in data["unresolved"] if u["kind"] == "db_access"]
     assert any(".extra(" in r for r in unres_reasons)
     assert any("RawSQL(" in r for r in unres_reasons)
+
+
+def test_chained_raw_sql_django_async_q_tuple_and_sql_scoped_aliases(
+    extract: ExtractFn,
+) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
+""",
+            "svc.py": """import sqlite3
+from django.db.models import Q
+from app.models import Order
+
+async def run(conn: sqlite3.Connection, order: Order) -> None:
+    conn.cursor().execute("SELECT * FROM orders WHERE id = 1")
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM items WHERE sku = 'a'").fetchall()
+    cur.executescript("SELECT * FROM a WHERE x = 1; SELECT * FROM b WHERE y = 2;")
+    cur.execute(
+        "SELECT * FROM orders t WHERE t.status = 'open' "
+        "AND t.id IN (SELECT t.order_id FROM items t WHERE t.sku = 'X')"
+    )
+    await Order.objects.aget(status="open")
+    await Order.objects.acreate(status="new")
+    await Order.objects.filter(Q(("status", "old"))).aupdate(status="done")
+    await order.asave()
+    await order.adelete()
+""",
+        }
+    )
+    dbs = data["db_accesses"]
+    assert any(d["table"] == "orders" and d["filter_columns"] == ["id"] for d in dbs)
+    assert any(d["table"] == "items" and d["filter_columns"] == ["sku"] for d in dbs)
+    assert any(d["table"] == "a" and d["op"] == "read" for d in dbs)
+    assert any(d["table"] == "b" and d["op"] == "read" for d in dbs)
+    assert any(
+        d["table"] == "orders" and d["op"] == "read" and d["conditions"] == ["status = 'open'"]
+        for d in dbs
+    )
+    assert any(
+        d["table"] == "public.app_order"
+        and d["op"] == "write"
+        and d["conditions"] == ["status = 'old'"]
+        for d in dbs
+    )
+    assert sum(1 for d in dbs if d["table"] == "public.app_order" and d["op"] == "write") >= 4

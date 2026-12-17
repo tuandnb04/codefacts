@@ -1,5 +1,6 @@
 """Analyzer for YAML and XML logging configuration files."""
 
+import html
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -45,7 +46,7 @@ class ConfigFileAnalyzer:
         return facts
 
     def _extract_yaml(self, rel_path: str, text: str, facts: FileFacts) -> None:
-        if "formatters" not in text:
+        if "formatters" not in text and "logging" not in text:
             return
         try:
             docs = list(yaml.safe_load_all(text))
@@ -55,9 +56,16 @@ class ConfigFileAnalyzer:
         for data in docs:
             if not isinstance(data, dict):
                 continue
+            logging_cfg = data.get("logging")
+            if isinstance(logging_cfg, dict) and isinstance(logging_cfg.get("pattern"), dict):
+                for key in ("console", "file"):
+                    pat = logging_cfg["pattern"].get(key)
+                    if isinstance(pat, str) and pat.strip():
+                        line_no = self._find_line(lines, pat, skip_hash_comments=True)
+                        facts.log_formats.append(LogFormat(file=rel_path, line=line_no, format=pat))
             formatters = data.get("formatters")
-            if not isinstance(formatters, dict) and isinstance(data.get("logging"), dict):
-                formatters = data["logging"].get("formatters")
+            if not isinstance(formatters, dict) and isinstance(logging_cfg, dict):
+                formatters = logging_cfg.get("formatters")
             if not isinstance(formatters, dict):
                 continue
             for fmt_cfg in formatters.values():
@@ -84,12 +92,16 @@ class ConfigFileAnalyzer:
             return
 
         lines = no_comments.splitlines()
+        used_lines: set[int] = set()
 
         def _add_pattern(raw: str | None) -> None:
             pat = raw.strip() if raw else ""
             if pat:
+                line_no = self._find_line(
+                    lines, pat, unescape_xml=True, used_lines=used_lines
+                )
                 facts.log_formats.append(
-                    LogFormat(file=rel_path, line=self._find_line(lines, pat), format=pat)
+                    LogFormat(file=rel_path, line=line_no, format=pat)
                 )
 
         has_json_layout = False
@@ -112,11 +124,27 @@ class ConfigFileAnalyzer:
                 )
 
     @staticmethod
-    def _find_line(lines: list[str], needle: str, *, skip_hash_comments: bool = False) -> int:
+    def _find_line(
+        lines: list[str],
+        needle: str,
+        *,
+        skip_hash_comments: bool = False,
+        unescape_xml: bool = False,
+        used_lines: set[int] | None = None,
+    ) -> int:
         first_line = needle.splitlines()[0].strip() if needle else ""
+        first_match: int | None = None
         for idx, line in enumerate(lines, start=1):
             if skip_hash_comments and line.lstrip().startswith("#"):
                 continue
-            if needle in line or (first_line and first_line in line):
-                return idx
-        return 1
+            haystack = html.unescape(line) if unescape_xml else line
+            if needle in line or needle in haystack or (
+                first_line and (first_line in line or first_line in haystack)
+            ):
+                if first_match is None:
+                    first_match = idx
+                if used_lines is None or idx not in used_lines:
+                    if used_lines is not None:
+                        used_lines.add(idx)
+                    return idx
+        return first_match if first_match is not None else 1

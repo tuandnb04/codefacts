@@ -152,3 +152,12 @@ def test_pipeline_skips_unused_and_unchanged_analyzers(
     calls.clear()
     extract_repo(tmp_path, previous_path=prev)
     assert calls == []
+
+
+def test_scanner_skips_django_tests_py(tmp_path: Path) -> None:
+    from codefacts.scanner import collect_files
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "views.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "app" / "tests.py").write_text("x = 2\n", encoding="utf-8")
+    assert [rel for rel, _, _ in collect_files(tmp_path)] == ["app/views.py"]

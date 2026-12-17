@@ -274,6 +274,116 @@ def _is_file_open_call(func_text: str, imap: ImportMap) -> bool:
     return func_text == "open" or _is_path_ctor(func_text, imap)
 
 
+_MOUNTED_CONFIG_ROOTS = tuple(p.rstrip("/") for p in MOUNTED_CONFIG_PREFIXES)
+
+
+def _is_mounted_root_or_prefix(path: str) -> bool:
+    return path.startswith(MOUNTED_CONFIG_PREFIXES) or path in _MOUNTED_CONFIG_ROOTS
+
+
+def resolve_mounted_path_chain(
+    call_node: Node,
+    base_path: str,
+    src: bytes,
+    consts: Mapping[str, str] | None = None,
+) -> tuple[str | None, Node]:
+    """Resolve `Path('/run/secrets') / 'db_password'` or `.joinpath(...)` chains."""
+    full_path = base_path
+    cur = call_node
+    while True:
+        parent = cur.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            cur = parent
+            parent = cur.parent
+        if parent is None:
+            break
+        if parent.type == "binary_operator":
+            op = parent.child_by_field_name("operator")
+            if (
+                op is None
+                or node_text(op, src) != "/"
+                or parent.child_by_field_name("left") != cur
+            ):
+                break
+            seg = eval_string_expr(parent.child_by_field_name("right"), src, consts)
+            if seg is None:
+                return None, parent
+            full_path = full_path.rstrip("/") + "/" + seg.lstrip("/")
+            cur = parent
+            continue
+        if (
+            parent.type == "attribute"
+            and parent.child_by_field_name("object") == cur
+            and field_text(parent, "attribute", src) == "joinpath"
+            and parent.parent is not None
+            and parent.parent.type == "call"
+            and parent.parent.child_by_field_name("function") == parent
+        ):
+            jp_call = parent.parent
+            jp_pos, _ = call_args(jp_call)
+            for seg_node in jp_pos:
+                seg = eval_string_expr(seg_node, src, consts)
+                if seg is None:
+                    return None, jp_call
+                full_path = full_path.rstrip("/") + "/" + seg.lstrip("/")
+            cur = jp_call
+            continue
+        break
+    return full_path, cur
+
+
+def resolve_mounted_config_open(
+    call_node: Node,
+    func_text: str,
+    imap: ImportMap,
+    src: bytes,
+    *,
+    consts: Mapping[str, str] | None = None,
+) -> tuple[str | None, Node | None]:
+    """Return (resolved_path, outer_node) or (None, dynamic_node) for mounted config reads."""
+    if not _is_file_open_call(func_text, imap):
+        return None, None
+    pos_args, kw_args = call_args(call_node)
+    arg0 = unwrap_parens(pos_args[0] if pos_args else kw_args.get("file"))
+    if arg0 is None:
+        return None, None
+    base_path = eval_string_expr(arg0, src, consts)
+    if base_path and _is_mounted_root_or_prefix(base_path):
+        is_path = _is_path_ctor(func_text, imap)
+        if is_path and len(pos_args) > 1:
+            for seg_node in pos_args[1:]:
+                seg = eval_string_expr(seg_node, src, consts)
+                if seg is None:
+                    return None, seg_node
+                base_path = base_path.rstrip("/") + "/" + seg.lstrip("/")
+        if is_path:
+            full_path, outer_node = resolve_mounted_path_chain(call_node, base_path, src, consts)
+            if full_path is None:
+                return None, outer_node
+            base_path = full_path
+            target_node: Node = outer_node
+        else:
+            target_node = call_node
+        if base_path.startswith(MOUNTED_CONFIG_PREFIXES):
+            return base_path, target_node
+        return None, None
+    if arg0.type == "string" and is_fstring(arg0):
+        for ch in arg0.children:
+            if ch.type == "string_content":
+                if node_text(ch, src).startswith(MOUNTED_CONFIG_PREFIXES):
+                    return None, arg0
+                return None, None
+            if ch.type == "interpolation":
+                return None, None
+    if arg0.type == "binary_operator":
+        op = arg0.child_by_field_name("operator")
+        if op is not None and node_text(op, src) == "+":
+            left_val = eval_string_expr(arg0.child_by_field_name("left"), src, consts)
+            if left_val and _is_mounted_root_or_prefix(left_val):
+                return None, arg0
+    return None, None
+
+
 def is_mounted_config_open(
     call_node: Node,
     func_text: str,
@@ -282,20 +392,10 @@ def is_mounted_config_open(
     *,
     consts: Mapping[str, str] | None = None,
 ) -> str | None:
-    if not _is_file_open_call(func_text, imap):
-        return None
-    pos_args, kw_args = call_args(call_node)
-    arg0 = pos_args[0] if pos_args else kw_args.get("file")
-    file_path = eval_string_expr(arg0, src, consts)
-    if not file_path or not file_path.startswith(MOUNTED_CONFIG_PREFIXES):
-        return None
-    if _is_path_ctor(func_text, imap) and len(pos_args) > 1:
-        for seg_node in pos_args[1:]:
-            seg = eval_string_expr(seg_node, src, consts)
-            if seg is None:
-                return None
-            file_path = file_path.rstrip("/") + "/" + seg.lstrip("/")
-    return file_path
+    resolved_path, _ = resolve_mounted_config_open(
+        call_node, func_text, imap, src, consts=consts
+    )
+    return resolved_path
 
 
 def is_dynamic_mounted_config_open(
@@ -307,64 +407,10 @@ def is_dynamic_mounted_config_open(
     consts: Mapping[str, str] | None = None,
 ) -> Node | None:
     """Return the path argument node when open/Path targets a dynamic mounted-config prefix."""
-    if not _is_file_open_call(func_text, imap):
-        return None
-    pos_args, kw_args = call_args(call_node)
-    arg0 = unwrap_parens(pos_args[0] if pos_args else kw_args.get("file"))
-    if arg0 is None:
-        return None
-    if _is_path_ctor(func_text, imap) and len(pos_args) > 1:
-        base_val = eval_string_expr(arg0, src, consts)
-        if base_val and base_val.startswith(MOUNTED_CONFIG_PREFIXES):
-            for seg_node in pos_args[1:]:
-                if eval_string_expr(seg_node, src, consts) is None:
-                    return seg_node
-    if arg0.type == "string" and is_fstring(arg0):
-        for ch in arg0.children:
-            if ch.type == "string_content":
-                if node_text(ch, src).startswith(MOUNTED_CONFIG_PREFIXES):
-                    return arg0
-                return None
-            if ch.type == "interpolation":
-                return None
-    if arg0.type == "binary_operator":
-        op = arg0.child_by_field_name("operator")
-        if op is not None and node_text(op, src) == "+":
-            left_val = eval_string_expr(arg0.child_by_field_name("left"), src, consts)
-            if left_val and left_val.startswith(MOUNTED_CONFIG_PREFIXES):
-                return arg0
-    return None
-
-
-def resolve_mounted_path_chain(
-    call_node: Node,
-    base_path: str,
-    src: bytes,
-    consts: Mapping[str, str] | None = None,
-) -> tuple[str | None, Node]:
-    """Resolve `Path('/etc/app') / 'secret.txt'` chains upward from call_node."""
-    full_path = base_path
-    cur = call_node
-    while True:
-        parent = cur.parent
-        while parent is not None and parent.type == "parenthesized_expression":
-            cur = parent
-            parent = cur.parent
-        if parent is None or parent.type != "binary_operator":
-            break
-        op = parent.child_by_field_name("operator")
-        if (
-            op is None
-            or node_text(op, src) != "/"
-            or parent.child_by_field_name("left") != cur
-        ):
-            break
-        seg = eval_string_expr(parent.child_by_field_name("right"), src, consts)
-        if seg is None:
-            return None, parent
-        full_path = full_path.rstrip("/") + "/" + seg.lstrip("/")
-        cur = parent
-    return full_path, cur
+    resolved_path, dyn_node = resolve_mounted_config_open(
+        call_node, func_text, imap, src, consts=consts
+    )
+    return dyn_node if resolved_path is None else None
 
 
 _URL_SCHEME_PREFIXES = ("http://", "https://", "ws://", "wss://")

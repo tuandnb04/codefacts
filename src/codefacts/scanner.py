@@ -31,7 +31,7 @@ def _is_skipped_filename(name: str) -> bool:
     return (
         name.startswith(".")
         or name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))
-        or name == "conftest.py"
+        or name in ("conftest.py", "tests.py")
         or (name.startswith("test_") and name.endswith(".py"))
     )
 

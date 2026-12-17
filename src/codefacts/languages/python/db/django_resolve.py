@@ -50,6 +50,17 @@ DJANGO_READ_OPS = frozenset(
         "latest",
         "explain",
         "select_for_update",
+        "aget",
+        "afirst",
+        "alast",
+        "aexists",
+        "acount",
+        "aaggregate",
+        "ain_bulk",
+        "aearliest",
+        "alatest",
+        "aexplain",
+        "acontains",
     }
 )
 DJANGO_WRITE_OPS = frozenset(
@@ -65,6 +76,16 @@ DJANGO_WRITE_OPS = frozenset(
         "remove",
         "set",
         "clear",
+        "acreate",
+        "abulk_create",
+        "aupdate",
+        "abulk_update",
+        "adelete",
+        "asave",
+        "aadd",
+        "aremove",
+        "aset",
+        "aclear",
     }
 )
 _NON_QS_RETURNING_METHODS = frozenset(
@@ -79,6 +100,13 @@ _NON_QS_RETURNING_METHODS = frozenset(
         "_raw_delete",
         "update",
         "bulk_update",
+        "ain_bulk",
+        "acount",
+        "aexists",
+        "aaggregate",
+        "adelete",
+        "aupdate",
+        "abulk_update",
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
@@ -664,7 +692,10 @@ def _resolve_manager_target(
         if (
             root_attr in base_model.m2m_targets
             and step_names
-            and all(s in ("add", "remove", "set", "clear") for s in step_names)
+            and all(
+                s in ("add", "remove", "set", "clear", "aadd", "aremove", "aset", "aclear")
+                for s in step_names
+            )
         ):
             return [_make_m2m_model(base_model, root_attr, call.ctx)], False
         if root_attr not in base_model.fk_targets:
@@ -681,16 +712,18 @@ def _extract_instance_write(
     call: DbCallContext,
 ) -> bool:
     first_step = step_names[0]
-    if first_step == "delete" and step0_pos:
+    if first_step in ("delete", "adelete") and step0_pos:
         instance_model = resolve_expr_model(root, call, allow_guess=False)
     else:
         instance_model = resolve_expr_model(root, call)
     if instance_model is None or instance_model.abstract:
         return False
-    first_step = step_names[0]
     model_writes = call.index.resolve_django_write_methods(instance_model)
-    if first_step in ("save", "delete", "refresh_from_db") or first_step in model_writes:
-        op = "read" if first_step == "refresh_from_db" else "write"
+    if (
+        first_step in ("save", "asave", "delete", "adelete", "refresh_from_db", "arefresh_from_db")
+        or first_step in model_writes
+    ):
+        op = "read" if first_step in ("refresh_from_db", "arefresh_from_db") else "write"
         call.emit_table(instance_model.table, op)
         return True
     return False
@@ -738,7 +771,7 @@ def resolve_django_target(
             # A bare .get(key) without kwargs or Q(...) is usually dict.get(), not QuerySet.get()
             if len(steps) == 1:
                 step0_name, _, step0_pos, step0_kw = steps[0]
-                if step0_name == "get" and not step0_kw:
+                if step0_name in ("get", "aget") and not step0_kw:
                     if not step0_pos or not any(iter_q_calls(a, src) for a in step0_pos):
                         return [], False
             expr_model = resolve_expr_model(root, call, allow_guess=False, for_queryset=True)

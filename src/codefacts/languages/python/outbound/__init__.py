@@ -53,6 +53,7 @@ from codefacts.languages.python.patterns import (
     extract_http_method_and_url,
     has_grpc_context,
     is_framework_http_client,
+    is_http_client_ctor,
     is_http_lib_module,
     resolve_imported_module,
 )
@@ -373,7 +374,45 @@ def _handle_class_http_wrapper(
     return True
 
 
+def _extract_inline_http_client_base(
+    root: Node,
+    root_text: str,
+    steps: list[CallStep],
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
+) -> tuple[str, str] | None:
+    if root.type == "call":
+        callee_name = callee_text(root, file_ctx.src)
+        if not is_http_client_ctor(callee_name, file_ctx.imap):
+            return None
+        call_pos, call_kwargs = call_args(root)
+        callee_short = callee_name.split(".")[-1]
+    elif len(steps) >= 2 and is_http_client_ctor(f"{root_text}.{steps[0][0]}", file_ctx.imap):
+        callee_short = steps[0][0]
+        call_pos, call_kwargs = steps[0][2], steps[0][3]
+    else:
+        return None
+    base_node = call_kwargs.get("base_url")
+    if (
+        base_node is None
+        and call_pos
+        and callee_short in ("ClientSession", "HTTPConnectionPool", "HTTPSConnectionPool")
+    ):
+        base_node = call_pos[0]
+    if base_node is None:
+        return ("", "")
+    cands = resolve_url_candidates(
+        base_node,
+        file_ctx,
+        scope=site.scope,
+        config_objects=_effective_config_objects(file_ctx, site),
+        cls_name=site.cls_name,
+    )
+    return cands[0] if cands else ("", "")
+
+
 def _handle_http_client_call(
+    root: Node,
     root_text: str,
     steps: list[CallStep],
     file_ctx: OutboundFileCtx,
@@ -390,12 +429,13 @@ def _handle_http_client_call(
         if self_attr and site.cls_name
         else None
     )
-    is_self_http_client = self_client_pair is not None
+    inline_client_pair = _extract_inline_http_client_base(root, root_text, steps, file_ctx, site)
     is_http_receiver = (
         is_http_lib_module(root_text, file_ctx.imap, libs=HTTP_LIBS)
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
-        or is_self_http_client
+        or self_client_pair is not None
+        or inline_client_pair is not None
         or is_framework_http_client(root_text, file_ctx.imap)
     )
     http_step = next(
@@ -416,6 +456,8 @@ def _handle_http_client_call(
 
     if self_client_pair is not None:
         base_cfg, base_pfx = self_client_pair
+    elif inline_client_pair is not None:
+        base_cfg, base_pfx = inline_client_pair
     else:
         base_cfg, base_pfx = site.bindings.local_http_clients.get(root_text, ("", ""))
 
@@ -611,7 +653,7 @@ def _dispatch_chain_call(
         return
     if _handle_class_http_wrapper(root, root_text, steps, file_ctx, site):
         return
-    if _handle_http_client_call(root_text, steps, file_ctx, site):
+    if _handle_http_client_call(root, root_text, steps, file_ctx, site):
         return
     if (
         len(steps) == 1

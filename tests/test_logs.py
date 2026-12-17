@@ -483,3 +483,35 @@ def handle(order: Order) -> None:
         {"name": "status", "from": "public.app_order.status"},
     ]
     assert by_line[10] == [{"name": "tenant", "from": "public.app_order.status"}]
+
+
+def test_dict_call_extra_xml_entity_line_and_spring_yaml_pattern(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": _ORDER_MODEL,
+            "svc.py": """import logging
+from app.models import Order
+
+logger = logging.getLogger(__name__)
+
+def handle(order: Order) -> None:
+    logger.info("hi", extra=dict(order_status=order.status, tag="v1"))
+""",
+            "logback.xml": (
+                "<configuration>\n"
+                '  <appender name="A">\n'
+                "    <encoder><pattern>&lt;%d&gt; %msg%n</pattern></encoder>\n"
+                "  </appender>\n"
+                "</configuration>\n"
+            ),
+            "application.yml": "logging:\n  pattern:\n    console: '%d{ISO8601} %msg%n'\n",
+        }
+    )
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "order_status", "from": "public.app_order.status"},
+        {"name": "tag", "from": ""},
+    ]
+    assert data["unresolved"] == []
+    fmts = {(f["file"], f["line"], f["format"]) for f in data["log_formats"]}
+    assert ("logback.xml", 3, "<%d> %msg%n") in fmts
+    assert ("application.yml", 3, "%d{ISO8601} %msg%n") in fmts

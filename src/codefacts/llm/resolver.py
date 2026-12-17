@@ -19,7 +19,7 @@ MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_COND_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_COND_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
 
 
 @dataclass(slots=True)
@@ -374,16 +374,22 @@ def _parse_log_fields(
     schema_ctx: AnalyzerContext,
 ) -> list[LogField]:
     fields: list[LogField] = []
+    idx_by_name: dict[str, int] = {}
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
         if isinstance(name, str) and name.strip():
+            cleaned_name = name.strip()
             lineage = (
                 _resolve_column_lineage(raw_from, allowed, schema_ctx)
                 if isinstance(raw_from, str)
                 else ""
             )
-            fields.append(LogField(name=name.strip(), from_=lineage))
+            if cleaned_name not in idx_by_name:
+                idx_by_name[cleaned_name] = len(fields)
+                fields.append(LogField(name=cleaned_name, from_=lineage))
+            elif not fields[idx_by_name[cleaned_name]].from_ and lineage:
+                fields[idx_by_name[cleaned_name]] = LogField(name=cleaned_name, from_=lineage)
     return fields
 
 

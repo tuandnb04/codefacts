@@ -11,22 +11,23 @@ from codefacts.schema import DbAccess, UnresolvedItem
 SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
 
 
-def _parse_sql_statement(
+def _parse_sql_statements(
     sql_text: str, *, file: str, line: int, unresolved: list[UnresolvedItem]
-) -> sql_exp.Expr | None:
+) -> list[sql_exp.Expr]:
     # Try Postgres dialect first (supports $1 parameters), then fall back to generic SQL
     try:
-        return sqlglot.parse_one(sql_text, read="postgres")
+        stmts = sqlglot.parse(sql_text, read="postgres")
     except Exception:
         try:
-            return sqlglot.parse_one(sql_text)
+            stmts = sqlglot.parse(sql_text)
         except Exception:
             unresolved.append(
                 UnresolvedItem(
                     file=file, line=line, kind="db_access", reason="Unparseable SQL expression"
                 )
             )
-            return None
+            return []
+    return [s for s in stmts if s is not None]
 
 
 def _collect_sql_tables(
@@ -139,20 +140,71 @@ def _walk_local_exprs(root: sql_exp.Expr) -> list[sql_exp.Expr]:
     return list(root.walk(prune=lambda n: isinstance(n, (sql_exp.Subquery, sql_exp.Query))))
 
 
+def _collect_scope_direct_tables(parent: sql_exp.Expr) -> list[sql_exp.Table]:
+    tables: list[sql_exp.Table] = []
+    sources: list[sql_exp.Expr] = []
+    this_node = parent.args.get("this")
+    if isinstance(this_node, sql_exp.Expr):
+        sources.append(this_node)
+    for key in ("from_", "from"):
+        from_arg = parent.args.get(key)
+        if isinstance(from_arg, sql_exp.Expr):
+            sources.append(from_arg)
+    for key in ("joins", "tables"):
+        items = parent.args.get(key)
+        if isinstance(items, list):
+            sources.extend(item for item in items if isinstance(item, sql_exp.Expr))
+    for src_node in sources:
+        for sub in _walk_local_exprs(src_node):
+            if isinstance(sub, sql_exp.Table):
+                tables.append(sub)
+    return tables
+
+
+def _build_scoped_alias_map(
+    scope_node: sql_exp.Expr | None,
+    cte_names: set[str],
+    ctx: AnalyzerContext,
+    fallback: dict[str, str],
+) -> dict[str, str]:
+    scoped = dict(fallback)
+    scopes: list[sql_exp.Expr] = []
+    cur = scope_node
+    while cur is not None:
+        if isinstance(cur, (sql_exp.Select, sql_exp.Update, sql_exp.Delete, sql_exp.Merge)):
+            scopes.append(cur)
+        cur = cur.parent
+    for scope in reversed(scopes):
+        for tbl in _collect_scope_direct_tables(scope):
+            if isinstance(tbl.this, sql_exp.Placeholder) or "__param__" in tbl.name:
+                continue
+            if not tbl.name or tbl.name in cte_names:
+                continue
+            raw = f"{tbl.db}.{tbl.name}" if tbl.db else tbl.name
+            resolved = ctx.resolve_table(raw)
+            if resolved:
+                scoped[tbl.name] = resolved
+                if tbl.alias:
+                    scoped[tbl.alias] = resolved
+    return scoped
+
+
 def _extract_where_clauses(
     parsed: sql_exp.Expr,
     cte_names: set[str],
     alias_to_table: dict[str, str],
     single_tbl: str,
+    ctx: AnalyzerContext,
     filters_by_table: dict[str, list[str]],
     conds_by_table: dict[str, list[str]],
 ) -> None:
     for where in parsed.find_all(sql_exp.Where):
-        scope_single_tbl = _resolve_where_scope_table(where, cte_names, alias_to_table, single_tbl)
+        scoped_aliases = _build_scoped_alias_map(where.parent, cte_names, ctx, alias_to_table)
+        scope_single_tbl = _resolve_where_scope_table(where, cte_names, scoped_aliases, single_tbl)
         local_exprs = _walk_local_exprs(where)
         for col in local_exprs:
             if isinstance(col, sql_exp.Column) and col.name:
-                target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
+                target_t = scoped_aliases.get(col.table, "") if col.table else scope_single_tbl
                 if target_t in filters_by_table:
                     filters_by_table[target_t].append(col.name)
         for eq in local_exprs:
@@ -178,7 +230,7 @@ def _extract_where_clauses(
                 if _is_negated_in_where(eq, where):
                     continue
                 target_t = (
-                    alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
+                    scoped_aliases.get(col_exp.table, "") if col_exp.table else scope_single_tbl
                 )
                 if target_t in conds_by_table:
                     conds_by_table[target_t].append(f"{col_exp.name} = {lit_sql}")
@@ -189,24 +241,26 @@ def _extract_join_clauses(
     cte_names: set[str],
     alias_to_table: dict[str, str],
     single_tbl: str,
+    ctx: AnalyzerContext,
     joins_by_table: dict[str, list[str]],
 ) -> None:
     for join in parsed.find_all(sql_exp.Join):
+        scoped_aliases = _build_scoped_alias_map(join.parent, cte_names, ctx, alias_to_table)
         on_expr = join.args.get("on")
         if on_expr is not None:
             for col in _walk_local_exprs(on_expr):
                 if isinstance(col, sql_exp.Column) and col.name:
-                    target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
+                    target_t = scoped_aliases.get(col.table, "") if col.table else single_tbl
                     if target_t in joins_by_table:
                         joins_by_table[target_t].append(col.name)
         using_exprs = join.args.get("using")
         if not isinstance(using_exprs, list):
             continue
-        join_table = _resolve_sql_table_node(join.args.get("this", None), cte_names, alias_to_table)
+        join_table = _resolve_sql_table_node(join.args.get("this", None), cte_names, scoped_aliases)
         from_tbl = single_tbl
         if not from_tbl and isinstance(join.parent, sql_exp.Select):
             from_tbl = _resolve_sql_table_node(
-                _unwrap_from_table(join.parent), cte_names, alias_to_table
+                _unwrap_from_table(join.parent), cte_names, scoped_aliases
             )
         for using_col in using_exprs:
             if not isinstance(using_col, sql_exp.Identifier) or not using_col.name:
@@ -233,6 +287,58 @@ def _collect_write_tables(
     return write_tables
 
 
+def _extract_single_sql_statement(
+    parsed: sql_exp.Expr,
+    *,
+    file: str,
+    line: int,
+    function: str,
+    ctx: AnalyzerContext,
+    unresolved: list[UnresolvedItem],
+) -> list[DbAccess]:
+    is_write_stmt = not isinstance(
+        parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)
+    )
+    # Skip CTE names so synthetic aliases are not emitted as real tables.
+    cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
+    tables_in_query, alias_to_table = _collect_sql_tables(
+        parsed, cte_names, ctx, file=file, line=line, unresolved=unresolved
+    )
+    if not tables_in_query:
+        return []
+    write_tables = _collect_write_tables(parsed, cte_names, ctx)
+
+    unique_tables = list(dict.fromkeys(t for _, t in tables_in_query))
+    single_tbl = unique_tables[0] if len(unique_tables) == 1 else ""
+    filters_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
+    joins_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
+    conds_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
+
+    _extract_where_clauses(
+        parsed, cte_names, alias_to_table, single_tbl, ctx, filters_by_table, conds_by_table
+    )
+    _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, ctx, joins_by_table)
+
+    out: list[DbAccess] = []
+    for t_name in unique_tables:
+        table_op = (
+            "write" if (t_name in write_tables or (is_write_stmt and not write_tables)) else "read"
+        )
+        out.append(
+            DbAccess(
+                file=file,
+                line=line,
+                function=function,
+                op=table_op,
+                table=t_name,
+                filter_columns=filters_by_table.get(t_name, []),
+                join_columns=joins_by_table.get(t_name, []),
+                conditions=conds_by_table.get(t_name, []),
+            )
+        )
+    return out
+
+
 def extract_sql_facts(
     sql_text: str,
     *,
@@ -245,47 +351,29 @@ def extract_sql_facts(
     accesses: list[DbAccess] = []
     unresolved: list[UnresolvedItem] = []
 
-    parsed = _parse_sql_statement(sql_text, file=file, line=line, unresolved=unresolved)
-    if parsed is None:
+    stmts = _parse_sql_statements(sql_text, file=file, line=line, unresolved=unresolved)
+    if not stmts:
         return accesses, unresolved
-
-    is_write_stmt = not isinstance(
-        parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)
-    )
-    # Skip CTE names so synthetic aliases are not emitted as real tables.
-    cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
-    tables_in_query, alias_to_table = _collect_sql_tables(
-        parsed, cte_names, ctx, file=file, line=line, unresolved=unresolved
-    )
-    if not tables_in_query:
-        return accesses, unresolved
-    write_tables = _collect_write_tables(parsed, cte_names, ctx)
-
-    unique_tables = list(dict.fromkeys(t for _, t in tables_in_query))
-    single_tbl = unique_tables[0] if len(unique_tables) == 1 else ""
-    filters_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
-    joins_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
-    conds_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
-
-    _extract_where_clauses(
-        parsed, cte_names, alias_to_table, single_tbl, filters_by_table, conds_by_table
-    )
-    _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, joins_by_table)
-
-    for t_name in unique_tables:
-        table_op = (
-            "write" if (t_name in write_tables or (is_write_stmt and not write_tables)) else "read"
-        )
-        accesses.append(
-            DbAccess(
-                file=file,
-                line=line,
-                function=function,
-                op=table_op,
-                table=t_name,
-                filter_columns=filters_by_table.get(t_name, []),
-                join_columns=joins_by_table.get(t_name, []),
-                conditions=conds_by_table.get(t_name, []),
+    if len(stmts) == 1:
+        accesses.extend(
+            _extract_single_sql_statement(
+                stmts[0], file=file, line=line, function=function, ctx=ctx, unresolved=unresolved
             )
         )
+        return accesses, unresolved
+
+    by_key: dict[tuple[str, str], DbAccess] = {}
+    for stmt in stmts:
+        for item in _extract_single_sql_statement(
+            stmt, file=file, line=line, function=function, ctx=ctx, unresolved=unresolved
+        ):
+            key = (item.op, item.table)
+            existing = by_key.get(key)
+            if existing is None:
+                by_key[key] = item
+                accesses.append(item)
+            else:
+                existing.filter_columns.extend(item.filter_columns)
+                existing.join_columns.extend(item.join_columns)
+                existing.conditions.extend(item.conditions)
     return accesses, unresolved

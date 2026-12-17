@@ -372,6 +372,25 @@ def _extract_dict_config_formats(
                         )
 
 
+def _extract_dict_call_fields(
+    call_node: Node, ctx: _LogFileCtx, scope: FunctionScope
+) -> list[LogField] | None:
+    if call_node.type != "call" or callee_text(call_node, ctx.src) != "dict":
+        return None
+    pos_args, kw_args = call_args(call_node)
+    fields: list[LogField] = []
+    if pos_args and pos_args[0].type == "dictionary":
+        fields.extend(_extract_dict_fields(pos_args[0], ctx, scope))
+    for kw_name, kw_val in kw_args.items():
+        lineage = (
+            _resolve_value_lineage(kw_val, ctx, scope)
+            if kw_val.type in ("attribute", "identifier")
+            else ""
+        )
+        fields.append(LogField(name=kw_name, from_=lineage))
+    return fields
+
+
 def _extract_extra_var_fields(
     var_name: str,
     node: Node,
@@ -383,6 +402,10 @@ def _extract_extra_var_fields(
         if rhs.type == "dictionary":
             fields.extend(_extract_dict_fields(rhs, ctx, scope))
         elif rhs.type == "call":
+            dict_call_fields = _extract_dict_call_fields(rhs, ctx, scope)
+            if dict_call_fields is not None:
+                fields.extend(dict_call_fields)
+                continue
             helper_ref = callee_text(rhs, ctx.src)
             helper_hit = ctx.index.resolve_from_map(
                 ctx.rel_path, helper_ref, ctx.index.logs.helpers_by_file, ctx.imap
@@ -451,6 +474,12 @@ def _collect_dict_or_var_fields(
         if splat_vars:
             for splat_var in splat_vars:
                 _extract_extra_var_fields(splat_var, node, ctx, scope, fields)
+    elif arg_node.type == "call":
+        dict_call_fields = _extract_dict_call_fields(arg_node, ctx, scope)
+        if dict_call_fields is not None:
+            fields.extend(dict_call_fields)
+            if not dict_call_fields:
+                is_dynamic = False
     elif arg_node.type == "identifier":
         _extract_extra_var_fields(node_text(arg_node, ctx.src), node, ctx, scope, fields)
     return is_dynamic

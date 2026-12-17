@@ -24,7 +24,9 @@ from codefacts.languages.python.db.django_resolve import (
 from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import DjangoModelInfo
 
-_DJANGO_BOTH_OPS = frozenset({"get_or_create", "update_or_create"})
+_DJANGO_BOTH_OPS = frozenset(
+    {"get_or_create", "update_or_create", "aget_or_create", "aupdate_or_create"}
+)
 _DJANGO_LOOKUPS = frozenset(
     {
         "exact",
@@ -307,7 +309,16 @@ def extract_django_chain(
             has_extra = True
         if not has_raw_sql and _step_has_raw_sql(list(pos_args) + list(kw_args.values()), call):
             has_raw_sql = True
-        if method_name in ("filter", "exclude", "get", "get_or_create", "update_or_create"):
+        if method_name in (
+            "filter",
+            "exclude",
+            "get",
+            "aget",
+            "get_or_create",
+            "update_or_create",
+            "aget_or_create",
+            "aupdate_or_create",
+        ):
             is_exclude = method_name == "exclude"
             for key, value_node in kw_args.items():
                 _map_django_field(
@@ -320,7 +331,21 @@ def extract_django_chain(
                 )
             for pos_arg in pos_args:
                 for q_node, q_negated in iter_q_calls(pos_arg, call.src):
-                    _, q_kwargs = call_args(q_node)
+                    q_pos, q_kwargs = call_args(q_node)
+                    for q_arg in q_pos:
+                        if q_arg.type == "tuple" and len(q_arg.named_children) == 2:
+                            k_node, v_node = q_arg.named_children
+                            if k_node.type == "string":
+                                tuple_key = eval_string_expr(k_node, call.src, call.consts)
+                                if tuple_key:
+                                    _map_django_field(
+                                        dj_model,
+                                        tuple_key,
+                                        v_node,
+                                        call,
+                                        state,
+                                        negated=is_exclude ^ q_negated,
+                                    )
                     for key, value_node in q_kwargs.items():
                         _map_django_field(
                             dj_model,

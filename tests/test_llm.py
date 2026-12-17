@@ -586,8 +586,17 @@ def test_llm_bare_table_prefers_public_schema(tmp_path: Path) -> None:
 
 
 def test_valid_conditions_rejects_non_equality_text() -> None:
-    from codefacts.llm.resolver import _valid_conditions
+    from codefacts.llm.resolver import _parse_log_fields, _valid_conditions
 
     assert _valid_conditions(
-        ["not a condition", "status =", "status = 'open'"], {"status"}
+        ["not a condition", "status =", "status == 'open'", "status = 'open'"], {"status"}
     ) == ["status = 'open'"]
+
+    ctx = AnalyzerContext(root=Path("."), tables=["public.orders"])
+    ctx.register_table_schema("public.orders", {"status"})
+    fields = _parse_log_fields(
+        [{"name": "s", "from": ""}, {"name": "s", "from": "orders.status"}],
+        {"public.orders": {"status"}},
+        ctx,
+    )
+    assert fields == [LogField(name="s", from_="public.orders.status")]

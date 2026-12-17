@@ -34,7 +34,19 @@ DJANGO_BASE_HINTS = frozenset({"Model", "AbstractUser", "AbstractBaseUser", "Per
 PYDANTIC_BASES = frozenset({"BaseModel", "BaseSettings"})
 SA_BASE_HINTS = frozenset({"Base", "DeclarativeBase", "DeclarativeBaseNoMeta"})
 _DJANGO_WRITE_ATTR_CALLS = frozenset(
-    {"create", "bulk_create", "update", "bulk_update", "delete", "_raw_delete"}
+    {
+        "create",
+        "bulk_create",
+        "update",
+        "bulk_update",
+        "delete",
+        "_raw_delete",
+        "acreate",
+        "abulk_create",
+        "aupdate",
+        "abulk_update",
+        "adelete",
+    }
 )
 
 
@@ -74,10 +86,10 @@ def _method_body_has_django_write(method_body: Node, src: bytes, *, is_queryset:
                 obj_text == "self" or obj_text.startswith("super(") or obj_text.endswith(".objects")
             ):
                 return True
-            if attr == "save" and (obj_text == "self" or obj_text.startswith("super(")):
+            if attr in ("save", "asave") and (obj_text == "self" or obj_text.startswith("super(")):
                 return True
         else:
-            if attr in ("save", "delete", "_raw_delete") and (
+            if attr in ("save", "asave", "delete", "adelete", "_raw_delete") and (
                 obj_text == "self" or obj_text.startswith("super(")
             ):
                 return True

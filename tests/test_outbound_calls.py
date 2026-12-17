@@ -1154,3 +1154,25 @@ def run() -> None:
     assert ("redis", "SET", "", "kw-key") in calls
     assert ("amqp", "PUBLISH", "AMQP", "pos-rk") in calls
     assert [u for u in data["unresolved"] if u["kind"] == "outbound_call"] == []
+
+
+def test_inline_http_client_ctor_preserves_base_url(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import httpx
+from httpx import Client
+
+API = os.getenv("API_URL", "https://api.example.com")
+
+def run() -> None:
+    httpx.Client(base_url=API).get("/v1/inline")
+    Client(base_url=f"{API}/v1").post("/items")
+"""
+        }
+    )
+    calls = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert calls == {
+        ("GET", "API", "/v1/inline"),
+        ("POST", "API", "/v1/items"),
+    }

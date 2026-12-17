@@ -511,3 +511,24 @@ def load(flag: bool, dyn: str) -> str | None:
     assert any(c["base"] == "A" and c["path"] == "/ping" for c in data["outbound_calls"])
     cfg_unres = [u for u in data["unresolved"] if u["kind"] == "config_read"]
     assert len(cfg_unres) == 2
+
+
+def test_mounted_path_slash_joinpath_and_bare_dir_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """from pathlib import Path
+
+A = (Path("/run/secrets") / "db_password").read_text()
+B = Path("/run/secrets").joinpath("api_key").read_text()
+EXISTS = Path("/etc").exists()
+
+def load(name: str) -> str:
+    return Path("/run/secrets").joinpath(name).read_text()
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert set(by_var) == {"/run/secrets/db_password", "/run/secrets/api_key"}
+    assert by_var["/run/secrets/db_password"]["name"] == "A"
+    assert by_var["/run/secrets/api_key"]["name"] == "B"
+    assert len([u for u in data["unresolved"] if u["kind"] == "config_read"]) == 1

@@ -32,13 +32,11 @@ from codefacts.languages.python.patterns import (
     collect_config_clients,
     django_url_config_var,
     extract_pydantic_env_prefix,
-    is_dynamic_mounted_config_open,
-    is_mounted_config_open,
     is_os_env_call,
     is_os_environ,
     is_pydantic_base_settings,
     resolve_imported_module,
-    resolve_mounted_path_chain,
+    resolve_mounted_config_open,
 )
 from codefacts.schema import ConfigRead, UnresolvedItem
 
@@ -532,22 +530,15 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
         if _handle_environs_attr_call(node, line, func_node, pos_args, kw_args, state):
             return
 
-    mounted_path = is_mounted_config_open(
+    mounted_path, mounted_node = resolve_mounted_config_open(
         node, func_text, state.imap, state.src, consts=consts
     )
-    if mounted_path is not None:
-        full_path, outer_node = resolve_mounted_path_chain(node, mounted_path, state.src, consts)
-        if full_path is None:
-            _record_unresolved_config(state, outer_node, line, outer_node)
-        else:
-            name = _assigned_name(outer_node, state.src, consts) or full_path.rsplit("/", 1)[-1]
-            _record(state, line, name, full_path, required=True)
+    if mounted_path is not None and mounted_node is not None:
+        name = _assigned_name(mounted_node, state.src, consts) or mounted_path.rsplit("/", 1)[-1]
+        _record(state, line, name, mounted_path, required=True)
         return
-    dyn_mounted = is_dynamic_mounted_config_open(
-        node, func_text, state.imap, state.src, consts=consts
-    )
-    if dyn_mounted is not None:
-        _record_unresolved_config(state, node, line, dyn_mounted)
+    if mounted_node is not None:
+        _record_unresolved_config(state, mounted_node, line, mounted_node)
 
 
 def extract_config_reads(
