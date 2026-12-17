@@ -268,14 +268,26 @@ def _extract_inline_bind_fields(
     bound_fields: list[LogField] = []
     is_bound = False
     cur = obj_node
-    while cur is not None:
-        extracted = _extract_bind_call(cur, ctx, scope)
-        if extracted is None:
+    for _ in range(32):
+        if cur is None:
             break
-        is_bound = True
-        next_obj, fields = extracted
-        bound_fields.extend(fields)
-        cur = next_obj
+        extracted = _extract_bind_call(cur, ctx, scope)
+        if extracted is not None:
+            is_bound = True
+            next_obj, fields = extracted
+            bound_fields.extend(fields)
+            cur = next_obj
+            continue
+        if cur.type == "call" and ctx.has_log_ctx:
+            callee = cur.child_by_field_name("function")
+            if (
+                callee is not None
+                and callee.type == "attribute"
+                and field_text(callee, "attribute", ctx.src) in ("opt", "patch")
+            ):
+                cur = callee.child_by_field_name("object")
+                continue
+        break
     if cur is not None:
         adapter_fields = _extract_logger_adapter_fields(cur, node, ctx, scope)
         if adapter_fields is not None:

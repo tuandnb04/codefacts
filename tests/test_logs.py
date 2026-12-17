@@ -543,3 +543,19 @@ def f(order: Order) -> None:
         {"name": "service", "from": ""},
         {"name": "tag", "from": ""},
     ]
+
+
+def test_loguru_bind_opt_chain(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "l.py": """from loguru import logger
+
+def f() -> None:
+    logger.bind(user_id=1).opt(exception=True).info("err", extra_k=2)
+""",
+        }
+    )
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "user_id", "from": ""},
+        {"name": "extra_k", "from": ""},
+    ]

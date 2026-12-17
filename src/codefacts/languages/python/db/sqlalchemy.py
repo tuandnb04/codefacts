@@ -111,11 +111,16 @@ def _is_sqlalchemy_session_var(
             return True
         if callee_short in ("connect", "begin") and imap.has_package("sqlalchemy"):
             return True
+    has_sa_import = imap.has_package("sqlalchemy") or imap.has_package("flask_sqlalchemy")
     leaf_name = root_text.rsplit(".", 1)[-1]
     if leaf_name in _EXPLICIT_SA_SESSION_VARS:
-        return imap.has_package("sqlalchemy") or has_sa_models
+        return has_sa_import or has_sa_models
     if root_text in _CONTEXTUAL_SA_SESSION_VARS:
-        return imap.has_package("sqlalchemy")
+        return has_sa_import
+    if has_sa_import and (root_text == "db.session" or root_text.endswith(".session")):
+        return not (
+            root_text.startswith("self.") and imap.has_any_package(("requests", "aiohttp"))
+        )
     return False
 
 

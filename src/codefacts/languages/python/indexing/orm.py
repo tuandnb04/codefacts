@@ -338,12 +338,13 @@ def _collect_orm_candidates(
             continue
         if any(b in pydantic_classes.get(rel_path, ()) or b in PYDANTIC_BASES for b in bases):
             continue
-        is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in field_text(
-            cls_node, "superclasses", src
-        )
         is_sa = _body_has_sa_markers(body, src) or any(
             _is_sa_base_ref(rel_path, b, imap, index) for b in bases
         )
+        is_dj = (
+            any(b in DJANGO_BASE_HINTS for b in bases)
+            and not (is_sa and imap.has_package("flask_sqlalchemy"))
+        ) or "models.Model" in field_text(cls_node, "superclasses", src)
         if is_sa and not is_dj:
             sa_candidates[(rel_path, cname)] = (cls_node, src, bases)
         elif is_dj:

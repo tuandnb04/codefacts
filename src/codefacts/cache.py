@@ -15,7 +15,7 @@ def load_previous_cache(
     if previous_path is None or not previous_path.is_file():
         return None
     try:
-        raw = json.loads(previous_path.read_text(encoding="utf-8"))
+        raw = json.loads(previous_path.read_text(encoding="utf-8-sig"))
         report = CodeFactsReport.from_dict(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None

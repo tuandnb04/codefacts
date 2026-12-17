@@ -223,3 +223,20 @@ def test_scorer_order_independent_and_cli_score_bad_types(
     truth.write_text("{}", encoding="utf-8")
     assert main(["score", str(bad), "--truth", str(truth)]) == 2
     assert "invalid score input" in capsys.readouterr().err
+
+
+def test_score_and_cache_accept_utf8_bom(tmp_path: Path) -> None:
+    from codefacts.cache import load_previous_cache
+
+    empty = (
+        b"\xef\xbb\xbf"
+        b'{"analyzer_version":"v1","complete":true,"files":{},'
+        b'"db_accesses":[],"log_writes":[],"log_formats":[],'
+        b'"config_reads":[],"outbound_calls":[],"unresolved":[]}'
+    )
+    f1 = tmp_path / "facts.json"
+    t1 = tmp_path / "truth.json"
+    f1.write_bytes(empty)
+    t1.write_bytes(empty)
+    assert main(["score", str(f1), "--truth", str(t1)]) == 0
+    assert load_previous_cache(f1, "v1") is not None

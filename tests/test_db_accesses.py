@@ -1549,3 +1549,30 @@ def run(db: Session) -> None:
     assert by_line[14]["table"] == "orders"
     assert by_line[14]["conditions"] == ["status = 'open'"]
     assert set(by_line[15]["filter_columns"]) == {"status", "code"}
+
+
+def test_flask_sqlalchemy_db_session(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "m.py": """from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import Column, Integer, String, select
+
+db = SQLAlchemy()
+
+class Order(db.Model):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+
+def run() -> None:
+    db.session.query(Order).filter(Order.status == "open").all()
+    db.session.execute(select(Order).where(Order.id == 1))
+    db.session.add(Order(status="new"))
+""",
+        }
+    )
+    by_line = {d["line"]: d for d in data["db_accesses"]}
+    assert by_line[12]["op"] == "read"
+    assert by_line[12]["conditions"] == ["status = 'open'"]
+    assert by_line[13]["filter_columns"] == ["id"]
+    assert by_line[14]["op"] == "write"

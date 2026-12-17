@@ -101,8 +101,8 @@ def _load_llm_hook() -> CompleteFn | None:
 
 def _cmd_score(args: argparse.Namespace) -> int:
     try:
-        facts_data = json.loads(args.facts.read_text(encoding="utf-8"))
-        truth_data = json.loads(args.truth.read_text(encoding="utf-8"))
+        facts_data = json.loads(args.facts.read_text(encoding="utf-8-sig"))
+        truth_data = json.loads(args.truth.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"Error: failed to read score inputs: {exc}", file=sys.stderr)
         return 2
