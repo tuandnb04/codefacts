@@ -39,47 +39,6 @@ class LlmStats:
         return self.estimated_input_tokens + self.estimated_output_tokens
 
 
-def _apply_task_response(
-    task: _Task,
-    parsed: list[dict[str, Any]],
-    fn_name: str,
-    allowed: dict[str, set[str]],
-    report: CodeFactsReport,
-    existing_db: set[tuple[str, int, str, str]],
-    existing_log_locs: set[tuple[str, int]],
-    resolved_unresolved: set[tuple[str, int, str, str]],
-    stats: LlmStats,
-) -> None:
-    # Discard any table/column outside the indexed schema to block hallucinations
-    if task.kind == "db_access" and task.unresolved is not None:
-        added = _apply_db_items(parsed, task.file, task.line, fn_name, allowed, report, existing_db)
-        if added > 0:
-            stats.resolved_db += added
-            resolved_unresolved.add(
-                (
-                    task.unresolved.file,
-                    task.unresolved.line,
-                    task.unresolved.kind,
-                    task.unresolved.reason,
-                )
-            )
-    elif task.kind == "log_write" and task.unresolved is not None:
-        if _apply_log_write(
-            parsed, task.file, task.line, fn_name, allowed, report, existing_log_locs
-        ):
-            stats.resolved_logs += 1
-            resolved_unresolved.add(
-                (
-                    task.unresolved.file,
-                    task.unresolved.line,
-                    task.unresolved.kind,
-                    task.unresolved.reason,
-                )
-            )
-    elif task.kind == "log_lineage" and task.log_write is not None:
-        stats.enriched_log_fields += _enrich_log_lineage(parsed, task.log_write, allowed, report)
-
-
 def resolve_with_llm(
     report: CodeFactsReport,
     ctx: AnalyzerContext,
@@ -128,23 +87,28 @@ def resolve_with_llm(
 
         parsed = _parse_json_array(raw_resp)
         if parsed:
-            _apply_task_response(
-                task,
-                parsed,
-                fn_name,
-                allowed,
-                report,
-                existing_db,
-                existing_log_locs,
-                resolved_unresolved,
-                stats,
-            )
+            # Drop anything outside the indexed schema to avoid hallucinations
+            if task.kind == "db_access" and task.unresolved is not None:
+                added = _apply_db_items(
+                    parsed, task.file, task.line, fn_name, allowed, report, existing_db
+                )
+                if added > 0:
+                    stats.resolved_db += added
+                    resolved_unresolved.add(_unresolved_key(task.unresolved))
+            elif task.kind == "log_write" and task.unresolved is not None:
+                if _apply_log_write(
+                    parsed, task.file, task.line, fn_name, allowed, report, existing_log_locs
+                ):
+                    stats.resolved_logs += 1
+                    resolved_unresolved.add(_unresolved_key(task.unresolved))
+            elif task.kind == "log_lineage" and task.log_write is not None:
+                stats.enriched_log_fields += _enrich_log_lineage(
+                    parsed, task.log_write, allowed, report
+                )
 
     if resolved_unresolved:
         report.unresolved = [
-            u
-            for u in report.unresolved
-            if (u.file, u.line, u.kind, u.reason) not in resolved_unresolved
+            u for u in report.unresolved if _unresolved_key(u) not in resolved_unresolved
         ]
 
     return stats
@@ -181,6 +145,10 @@ class _Task:
     kind: str  # "db_access" | "log_write" | "log_lineage"
     unresolved: UnresolvedItem | None = None
     log_write: LogWrite | None = None
+
+
+def _unresolved_key(item: UnresolvedItem) -> tuple[str, int, str, str]:
+    return (item.file, item.line, item.kind, item.reason)
 
 
 def _collect_tasks(report: CodeFactsReport, scope_files: set[str]) -> list[_Task]:

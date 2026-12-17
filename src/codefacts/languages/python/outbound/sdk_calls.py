@@ -23,7 +23,7 @@ class SdkCallContext:
     line: int
     function: str
     src: bytes
-    imports: ImportMap
+    imap: ImportMap
     index: RepoIndex
     scope: FunctionScope
     sdk_vars: dict[str, tuple[str, str]]
@@ -51,7 +51,7 @@ def _resolve_method_arg(arg_node: Node, call_ctx: SdkCallContext) -> str:
         cls_target = call_ctx.index.resolve_dotted_target(
             call_ctx.rel_path,
             cls_ref,
-            call_ctx.imports,
+            call_ctx.imap,
             predicate=lambda f, s: s in call_ctx.index.defined_classes_by_file.get(f, ()),
         )
         if cls_target is not None:
@@ -79,7 +79,7 @@ def _dispatch_call_target(
     for sdk_name, spec in call_ctx.specs.items():
         if not spec.infer_untyped_dispatch:
             continue
-        if not any(call_ctx.imports.has_package(imp) for imp in spec.imports):
+        if not any(call_ctx.imap.has_package(imp) for imp in spec.imports):
             continue
         service = next(
             (val[1] for val in call_ctx.sdk_vars.values() if val[0] == sdk_name and val[1]),
@@ -107,7 +107,7 @@ def _dispatch_ref_target(
     cls_target = call_ctx.index.resolve_symbol_target(
         call_ctx.rel_path,
         cls_name,
-        call_ctx.imports,
+        call_ctx.imap,
         predicate=lambda f, s: s in call_ctx.index.defined_classes_by_file.get(f, ()),
     )
     if cls_target is None:
@@ -127,7 +127,7 @@ def try_dispatch_wrapper(node: Node, call_ctx: SdkCallContext) -> OutboundCall |
     """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
     fn_ref = node_text(node.child_by_field_name("function"), call_ctx.src)
     hit = call_ctx.index.resolve_from_map(
-        call_ctx.rel_path, fn_ref, call_ctx.index.dispatch_wrappers_by_file, call_ctx.imports
+        call_ctx.rel_path, fn_ref, call_ctx.index.dispatch_wrappers_by_file, call_ctx.imap
     )
     if hit is None:
         return None

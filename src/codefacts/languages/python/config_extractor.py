@@ -123,7 +123,7 @@ def _is_os_environ(text: str, imap: ImportMap) -> bool:
     return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
 
 
-def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imports: ImportMap) -> bool:
+def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imap: ImportMap) -> bool:
     """Return True if an `if 'VAR' in os.environ:` body reads os.environ['VAR'] or .get('VAR')."""
     cur: Node | None = cmp_node.parent
     while cur is not None and cur.type in (
@@ -142,7 +142,7 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imports: Impor
             target_text = node_text(sub.child_by_field_name("value"), src)
             key_node = sub.child_by_field_name("subscript")
             if (
-                _is_os_environ(target_text, imports)
+                _is_os_environ(target_text, imap)
                 and key_node is not None
                 and key_node.type == "string"
                 and strip_quotes(node_text(key_node, src)) == var_name
@@ -153,7 +153,7 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imports: Impor
             if fn_node is not None and fn_node.type == "attribute":
                 obj_text = node_text(fn_node.child_by_field_name("object"), src)
                 attr_text = node_text(fn_node.child_by_field_name("attribute"), src)
-                if _is_os_environ(obj_text, imports) and attr_text in ("get", "setdefault"):
+                if _is_os_environ(obj_text, imap) and attr_text in ("get", "setdefault"):
                     pos_args, _ = call_args(sub)
                     if (
                         pos_args
@@ -164,25 +164,25 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imports: Impor
     return False
 
 
-def _is_starlette_or_decouple_ctor(fn_t: str, imap: ImportMap) -> bool:
-    if fn_t in ("starlette.config.Config", "decouple.Config"):
+def _is_starlette_or_decouple_ctor(fn_text: str, imap: ImportMap) -> bool:
+    if fn_text in ("starlette.config.Config", "decouple.Config"):
         return True
-    mod, orig = imap.symbols.get(fn_t, ("", ""))
+    mod, orig = imap.symbols.get(fn_text, ("", ""))
     if orig == "Config":
         return mod in ("starlette.config", "decouple")
     # Only treat bare `Config(...)` as a config client when starlette/decouple is imported
-    if fn_t == "Config":
+    if fn_text == "Config":
         return imap.has_package("starlette.config") or imap.has_package("decouple")
     return False
 
 
-def _is_environs_ctor(fn_t: str, imap: ImportMap) -> bool:
-    if fn_t == "environs.Env":
+def _is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
+    if fn_text == "environs.Env":
         return True
-    mod, orig = imap.symbols.get(fn_t, ("", ""))
+    mod, orig = imap.symbols.get(fn_text, ("", ""))
     if orig == "Env":
         return mod == "environs"
-    if fn_t == "Env":
+    if fn_text == "Env":
         return imap.has_package("environs")
     return False
 
@@ -197,11 +197,11 @@ def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[se
         right = node.child_by_field_name("right")
         if left is None or left.type != "identifier" or right is None or right.type != "call":
             continue
-        fn_t = node_text(right.child_by_field_name("function"), src)
+        fn_text = node_text(right.child_by_field_name("function"), src)
         lname = node_text(left, src)
-        if _is_starlette_or_decouple_ctor(fn_t, imap):
+        if _is_starlette_or_decouple_ctor(fn_text, imap):
             starlette_vars.add(lname)
-        elif _is_environs_ctor(fn_t, imap):
+        elif _is_environs_ctor(fn_text, imap):
             environs_vars.add(lname)
     for local_name, (mod, orig) in imap.symbols.items():
         if mod in ("decouple", "starlette.config") and orig == "config":
@@ -213,7 +213,7 @@ def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[se
 class _ConfigExtractCtx:
     rel_path: str
     src: bytes
-    imports: ImportMap
+    imap: ImportMap
     index: RepoIndex
     consts: Mapping[str, str]
     starlette_vars: set[str]
@@ -384,7 +384,7 @@ def _extract_pydantic_settings(tree: Tree, cfg: _ConfigExtractCtx) -> None:
 
 def _extract_subscript_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     target_text = node_text(node.child_by_field_name("value"), cfg.src)
-    if not _is_os_environ(target_text, cfg.imports) or _is_env_write(node):
+    if not _is_os_environ(target_text, cfg.imap) or _is_env_write(node):
         return
     subscript_node = node.child_by_field_name("subscript")
     if (
@@ -403,10 +403,10 @@ def _extract_membership_config(node: Node, line: int, cfg: _ConfigExtractCtx) ->
     if len(node.named_children) < 2:
         return
     lhs, rhs = node.named_children[0], node.named_children[-1]
-    if not _is_os_environ(node_text(rhs, cfg.src), cfg.imports) or lhs.type != "string":
+    if not _is_os_environ(node_text(rhs, cfg.src), cfg.imap) or lhs.type != "string":
         return
     var = strip_quotes(node_text(lhs, cfg.src))
-    if var and not _if_body_reads_var(node, var, cfg.src, cfg.imports):
+    if var and not _if_body_reads_var(node, var, cfg.src, cfg.imap):
         name = _assigned_name(node, cfg.src, cfg.consts) or var
         _record_config_read(cfg, line, name, var, required=False)
 
@@ -535,11 +535,11 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     func_text = node_text(func_node, cfg.src)
     pos_args, kw_args = call_args(node)
 
-    is_os_getenv = _is_os_env_call(func_node, func_text, cfg.imports, cfg.src)
+    is_os_getenv = _is_os_env_call(func_node, func_text, cfg.imap, cfg.src)
     is_starlette_or_decouple = (
         func_text in cfg.starlette_vars
         or func_text in cfg.environs_vars
-        or (func_text == "decouple.config" and cfg.imports.has_package("decouple"))
+        or (func_text == "decouple.config" and cfg.imap.has_package("decouple"))
     )
     if is_os_getenv or is_starlette_or_decouple:
         _extract_env_call(
@@ -548,7 +548,7 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
         return
 
     env_hit = cfg.index.resolve_from_map(
-        cfg.rel_path, func_text, cfg.index.env_wrappers_by_file, cfg.imports
+        cfg.rel_path, func_text, cfg.index.env_wrappers_by_file, cfg.imap
     )
     if env_hit is not None:
         _extract_env_wrapper_call(node, line, env_hit[1], pos_args, kw_args, cfg)
@@ -559,7 +559,7 @@ def _extract_call_config(node: Node, line: int, cfg: _ConfigExtractCtx) -> None:
     if _extract_environs_method(func_node, line, pos_args, kw_args, node, cfg):
         return
 
-    is_file_open = func_text in ("open", "Path", "pathlib.Path") or cfg.imports.symbols.get(
+    is_file_open = func_text in ("open", "Path", "pathlib.Path") or cfg.imap.symbols.get(
         func_text
     ) == ("pathlib", "Path")
     if is_file_open and pos_args and pos_args[0].type == "string":
@@ -584,7 +584,7 @@ def extract_config_reads(
     cfg = _ConfigExtractCtx(
         rel_path=rel_path,
         src=src,
-        imports=imap,
+        imap=imap,
         index=index,
         consts=consts,
         starlette_vars=starlette_vars,

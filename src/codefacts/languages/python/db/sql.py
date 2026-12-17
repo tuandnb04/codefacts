@@ -89,7 +89,7 @@ def resolve_sql_expr(
                     parts.append(static_val)
                 else:
                     # Use a bind-parameter token rather than a string literal so sqlglot
-                    # Preserves valid SQL structure without emitting synthetic conditions
+                    # preserves valid SQL structure without emitting synthetic conditions
                     parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":
@@ -314,7 +314,7 @@ def extract_sql(
         if isinstance(parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except))
         else "write"
     )
-    # TODO: map CTE column projections instead of only excluding CTE names
+    # TODO: project CTE columns instead of skipping CTE names
     cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
     tables_in_query, alias_to_table = _collect_sql_tables(
         parsed, cte_names, rel_path, line, ctx, index, unresolved

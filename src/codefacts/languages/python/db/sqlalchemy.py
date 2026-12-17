@@ -431,7 +431,7 @@ def _collect_sa2_chain(
     if depth > 6:
         return None
     # In SA 2.0, `stmt = select(T); stmt = stmt.where(...)` stores reassignments sequentially
-    # In `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain
+    # in `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain
     if expr_node.type == "identifier":
         var_name = node_text(expr_node, src)
         rhs_list = scope.var_exprs.get(var_name, [])

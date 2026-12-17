@@ -171,7 +171,7 @@ def _build_sdk_call_ctx(file_ctx: _OutboundFileCtx, site: _CallSite) -> SdkCallC
         line=site.line,
         function=site.fn,
         src=file_ctx.src,
-        imports=file_ctx.imap,
+        imap=file_ctx.imap,
         index=file_ctx.index,
         scope=site.scope,
         sdk_vars=site.bindings.sdk_vars,

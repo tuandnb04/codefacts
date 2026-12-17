@@ -3,12 +3,9 @@
 from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TypeVar
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import ImportMap
-
-_T = TypeVar("_T")
 
 
 @dataclass
@@ -394,13 +391,13 @@ class RepoIndex:
                 return res
         return None
 
-    def resolve_from_map(
+    def resolve_from_map[T](
         self,
         from_rel: str,
         ref_text: str,
-        by_file: dict[tuple[str, str], _T],
+        by_file: dict[tuple[str, str], T],
         imap: ImportMap | None = None,
-    ) -> tuple[tuple[str, str], _T] | None:
+    ) -> tuple[tuple[str, str], T] | None:
         """Resolve a symbol reference to its entry in a `(rel_path, symbol) -> value` dict."""
         target = self.resolve_dotted_target(
             from_rel,
@@ -430,13 +427,13 @@ class RepoIndex:
                     queue.append(base_key)
         return result
 
-    def resolve_class_member(
+    def resolve_class_member[T](
         self,
         rel_path: str,
         class_name: str,
         member: str,
-        by_file: dict[tuple[str, str, str], _T],
-    ) -> _T | None:
+        by_file: dict[tuple[str, str, str], T],
+    ) -> T | None:
         """Resolve `(rel_path, class_name, member)` walking inherited base classes."""
         for cls_rel, cls_n in self.iter_class_mro(rel_path, class_name):
             key = (cls_rel, cls_n, member)

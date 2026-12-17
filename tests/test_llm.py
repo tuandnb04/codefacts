@@ -442,7 +442,7 @@ def test_snippet_cutter_window_near_eof(tmp_path: Path) -> None:
     fn_name, snippet = cutter.cut("big.py", 164)
     assert fn_name == "big_fn"
     assert "164:" in snippet
-    # Should keep full remaining budget (119 body lines + 1 import line) rather than half window.
+    # Keep the full remaining budget (119 body + 1 import) instead of halving the window.
     assert "46:" in snippet
     assert len(snippet.splitlines()) <= 122
 

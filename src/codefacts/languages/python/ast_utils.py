@@ -332,24 +332,24 @@ _IMPORT_CONTAINERS = frozenset(
 )
 
 
-def _add_import_statement(node: Node, src: bytes, imports: ImportMap) -> None:
+def _add_import_statement(node: Node, src: bytes, imap: ImportMap) -> None:
     for child in node.named_children:
         if child.type == "dotted_name":
             mod = node_text(child, src)
-            imports.all_modules.add(mod)
+            imap.all_modules.add(mod)
             if "." not in mod:
-                imports.module_aliases[mod] = mod
+                imap.module_aliases[mod] = mod
         elif child.type == "aliased_import":
             name_node = child.child_by_field_name("name")
             alias_node = child.child_by_field_name("alias")
             if name_node is not None:
                 mod = node_text(name_node, src)
-                imports.all_modules.add(mod)
+                imap.all_modules.add(mod)
                 if alias_node is not None:
-                    imports.module_aliases[node_text(alias_node, src)] = mod
+                    imap.module_aliases[node_text(alias_node, src)] = mod
 
 
-def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imports: ImportMap) -> None:
+def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imap: ImportMap) -> None:
     mod_node = node.child_by_field_name("module_name")
     raw_mod = node_text(mod_node, src) if mod_node is not None else ""
     dots = 0
@@ -358,21 +358,21 @@ def _add_import_from_statement(node: Node, src: bytes, rel_path: str, imports: I
         raw_mod = raw_mod.lstrip(".")
     full_mod = _resolve_relative_module(rel_path, dots, raw_mod)
     if full_mod:
-        imports.all_modules.add(full_mod)
+        imap.all_modules.add(full_mod)
     for child in node.named_children:
         if child == mod_node:
             continue
         if child.type == "wildcard_import":
-            if full_mod and full_mod not in imports.star_modules:
-                imports.star_modules.append(full_mod)
+            if full_mod and full_mod not in imap.star_modules:
+                imap.star_modules.append(full_mod)
         elif child.type in ("dotted_name", "identifier"):
             sym = node_text(child, src)
-            imports.symbols[sym] = (full_mod, sym)
+            imap.symbols[sym] = (full_mod, sym)
         elif child.type == "aliased_import":
             name_node = child.child_by_field_name("name")
             alias_node = child.child_by_field_name("alias")
             if name_node is not None and alias_node is not None:
-                imports.symbols[node_text(alias_node, src)] = (
+                imap.symbols[node_text(alias_node, src)] = (
                     full_mod,
                     node_text(name_node, src),
                 )
@@ -445,7 +445,7 @@ def _collect_param_types(scope_node: Node, src: bytes, scope: FunctionScope) -> 
             continue
         name_node = param.child_by_field_name("name")
         if name_node is None:
-            # Typed_parameter in tree-sitter-python has identifier as first child
+            # In tree-sitter-python, typed_parameter has no "name" field; use its first identifier
             name_node = next((c for c in param.named_children if c.type == "identifier"), None)
         type_node = param.child_by_field_name("type")
         if name_node is not None and type_node is not None:

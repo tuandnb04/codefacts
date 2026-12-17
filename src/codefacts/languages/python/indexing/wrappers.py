@@ -61,7 +61,7 @@ def _index_env_wrapper(
     body: Node,
     imap: ImportMap,
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> None:
     if not param_list:
         return
@@ -102,7 +102,7 @@ def _index_env_wrapper(
         if param_idx + 1 < len(param_list) and "default" in param_list[param_idx + 1]
         else None
     )
-    idx.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
+    index.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
         name=fn_name,
         var_param_idx=param_idx,
         var_param_name=matched_param,
@@ -118,7 +118,7 @@ def _index_dispatch_wrapper(
     body: Node,
     active_specs: dict[str, SdkSpec],
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> None:
     dispatch_methods = {m for spec in active_specs.values() for m in spec.dispatch_methods}
     for call_node in walk(body):
@@ -133,7 +133,7 @@ def _index_dispatch_wrapper(
                     obj_text = node_text(getattr_pos[0], src)
                     method_text = node_text(getattr_pos[1], src)
                     if obj_text in param_list and method_text in param_list:
-                        idx.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
+                        index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
                             name=fn_name,
                             obj_param_idx=param_list.index(obj_text),
                             method_param_idx=param_list.index(method_text),
@@ -146,7 +146,7 @@ def _index_dispatch_wrapper(
                 if call_pos and call_pos[0].type == "identifier":
                     endpoint_text = node_text(call_pos[0], src)
                     if endpoint_text in param_list:
-                        idx.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
+                        index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
                             name=fn_name,
                             obj_param_idx=param_list.index(obj_name),
                             method_param_idx=param_list.index(endpoint_text),
@@ -159,7 +159,7 @@ def _index_logger_factory(
     body: Node,
     imap: ImportMap,
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> None:
     if not any(imap.has_package(m) for m in LOGGER_IMPORT_MODULES):
         return
@@ -168,7 +168,7 @@ def _index_logger_factory(
             continue
         callee_short = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
         if callee_short in LOGGER_FACTORY_NAMES:
-            idx.logger_factories_by_file[(rel_path, fn_name)] = True
+            index.logger_factories_by_file[(rel_path, fn_name)] = True
             return
 
 
@@ -200,11 +200,11 @@ def resolve_direct_sdk_factory(
     rel_path: str,
     imap: ImportMap,
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> tuple[str, str] | None:
     """Resolve `factory(...)` against scoped Pass 1 `sdk_factories_by_file`."""
     callee_name = node_text(call_node.child_by_field_name("function"), src)
-    hit = idx.resolve_from_map(rel_path, callee_name, idx.sdk_factories_by_file, imap)
+    hit = index.resolve_from_map(rel_path, callee_name, index.sdk_factories_by_file, imap)
     if hit is None:
         return None
     factory_spec = hit[1]
@@ -217,14 +217,14 @@ def resolve_chained_sdk_factory(
     rel_path: str,
     imap: ImportMap,
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> tuple[str, str] | None:
     """Resolve `factory(...).resource(...)` chains against scoped Pass 1 `sdk_factories_by_file`."""
     root_expr, root_steps = unwind_call_chain(call_node, src)
     if root_expr.type != "call" or not root_steps:
         return None
     root_fn = node_text(root_expr.child_by_field_name("function"), src)
-    hit = idx.resolve_from_map(rel_path, root_fn, idx.sdk_factories_by_file, imap)
+    hit = index.resolve_from_map(rel_path, root_fn, index.sdk_factories_by_file, imap)
     if hit is None:
         return None
     factory_spec = hit[1]
@@ -265,7 +265,7 @@ def _find_assigned_rhs(body: Node, var_name: str, src: bytes) -> Node | None:
 
 
 def _extract_django_qs_factory_model(
-    ret_val: Node, rel_path: str, imap: ImportMap, src: bytes, idx: RepoIndex
+    ret_val: Node, rel_path: str, imap: ImportMap, src: bytes, index: RepoIndex
 ) -> tuple[str, str] | None:
     root, steps = unwind_call_chain(ret_val, src)
     if (
@@ -276,7 +276,7 @@ def _extract_django_qs_factory_model(
     ):
         return None
     model_ref = node_text(root.child_by_field_name("object"), src).strip()
-    model_info = idx.resolve_django_model(model_ref, rel_path, imap)
+    model_info = index.resolve_django_model(model_ref, rel_path, imap)
     if model_info is None:
         return None
     return (model_info.rel_path, model_info.name)
@@ -290,14 +290,14 @@ class _FileWrapperIndexer:
         imap: ImportMap,
         file_consts: ChainMap[str, str],
         active_specs: dict[str, SdkSpec],
-        idx: RepoIndex,
+        index: RepoIndex,
     ) -> None:
         self.rel_path = rel_path
         self.src = src
         self.imap = imap
         self.file_consts = file_consts
         self.active_specs = active_specs
-        self.idx = idx
+        self.index = index
 
     def index_function(self, node: Node) -> None:
         fn_name = node_text(node.child_by_field_name("name"), self.src)
@@ -306,11 +306,13 @@ class _FileWrapperIndexer:
         if body is None:
             return
 
-        _index_env_wrapper(self.rel_path, fn_name, param_list, body, self.imap, self.src, self.idx)
-        _index_dispatch_wrapper(
-            self.rel_path, fn_name, param_list, body, self.active_specs, self.src, self.idx
+        _index_env_wrapper(
+            self.rel_path, fn_name, param_list, body, self.imap, self.src, self.index
         )
-        _index_logger_factory(self.rel_path, fn_name, body, self.imap, self.src, self.idx)
+        _index_dispatch_wrapper(
+            self.rel_path, fn_name, param_list, body, self.active_specs, self.src, self.index
+        )
+        _index_logger_factory(self.rel_path, fn_name, body, self.imap, self.src, self.index)
 
         ret_type_node = node.child_by_field_name("return_type")
         is_method = bool(param_list and param_list[0] in ("self", "cls"))
@@ -322,16 +324,16 @@ class _FileWrapperIndexer:
                     r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", ret_type_str
                 )
                 if match_qs:
-                    model_info = self.idx.resolve_django_model(
+                    model_info = self.index.resolve_django_model(
                         match_qs.group(1), self.rel_path, self.imap
                     )
                     if model_info is not None:
                         m_key = (model_info.rel_path, model_info.name)
                         if is_method and cls_scope_name:
                             cls_key = (self.rel_path, cls_scope_name, fn_name)
-                            self.idx.class_qs_factories_by_file[cls_key] = m_key
+                            self.index.class_qs_factories_by_file[cls_key] = m_key
                         else:
-                            self.idx.qs_factories_by_file[(self.rel_path, fn_name)] = m_key
+                            self.index.qs_factories_by_file[(self.rel_path, fn_name)] = m_key
 
         self._index_return_artifacts(node, fn_name, param_list, body, is_method, cls_scope_name)
 
@@ -346,15 +348,17 @@ class _FileWrapperIndexer:
     ) -> ChainMap[str, str] | None:
         if ret_val.type == "call":
             qs_model_key = _extract_django_qs_factory_model(
-                ret_val, self.rel_path, self.imap, self.src, self.idx
+                ret_val, self.rel_path, self.imap, self.src, self.index
             )
             if qs_model_key is not None:
                 if is_method and cls_scope_name:
-                    self.idx.class_qs_factories_by_file.setdefault(
+                    self.index.class_qs_factories_by_file.setdefault(
                         (self.rel_path, cls_scope_name, fn_name), qs_model_key
                     )
                 else:
-                    self.idx.qs_factories_by_file.setdefault((self.rel_path, fn_name), qs_model_key)
+                    self.index.qs_factories_by_file.setdefault(
+                        (self.rel_path, fn_name), qs_model_key
+                    )
 
         if ret_val.type in (
             "string",
@@ -368,7 +372,7 @@ class _FileWrapperIndexer:
                 scope_consts = ChainMap(fn_scope.var_strings, self.file_consts)
             sql_val = eval_string_expr(ret_val, self.src, scope_consts)
             if sql_val and re.search(r"\b(SELECT|INSERT|UPDATE|DELETE)\b", sql_val, re.IGNORECASE):
-                self.idx.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
+                self.index.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
         return scope_consts
 
     def _index_return_log_and_sdk(
@@ -381,7 +385,7 @@ class _FileWrapperIndexer:
         if ret_val.type == "dictionary":
             templates = _extract_dict_log_templates(ret_val, self.src)
             if templates:
-                self.idx.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+                self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
             return
 
         if ret_val.type == "identifier":
@@ -389,11 +393,11 @@ class _FileWrapperIndexer:
             if rhs_node is not None and rhs_node.type == "dictionary":
                 templates = _extract_dict_log_templates(rhs_node, self.src)
                 if templates:
-                    self.idx.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+                    self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
             elif rhs_node is not None and rhs_node.type == "call" and self.active_specs:
                 matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
                 if matched_sdk:
-                    self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+                    self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                         sdk_name=matched_sdk
                     )
             return
@@ -406,7 +410,7 @@ class _FileWrapperIndexer:
                 if rhs_node is not None and rhs_node.type == "call":
                     matched_sdk = _match_sdk_factory(rhs_node, self.active_specs, self.src)
                     if matched_sdk:
-                        self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+                        self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                             sdk_name=matched_sdk
                         )
                         break
@@ -437,7 +441,7 @@ class _FileWrapperIndexer:
                     arg_id = node_text(pos_args[svc_idx], self.src)
                     if arg_id in param_list:
                         svc_param_idx = param_list.index(arg_id)
-            self.idx.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+            self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                 sdk_name=matched_sdk,
                 service_hint=svc_hint,
                 service_param_idx=svc_param_idx,
@@ -466,18 +470,18 @@ class _FileWrapperIndexer:
             self._index_return_log_and_sdk(ret_val, fn_name, param_list, body)
 
 
-def index_functions(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> None:
+def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
     """Index env_wrappers, dispatch_wrappers, qs_factories, log_helpers, sdk_factories, sql."""
     specs = get_sdk_specs()
     for rel_path, (src, tree) in trees.items():
-        imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
-        file_consts = idx.resolve_consts_for_file(rel_path, imap)
+        imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        file_consts = index.resolve_consts_for_file(rel_path, imap)
         active_specs = {
             sdk_name: sdk_spec
             for sdk_name, sdk_spec in specs.items()
             if any(imap.has_package(imp) for imp in sdk_spec.imports)
         }
-        indexer = _FileWrapperIndexer(rel_path, src, imap, file_consts, active_specs, idx)
+        indexer = _FileWrapperIndexer(rel_path, src, imap, file_consts, active_specs, index)
         for node in walk(tree.root_node):
             if node.type == "function_definition":
                 indexer.index_function(node)
@@ -489,10 +493,10 @@ def _index_init_assignments(
     method_body: Node,
     imap: ImportMap,
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> None:
-    file_consts = idx.resolve_consts_for_file(rel_path, imap)
-    cfg_names, _ = idx.resolve_config_scope(rel_path, imap, set())
+    file_consts = index.resolve_consts_for_file(rel_path, imap)
+    cfg_names, _ = index.resolve_config_scope(rel_path, imap, set())
     for sub in walk(method_body):
         if sub.type != "assignment":
             continue
@@ -506,7 +510,7 @@ def _index_init_assignments(
         if attr_name == "extra" and assign_right.type == "dictionary":
             templates = _extract_dict_log_templates(assign_right, src)
             if templates:
-                idx.class_extra_fields_by_file[(rel_path, class_name)] = templates
+                index.class_extra_fields_by_file[(rel_path, class_name)] = templates
         elif assign_right.type == "call":
             callee_name = node_text(assign_right.child_by_field_name("function"), src)
             callee_short = callee_name.split(".")[-1]
@@ -520,30 +524,30 @@ def _index_init_assignments(
                         base_cfg = base_text
                     elif base_node.type == "string":
                         base_pfx = strip_quotes(base_text)
-                idx.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
+                index.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
                     base_cfg,
                     base_pfx,
                 )
             elif callee_short and callee_short[0].isupper():
-                idx.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
+                index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
         else:
             str_val = eval_string_expr(assign_right, src, file_consts)
             if str_val is not None:
-                idx.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
+                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
             elif assign_right.type == "identifier" and node_text(assign_right, src) in cfg_names:
-                idx.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = node_text(
+                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = node_text(
                     assign_right, src
                 )
 
 
 def index_class_attributes(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> None:
     """Populate class_attr_types, class_string_attrs, class_extra_fields, class_http_clients."""
     for rel_path, cls_node, src, _bases in raw_classes:
-        imap = idx.imports_by_file.get(rel_path) or ImportMap()
-        file_consts = idx.resolve_consts_for_file(rel_path, imap)
+        imap = index.imports_by_file.get(rel_path) or ImportMap()
+        file_consts = index.resolve_consts_for_file(rel_path, imap)
         class_name = node_text(cls_node.child_by_field_name("name"), src)
         body = cls_node.child_by_field_name("body")
         if body is None:
@@ -566,13 +570,13 @@ def index_class_attributes(
                                 .split(".")[-1]
                             )
                             if type_clean:
-                                idx.class_attr_types_by_file[(rel_path, class_name, attr_name)] = (
-                                    type_clean
-                                )
+                                index.class_attr_types_by_file[
+                                    (rel_path, class_name, attr_name)
+                                ] = type_clean
                         if right is not None:
                             str_val = eval_string_expr(right, src, file_consts)
                             if str_val is not None:
-                                idx.class_string_attrs_by_file[
+                                index.class_string_attrs_by_file[
                                     (rel_path, class_name, attr_name)
                                 ] = str_val
             elif stmt.type == "function_definition":
@@ -581,7 +585,7 @@ def index_class_attributes(
                 if method_body is None:
                     continue
                 if method_name == "__init__":
-                    _index_init_assignments(rel_path, class_name, method_body, imap, src, idx)
+                    _index_init_assignments(rel_path, class_name, method_body, imap, src, index)
                 elif method_name == "extra":
                     for sub in walk(method_body):
                         if sub.type == "return_statement" and sub.named_children:
@@ -589,7 +593,7 @@ def index_class_attributes(
                             if ret_val.type == "dictionary":
                                 templates = _extract_dict_log_templates(ret_val, src)
                                 if templates:
-                                    idx.class_extra_fields_by_file[(rel_path, class_name)] = (
+                                    index.class_extra_fields_by_file[(rel_path, class_name)] = (
                                         templates
                                     )
                                 break
@@ -601,7 +605,7 @@ def _collect_local_sdks(
     imap: ImportMap,
     specs: dict[str, SdkSpec],
     src: bytes,
-    idx: RepoIndex,
+    index: RepoIndex,
 ) -> dict[str, tuple[str, str]]:
     local_sdks: dict[str, tuple[str, str]] = {}
     for sub in walk(body):
@@ -619,11 +623,11 @@ def _collect_local_sdks(
         target_name = node_text(assign_left, src)
         callee_name = node_text(assign_right.child_by_field_name("function"), src)
         callee_short = callee_name.split(".")[-1]
-        direct_factory = resolve_direct_sdk_factory(assign_right, rel_path, imap, src, idx)
+        direct_factory = resolve_direct_sdk_factory(assign_right, rel_path, imap, src, index)
         if direct_factory is not None:
             local_sdks[target_name] = direct_factory
             continue
-        chained_factory = resolve_chained_sdk_factory(assign_right, rel_path, imap, src, idx)
+        chained_factory = resolve_chained_sdk_factory(assign_right, rel_path, imap, src, index)
         if chained_factory is not None:
             local_sdks[target_name] = chained_factory
             continue
@@ -638,21 +642,22 @@ def _collect_local_sdks(
     return local_sdks
 
 
-def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) -> None:
+def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
     """Propagate intra-file SDK client bindings into called function parameters."""
     specs = get_sdk_specs()
     for rel_path, (src, tree) in trees.items():
-        imap = idx.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
+        imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         active_specs = {
             sdk_name: sdk_spec
             for sdk_name, sdk_spec in specs.items()
             if any(imap.has_package(imp) for imp in sdk_spec.imports)
         }
         has_imported_factory = any(
-            idx.resolve_from_map(rel_path, local_name, idx.sdk_factories_by_file, imap) is not None
+            index.resolve_from_map(rel_path, local_name, index.sdk_factories_by_file, imap)
+            is not None
             for local_name in imap.symbols
         )
-        has_local_factory = any(f == rel_path for (f, _fn) in idx.sdk_factories_by_file)
+        has_local_factory = any(f == rel_path for (f, _fn) in index.sdk_factories_by_file)
         if not active_specs and not has_imported_factory and not has_local_factory:
             continue
         fn_defs: dict[str, list[str]] = {}
@@ -670,7 +675,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) ->
             body = node.child_by_field_name("body")
             if body is None:
                 continue
-            local_sdks = _collect_local_sdks(body, rel_path, imap, specs, src, idx)
+            local_sdks = _collect_local_sdks(body, rel_path, imap, specs, src, index)
             if not local_sdks:
                 continue
             for sub in walk(body):
@@ -685,11 +690,11 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], idx: RepoIndex) ->
                     if arg_node.type == "identifier" and arg_idx < len(callee_params):
                         arg_name = node_text(arg_node, src)
                         if arg_name in local_sdks:
-                            idx.fn_param_sdks[(rel_path, callee, callee_params[arg_idx])] = (
+                            index.fn_param_sdks[(rel_path, callee, callee_params[arg_idx])] = (
                                 local_sdks[arg_name]
                             )
                 for kw_name, arg_node in call_kwargs.items():
                     if arg_node.type == "identifier" and kw_name in callee_params:
                         arg_name = node_text(arg_node, src)
                         if arg_name in local_sdks:
-                            idx.fn_param_sdks[(rel_path, callee, kw_name)] = local_sdks[arg_name]
+                            index.fn_param_sdks[(rel_path, callee, kw_name)] = local_sdks[arg_name]

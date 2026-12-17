@@ -25,7 +25,7 @@ class _UrlResolveCtx:
 
 def split_url(raw: str, config_names: set[str]) -> tuple[str, str]:
     """Split a static URL string into (base_config_name, path)."""
-    # Drop query strings so route templates normalize consistently
+    # Strip query strings before normalizing routes
     cleaned = raw.split("?", 1)[0].strip()
     if not cleaned:
         return "", ""
@@ -99,7 +99,7 @@ def _resolve_fstring_attr(
 def _resolve_fstring(node: Node, uctx: _UrlResolveCtx) -> list[tuple[str, str]]:
     parts: list[str] = []
     base_found = ""
-    # Keep leading base interpolation (e.g. `f"{API_BASE}/v1"`) as `base` instead of inlining
+    # Keep a leading config var (e.g. f"{API_BASE}/v1") in base instead of inlining it
     for child in node.children:
         if child.type == "string_content":
             parts.append(node_text(child, uctx.src))
@@ -170,7 +170,7 @@ def _resolve_call_url(node: Node, uctx: _UrlResolveCtx, depth: int) -> list[tupl
         attr = node_text(func_node.child_by_field_name("attribute"), uctx.src)
         obj_node = func_node.child_by_field_name("object")
         if attr == "format" and obj_node is not None and obj_node.type == "string":
-            # TODO: handle str.format(**kwargs) named placeholders in addition to positional args
+            # TODO: support named placeholders in str.format(**kwargs)
             template = strip_quotes(node_text(obj_node, uctx.src))
             resolved_args: list[tuple[str, str]] = []
             for arg_node in call_pos_args:

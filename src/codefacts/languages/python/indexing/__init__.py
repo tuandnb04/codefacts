@@ -48,16 +48,16 @@ __all__ = [
 _LOGGING_PKG_HINTS = ("logging", "pythonjsonlogger", "structlog", "loguru", "colorlog")
 
 
-def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
+def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
     """Return True if an AST expression reads env vars, config libs, or mounted secret files."""
     for sub in walk(expr):
         if sub.type == "subscript":
             val_text = node_text(sub.child_by_field_name("value"), src)
-            if val_text == "os.environ" or imports.symbols.get(val_text) == ("os", "environ"):
+            if val_text == "os.environ" or imap.symbols.get(val_text) == ("os", "environ"):
                 return True
         elif sub.type == "call":
             callee = node_text(sub.child_by_field_name("function"), src)
-            sym_mod, sym_orig = imports.symbols.get(callee, ("", ""))
+            sym_mod, sym_orig = imap.symbols.get(callee, ("", ""))
             if callee in ("os.getenv", "os.environ.get", "os.environ.setdefault") or (
                 sym_mod == "os" and sym_orig == "getenv"
             ):
@@ -69,10 +69,10 @@ def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
             ) or callee in ("starlette.config.Config", "decouple.config"):
                 return True
             if callee in ("Config", "config") and (
-                imports.has_package("starlette.config") or imports.has_package("decouple")
+                imap.has_package("starlette.config") or imap.has_package("decouple")
             ):
                 return True
-            if imports.has_package("environs") and "." in callee:
+            if imap.has_package("environs") and "." in callee:
                 return True
             if callee in ("open", "Path", "pathlib.Path") or (
                 sym_mod == "pathlib" and sym_orig == "Path"
@@ -86,12 +86,12 @@ def _expr_reads_config(expr: Node, src: bytes, imports: ImportMap) -> bool:
     return False
 
 
-def _expr_creates_http_client(expr: Node, src: bytes, imports: ImportMap) -> bool:
+def _expr_creates_http_client(expr: Node, src: bytes, imap: ImportMap) -> bool:
     """Return True if an AST expression instantiates a tracked HTTP client."""
     for sub in walk(expr):
         if sub.type == "call":
             callee = node_text(sub.child_by_field_name("function"), src)
-            if is_http_client_ctor(callee, imports):
+            if is_http_client_ctor(callee, imap):
                 return True
     return False
 
@@ -120,7 +120,7 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
             if pair_val.type == "string":
                 if not any(ch.type == "interpolation" for ch in pair_val.children):
                     return strip_quotes(node_text(pair_val, src))
-                # Normalize dynamic template parts (e.g. `org_{slug}`) to `default` for matching
+                # Replace dynamic template segments (e.g. org_{slug}) with "default"
                 parts = [
                     "default" if ch.type == "interpolation" else node_text(ch, src)
                     for ch in pair_val.children

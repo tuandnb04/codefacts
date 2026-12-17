@@ -61,7 +61,7 @@ def _score_fact_kinds(
     for out_key, data_key in _FACT_SPECS:
         preds: list[dict[str, Any]] = facts_data.get(data_key, [])
         golds: list[dict[str, Any]] = truth_data.get(data_key, [])
-        # Greedy 1-to-1 match keeps duplicate predictions from double-counting one gold fact
+        # 1-to-1 greedy match so duplicate predictions cannot count the same gold fact twice
         matched_g: set[int] = set()
         tp = 0
         for p in preds:

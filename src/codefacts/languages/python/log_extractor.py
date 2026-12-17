@@ -239,7 +239,7 @@ class _LogExtractor:
             return True
         if not self.has_log_ctx:
             return False
-        # Split into identifier tokens so unrelated names like "catalog" or "dialog" do not match
+        # Match whole tokens so "catalog" or "dialog" does not match "log"
         tokens = ident_tokens(obj_text)
         return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 

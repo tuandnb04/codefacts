@@ -424,7 +424,7 @@ class _ExprResolver:
                 return self.index.django_models_by_file.get(model_key)
         if var_name in self.scope.param_types:
             target_name = self.scope.param_types[var_name]
-            # Note: if parameter is typed `qs: QuerySet[Order]` or `order: Order`, resolve it
+            # Handle typed params such as qs: QuerySet[Order] or order: Order
             resolved = self.index.resolve_django_model(target_name, self.rel_path, self.imap)
             if resolved is not None:
                 return resolved

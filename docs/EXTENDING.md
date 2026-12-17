@@ -1,22 +1,22 @@
 # Extending `codefacts`
 
-Adding a new language or outbound client SDK does not require touching the core pipeline (`cli.py`, `scanner.py`, `schema.py`, `scorer.py`).
+Adding a language or client SDK does not require changes to `cli.py`, `scanner.py`, `schema.py`, or `scorer.py`.
 
-## Pipeline overview
+## Pipeline
 
-`scanner.py` walks the target directory deterministically, skips test/vendor/build/generated paths, and hashes each file with `sha256`. `pipeline.py` runs Pass 1 (`index_repo`), incremental cache reuse (`cache.py`), Pass 2 (`extract_file`), and optional `--llm` resolution (`llm/resolver.py`).
+`scanner.py` walks the repo, skips test/vendor/build/generated paths, and hashes each file with `sha256`. `pipeline.py` runs `index_repo` (Pass 1), loads `--previous` cache entries (`cache.py`), runs `extract_file` on changed files (Pass 2), and optionally runs `--llm` (`llm/resolver.py`).
 
-Each analyzer implements `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
+Analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
 
 - `suffixes: frozenset[str]`
-- `index_repo(files, ctx) -> None` for repo-wide symbol, model, and wrapper indexing
+- `index_repo(files, ctx) -> None` for repo-wide models, symbols, and wrappers
 - `extract_file(rel_path, abs_path, ctx) -> FileFacts` for per-file extraction
 
 `CodeFactsReport` (`src/codefacts/schema.py`) merges `FileFacts`, deduplicates entries, and sorts every array by `(file, line)`.
 
 ## Adding a language
 
-1. Add a package under `src/codefacts/languages/<lang>/` (for example `src/codefacts/languages/go/`).
+1. Create `src/codefacts/languages/<lang>/` (for example `src/codefacts/languages/go/`).
 2. Implement `LanguageAnalyzer`:
 
    ```python
@@ -46,11 +46,11 @@ Each analyzer implements `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
        register_analyzer(GoAnalyzer)
    ```
 
-For `--llm` function-level snippet cutting on the new language, also register a `SnippetLanguageSpec` via `register_snippet_language(...)` in `src/codefacts/llm/snippets.py`.
+If `--llm` should cut function-level snippets for the new language, also register a `SnippetLanguageSpec` via `register_snippet_language(...)` in `src/codefacts/llm/snippets.py`.
 
-## Plugging in an LLM provider
+## Custom LLM hook
 
-`codefacts` never hard-codes an LLM provider or makes direct network calls. Pass a `CompleteFn` (`Callable[[str, str], str]`) via Python or `CODEFACTS_LLM_HOOK`:
+`codefacts` makes no direct network calls and does not hard-code a provider. Pass a `CompleteFn` (`Callable[[str, str], str]`) from Python or via `CODEFACTS_LLM_HOOK`:
 
 ```python
 from codefacts import extract_repo
@@ -58,15 +58,13 @@ from codefacts import extract_repo
 report = extract_repo(repo_path, llm_complete=my_complete_fn)
 ```
 
-Or from the CLI:
-
 ```bash
 CODEFACTS_LLM_HOOK=my_pkg.llm:complete codefacts extract ./repo --out facts.json --llm
 ```
 
-## Adding an outbound client SDK
+## Adding a client SDK
 
-Declare an `SdkSpec` (`src/codefacts/registry.py`) and register it with `register_sdk_spec`:
+Define an `SdkSpec` (`src/codefacts/registry.py`) and register it with `register_sdk_spec`:
 
 ```python
 from codefacts.registry import SdkSpec, register_sdk_spec
@@ -81,4 +79,4 @@ register_sdk_spec(
 )
 ```
 
-For builder-style SDKs that terminate a resource chain with a specific method (such as `.execute()`), set `terminal_method="execute"`; set `infer_untyped_dispatch=True` if helper functions pass untyped resource objects. Built-in Python SDK specs live in `src/codefacts/languages/python/client_specs.py`.
+Set `terminal_method="execute"` for builder-style SDKs that end a chain with one call, and `infer_untyped_dispatch=True` when helpers pass untyped resource objects. Built-in Python specs are in `src/codefacts/languages/python/client_specs.py`.

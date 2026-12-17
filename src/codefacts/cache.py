@@ -1,10 +1,4 @@
-"""Incremental cache helpers for --previous.
-
-Three-step flow:
-1. load_previous_cache(): read the old facts.json and check if it is still valid.
-2. partition_files(): split current repo files into changed vs unchanged by sha256.
-3. reuse_cached_facts(): copy old facts for unchanged files into a FileFacts bundle.
-"""
+"""Incremental cache helpers for --previous (validate, diff by sha256, and reuse facts)."""
 
 import json
 from pathlib import Path
@@ -38,12 +32,12 @@ def partition_files(
     previous: CodeFactsReport | None,
 ) -> tuple[list[FileEntry], set[str]]:
     """Split current files into (changed_or_new, unchanged_rel_paths) using sha256."""
-    # TODO: track cross-file deps so editing a model/wrapper invalidates unchanged callers
+    # TODO: track cross-file deps so model/wrapper edits invalidate callers
     if previous is None:
         return list(files), set()
     changed: list[FileEntry] = []
     unchanged: set[str] = set()
-    # Iterating over current `files` naturally drops deleted files from both outputs
+    # Deleted files drop out because we only walk the current file list
     for rel, abs_path, digest in files:
         if previous.files.get(rel) == digest:
             unchanged.add(rel)
