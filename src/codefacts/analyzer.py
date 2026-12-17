@@ -82,7 +82,7 @@ class AnalyzerContext:
         """Resolve a table name against the --tables whitelist when provided.
 
         Falls back to bare-name and underscore-normalized matching when unambiguous,
-        preferring `public.<bare>` if multiple schemas share the same bare name.
+        preferring public.<bare> if multiple schemas share the same bare name.
         """
         if not self.tables:
             return raw_table

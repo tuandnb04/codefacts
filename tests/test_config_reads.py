@@ -241,17 +241,29 @@ y = e.str("NOT_AN_ENVIRONS_READ")
     assert data["config_reads"] == []
 
 
-def test_env_kwargs_constants_pop_and_django_environ(extract: ExtractFn) -> None:
+def test_os_env_kwargs_constants_and_pop(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os
-import environ
 
 KEY = "MY_API_KEY"
 A = os.getenv(key="KW_VAR", default="1")
 B = os.getenv(KEY)
 C = os.environ[KEY]
 D = os.environ.pop("POP_VAR", None)
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["KW_VAR"]["default"] == "1"
+    assert by_var["MY_API_KEY"]["name"] in ("B", "C")
+    assert by_var["POP_VAR"]["name"] == "D"
+
+
+def test_django_environ_methods_and_isolation(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import environ
 
 env = environ.Env()
 SECRET = env("SECRET_KEY")
@@ -271,9 +283,6 @@ x = e.bool("NOT_DJANGO_ENVIRON")
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
-    assert by_var["KW_VAR"]["default"] == "1"
-    assert by_var["MY_API_KEY"]["name"] in ("B", "C")
-    assert by_var["POP_VAR"]["name"] == "D"
     assert by_var["SECRET_KEY"]["required"] is True
     assert by_var["DEBUG"]["default"] == "False"
     assert by_var["DATABASE_URL"]["name"] == "DATABASES.default"
@@ -281,17 +290,26 @@ x = e.bool("NOT_DJANGO_ENVIRON")
     assert "NOT_DJANGO_ENVIRON" not in by_var
 
 
-def test_environ_in_guard_with_getenv_and_non_in_comparison(extract: ExtractFn) -> None:
+def test_environ_in_guard_with_getenv_dedup(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os
 if "FEATURE_Y" in os.environ:
     FLAG_Y = os.getenv("FEATURE_Y", "off")
-IS_EQ = "NOT_IN_OP" == os.environ
 """
         }
     )
     by_var = [c for c in data["config_reads"] if c["variable"] == "FEATURE_Y"]
     assert len(by_var) == 1
     assert by_var[0]["name"] == "FLAG_Y"
+
+
+def test_non_in_environ_comparison_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+IS_EQ = "NOT_IN_OP" == os.environ
+"""
+        }
+    )
     assert not any(c["variable"] == "NOT_IN_OP" for c in data["config_reads"])

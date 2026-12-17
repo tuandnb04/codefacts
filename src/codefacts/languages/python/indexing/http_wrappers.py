@@ -16,6 +16,7 @@ from codefacts.languages.python.ast_utils import (
     param_names,
     parse_imports,
     quoted_text,
+    unwrap_decorated,
     walk,
     walk_scope,
 )
@@ -52,12 +53,8 @@ def _find_wrapper_base_config(
     return ""
 
 
-def _find_url_param_idx(
-    url_node: Node, params: list[str], src: bytes, *, skip_self: bool = False
-) -> int | None:
+def _find_url_param_idx(url_node: Node, params: list[str], src: bytes) -> int | None:
     for param_idx, param_name in enumerate(params):
-        if skip_self and param_name in ("self", "cls"):
-            continue
         if contains_identifier(url_node, param_name, src):
             return param_idx
     return None
@@ -116,7 +113,6 @@ def _index_http_wrappers[K](
     out: dict[K, HttpWrapperSpec],
     index: RepoIndex,
     *,
-    skip_self_param: bool,
     resolve_callee: Callable[[str, ImportMap, str, bytes, Node], HttpWrapperSpec | None],
 ) -> None:
     for entry in entries:
@@ -152,9 +148,7 @@ def _index_http_wrappers[K](
             )
             if url_node is None:
                 continue
-            param_idx = _find_url_param_idx(
-                url_node, entry.params, entry.src, skip_self=skip_self_param
-            )
+            param_idx = _find_url_param_idx(url_node, entry.params, entry.src)
             if param_idx is None:
                 continue
             client_base = client_pair[0] if client_pair is not None else ""
@@ -213,11 +207,12 @@ def index_http_wrappers(
         if body is None:
             continue
         for stmt in body.named_children:
-            if stmt.type != "function_definition":
+            target = unwrap_decorated(stmt)
+            if target.type != "function_definition":
                 continue
-            method_name = field_text(stmt, "name", src)
-            raw_params = param_names(stmt, src)
-            method_body = stmt.child_by_field_name("body")
+            method_name = field_text(target, "name", src)
+            raw_params = param_names(target, src)
+            method_body = target.child_by_field_name("body")
             if method_body is None or not raw_params or raw_params[0] not in ("self", "cls"):
                 continue
             call_params = raw_params[1:]
@@ -255,7 +250,6 @@ def index_http_wrappers(
         class_entries,
         index.outbound.class_http_wrappers_by_file,
         index,
-        skip_self_param=False,
         resolve_callee=_resolve_self_callee,
     )
 
@@ -297,6 +291,5 @@ def index_http_wrappers(
         mod_entries,
         index.outbound.http_wrappers_by_file,
         index,
-        skip_self_param=True,
         resolve_callee=_resolve_mod_callee,
     )

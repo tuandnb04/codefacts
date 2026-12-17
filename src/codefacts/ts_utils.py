@@ -57,7 +57,7 @@ def walk_scope(scope_node: Node, stop_types: Collection[str]) -> list[Node]:
 def contains_identifier(
     node: Node | None, ident: str, src: bytes, *, ident_type: str = "identifier"
 ) -> bool:
-    """Return True if an AST subtree references `ident` as an identifier node."""
+    """Return True if an AST subtree references ident as an identifier node."""
     if node is None or not ident:
         return False
     return any(cur.type == ident_type and node_text(cur, src) == ident for cur in walk(node))
@@ -71,7 +71,7 @@ def enclosing_name(
     class_types: Collection[str],
     include_self: bool = False,
 ) -> str:
-    """Build dotted `Class.method` / `function` / `<module>` name from enclosing AST nodes."""
+    """Build dotted Class.method / function / <module> name from enclosing AST nodes."""
     parts: list[str] = []
     cur: Node | None = node if include_self else node.parent
     while cur is not None:

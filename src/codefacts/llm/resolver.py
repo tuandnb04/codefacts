@@ -120,7 +120,7 @@ def resolve_with_llm(
 
 
 def load_complete_fn_hook(hook_spec: str | None = None) -> CompleteFn | None:
-    """Load `module:attr` from CODEFACTS_LLM_HOOK (or hook_spec) via importlib."""
+    """Load module:attr from CODEFACTS_LLM_HOOK (or hook_spec) via importlib."""
     raw_spec = hook_spec if hook_spec is not None else os.environ.get("CODEFACTS_LLM_HOOK", "")
     spec = raw_spec.strip()
     if not spec:

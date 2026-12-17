@@ -35,7 +35,6 @@ class PythonAnalyzer:
     suffixes: frozenset[str] = frozenset({".py"})
 
     def __init__(self) -> None:
-        register_python_builtins()
         self._trees = TreeCache(PY_LANGUAGE)
         self._index = RepoIndex()
 

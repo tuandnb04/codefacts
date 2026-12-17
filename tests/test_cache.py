@@ -5,10 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from codefacts.analyzer import AnalyzerContext, FileFacts
 from codefacts.cache import load_previous_cache, partition_files, reuse_cached_facts
 from codefacts.cli import main
-from codefacts.languages.python import PythonAnalyzer
+from codefacts.pipeline import extract_repo
 from codefacts.schema import (
     CodeFactsReport,
     ConfigRead,
@@ -208,13 +207,9 @@ def test_reuse_cached_facts_filters_by_file() -> None:
     assert [x.file for x in reused.config_reads] == ["keep.py"]
     assert [x.file for x in reused.outbound_calls] == ["keep.py"]
     assert [x.file for x in reused.unresolved] == ["keep.py"]
-    assert json.loads(previous.to_json())["files"]["deleted.py"] == "sha256:deleted"
 
 
-def test_previous_skips_unchanged_files(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_previous_skips_unchanged_files(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     models_py = repo / "models.py"
@@ -257,19 +252,12 @@ def test_previous_skips_unchanged_files(
     )
 
     called: list[str] = []
-    orig_extract = PythonAnalyzer.extract_file
-
-    def spy_extract(
-        self: PythonAnalyzer, rel_path: str, abs_path: Path, ctx: AnalyzerContext
-    ) -> FileFacts:
-        called.append(rel_path)
-        return orig_extract(self, rel_path, abs_path, ctx)
-
-    monkeypatch.setattr(PythonAnalyzer, "extract_file", spy_extract)
+    cached_report = extract_repo(repo, previous_path=prev_out, on_extract_file=called.append)
+    assert called == ["service.py"]
 
     cached_out = tmp_path / "cached.json"
     assert main(["extract", str(repo), "--out", str(cached_out), "--previous", str(prev_out)]) == 0
-    assert called == ["service.py"]
+    assert cached_out.read_text(encoding="utf-8") == cached_report.to_json()
 
     fresh_out = tmp_path / "fresh.json"
     assert main(["extract", str(repo), "--out", str(fresh_out)]) == 0

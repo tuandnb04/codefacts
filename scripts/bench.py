@@ -11,9 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codefacts.analyzer import AnalyzerContext, CompleteFn, FileFacts
+from codefacts.analyzer import CompleteFn
 from codefacts.cli import main as codefacts_main
-from codefacts.languages.python import PythonAnalyzer
 from codefacts.llm import load_complete_fn_hook
 from codefacts.llm.resolver import estimate_tokens
 from codefacts.pipeline import extract_repo
@@ -82,26 +81,13 @@ def _check_previous_cache(ms_dir: Path, tmp_root: Path) -> tuple[bool, bool]:
     target.write_text(target.read_text(encoding="utf-8") + "\n# bench-edit\n", encoding="utf-8")
 
     called: list[str] = []
-    orig_extract = PythonAnalyzer.extract_file
-
-    def spy_extract(
-        self: PythonAnalyzer, rel_path: str, abs_path: Path, ctx: AnalyzerContext
-    ) -> FileFacts:
-        called.append(rel_path)
-        return orig_extract(self, rel_path, abs_path, ctx)
-
-    PythonAnalyzer.extract_file = spy_extract  # type: ignore[method-assign]
-    try:
-        cached_out = tmp_root / "prev_cached.json"
-        rc = codefacts_main(
-            ["extract", str(repo_copy), "--out", str(cached_out), "--previous", str(prev_out)]
-        )
-    finally:
-        PythonAnalyzer.extract_file = orig_extract  # type: ignore[method-assign]
+    cached_report = extract_repo(repo_copy, previous_path=prev_out, on_extract_file=called.append)
+    cached_out = tmp_root / "prev_cached.json"
+    cached_out.write_text(cached_report.to_json(), encoding="utf-8", newline="\n")
 
     fresh_out = tmp_root / "prev_fresh.json"
     rc_fresh = codefacts_main(["extract", str(repo_copy), "--out", str(fresh_out)])
-    single_ok = rc == 0 and called == [rel_target]
+    single_ok = called == [rel_target]
     bytes_ok = rc_fresh == 0 and cached_out.read_bytes() == fresh_out.read_bytes()
     return single_ok, bytes_ok
 
@@ -167,8 +153,7 @@ def _bench_microservices(
         "src/loadgenerator/",
     )
 
-    def _is_python_fact(k: str, x: dict[str, Any]) -> bool:
-        del k
+    def _is_python_fact(_k: str, x: dict[str, Any]) -> bool:
         return str(x.get("file", "")).startswith(py_dirs)
 
     py_scores = score_reports(

@@ -1,5 +1,6 @@
 """Pass 1 repository index for Python: ORM models, schemas, wrappers, and helpers."""
 
+from collections import ChainMap
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from codefacts.languages.python.ast_utils import (
     rel_path_to_modules,
     strip_quotes,
     unwrap_assignment,
+    unwrap_decorated,
     unwrap_parens,
     walk,
     walk_scope,
@@ -154,7 +156,7 @@ def _collect_scope_string_defaults(
 def _extract_sa_default_schema(
     tree: Tree, src: bytes, tables: Sequence[str] = ()
 ) -> tuple[int, str] | None:
-    """Extract default schema from AST `schema_translate_map={None: ...}` if present."""
+    """Extract default schema from AST schema_translate_map={None: ...} if present."""
     scope_cache: dict[int, tuple[dict[str, str], dict[str, Node]]] = {}
     best: tuple[int, str] | None = None
 
@@ -323,7 +325,8 @@ def _index_module_assignments(
     raw_var_instantiations: list[tuple[str, str, str]],
 ) -> None:
     imports = index.imports_by_file[rel_path]
-    consts = index.resolve_consts_for_file(rel_path, imports)
+    local_consts = dict(index.constants_by_file.get(rel_path, {}))
+    consts = ChainMap(local_consts, *index.resolve_consts_for_file(rel_path, imports).maps)
     for stmt in tree.root_node.named_children:
         if stmt.type == "if_statement":
             _index_if_branch_constants(stmt, rel_path, src, index, imports)
@@ -337,7 +340,7 @@ def _index_module_assignments(
         var_name, right = pair
         str_val = eval_string_expr(right, src, consts)
         if str_val is not None:
-            consts.maps[0][var_name] = str_val
+            local_consts[var_name] = str_val
             index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
         if _expr_reads_config(right, src, imports):
@@ -534,12 +537,8 @@ def build_repo_index(
         for mod in rel_path_to_modules(rel_path):
             index.module_to_files.setdefault(mod, []).append(rel_path)
         for stmt in tree.root_node.named_children:
-            target = (
-                stmt.child_by_field_name("definition")
-                if stmt.type == "decorated_definition"
-                else stmt
-            )
-            if target is not None and target.type == "function_definition":
+            target = unwrap_decorated(stmt)
+            if target.type == "function_definition":
                 fn_name = field_text(target, "name", src)
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)

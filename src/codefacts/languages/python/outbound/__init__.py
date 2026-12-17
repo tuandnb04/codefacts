@@ -251,7 +251,7 @@ def _handle_http_client_call(
         step_pos_args,
         step_kwargs,
         file_ctx.src,
-        request_attrs=tuple(sorted(HTTP_REQUEST_METHODS)),
+        request_attrs=HTTP_REQUEST_METHODS,
     )
 
     if self_client_pair is not None:

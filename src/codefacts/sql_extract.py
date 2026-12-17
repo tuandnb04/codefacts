@@ -14,7 +14,7 @@ SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|MERGE)\b", re.IGNOREC
 def _parse_sql_statement(
     sql_text: str, *, file: str, line: int, unresolved: list[UnresolvedItem]
 ) -> sql_exp.Expr | None:
-    # Try Postgres dialect first (supports `$1` parameters), then fall back to generic SQL
+    # Try Postgres dialect first (supports $1 parameters), then fall back to generic SQL
     try:
         return sqlglot.parse_one(sql_text, read="postgres")
     except Exception:

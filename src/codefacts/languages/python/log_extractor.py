@@ -40,7 +40,7 @@ _LOGGER_PARAM_TYPES = frozenset({"Logger", "BoundLogger", "FilteringBoundLogger"
 _STDLIB_LOG_KWARGS = frozenset({"extra", "exc_info", "stack_info", "stacklevel", "msg", "args"})
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class _LogFileCtx:
     rel_path: str
     tree: Tree

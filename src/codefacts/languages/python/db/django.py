@@ -97,8 +97,8 @@ def _map_django_relation_field(
     *,
     negated: bool = False,
 ) -> None:
-    # Filtering by `fk__id` or `fk__pk` uses the local FK column without joining.
-    # Deeper traversal (`fk__col`) requires a join and emits a separate read on the target table.
+    # Filtering by fk__id or fk__pk uses the local FK column without joining.
+    # Deeper traversal (fk__col) requires a join and emits a separate read on the target table.
     first_seg = segments[0]
     if first_seg in model.fk_targets and len(segments) == 2 and segments[1] in ("pk", "id"):
         real_col = model.fk_columns.get(first_seg, f"{first_seg}_id")
@@ -288,7 +288,7 @@ def extract_django_chain(
     )
 
     if has_both:
-        # `get_or_create` / `update_or_create` first query by filters, then insert/update a row
+        # get_or_create / update_or_create first query by filters, then insert/update a row
         call.add_access(
             "read",
             table,

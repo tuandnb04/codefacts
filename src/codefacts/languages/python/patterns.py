@@ -12,7 +12,7 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.constants import CONFIG_LIB_MODULES
 from codefacts.ts_utils import MOUNTED_CONFIG_PREFIXES
 
-HTTP_REQUEST_METHODS = frozenset({"request", "send_request"})
+HTTP_REQUEST_METHODS: tuple[str, ...] = ("request", "send_request")
 
 _DIRECT_HTTP_CLIENT_CTORS = frozenset(
     {
@@ -36,7 +36,7 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
         return imap.has_package("requests") and not imap.symbols.get("Session", ("", ""))[
             0
         ].startswith("sqlalchemy")
-    # Bare `Client()` / `AsyncClient()` may belong to other SDKs unless imported from httpx
+    # Bare Client() / AsyncClient() may belong to other SDKs unless imported from httpx
     if callee_name in ("Client", "AsyncClient"):
         return imap.has_package("httpx") and imap.symbols.get(callee_name, ("", ""))[0] in (
             "",

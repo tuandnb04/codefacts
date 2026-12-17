@@ -1,3 +1,5 @@
+"""Per-file and per-scope context objects for Python outbound_calls."""
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
@@ -8,7 +10,7 @@ from codefacts.registry import SdkSpec
 from codefacts.schema import OutboundCall, UnresolvedItem
 
 
-@dataclass
+@dataclass(slots=True)
 class ScopeBindings:
     sdk_vars: dict[str, tuple[str, str]] = field(default_factory=dict)
     grpc_stubs: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -30,7 +32,7 @@ class ScopeBindings:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class CallSite:
     line: int
     fn: str
@@ -43,7 +45,7 @@ class CallSite:
         return self.fn.split(".")[-1]
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class OutboundFileCtx:
     rel_path: str
     src: bytes

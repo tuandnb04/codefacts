@@ -302,30 +302,68 @@ def outer() -> None:
     assert "leaked_key" not in names
 
 
-def test_extra_subscript_lineage_and_bound_json_dumps(extract: ExtractFn) -> None:
+def test_extra_subscript_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
             "logs/models.py": _ORDER_MODEL,
-            "logs/svc.py": """import json
-import logging
-import structlog
+            "logs/svc.py": """import logging
 from logs.models import Order
 
 logger = logging.getLogger(__name__)
-slog = structlog.get_logger()
 
 def handle(order: Order) -> None:
     extra = {}
     extra["order_status"] = order.status
     logger.info("subscript", extra=extra)
+""",
+        }
+    )
+    lws = data["log_writes"]
+    assert len(lws) == 1
+    assert lws[0]["fields"] == [{"name": "order_status", "from": "public.logs_order.status"}]
 
+
+def test_bound_logger_json_dumps_lineage(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "logs/models.py": _ORDER_MODEL,
+            "logs/svc.py": """import json
+import structlog
+from logs.models import Order
+
+slog = structlog.get_logger()
+
+def handle(order: Order) -> None:
     b = slog.bind(req_id="1")
     b.info(json.dumps({"order_status": order.status}))
 """,
         }
     )
     lws = data["log_writes"]
-    assert len(lws) == 2
-    assert lws[0]["fields"] == [{"name": "order_status", "from": "public.logs_order.status"}]
-    fmap1 = {f["name"]: f["from"] for f in lws[1]["fields"]}
-    assert fmap1 == {"req_id": "", "order_status": "public.logs_order.status"}
+    assert len(lws) == 1
+    fmap = {f["name"]: f["from"] for f in lws[0]["fields"]}
+    assert fmap == {"req_id": "", "order_status": "public.logs_order.status"}
+
+
+def test_exception_property_extra_lineage(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "logs/svc.py": """import logging
+
+logger = logging.getLogger(__name__)
+
+class QuotaError(Exception):
+    @property
+    def extra(self) -> dict:
+        return {"quota": 100}
+
+def handle() -> None:
+    try:
+        pass
+    except QuotaError as err:
+        logger.warning("exceeded", extra=err.extra)
+"""
+        }
+    )
+    assert len(data["log_writes"]) == 1
+    assert data["log_writes"][0]["fields"] == [{"name": "quota", "from": ""}]

@@ -447,7 +447,39 @@ def run(uid: str) -> None:
     assert paths == ["https://api.example.com/v1/{uid}"]
 
 
-def test_url_reassignment_rstrip_and_format_kwargs(extract: ExtractFn) -> None:
+def test_url_reassignment_and_branching(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """import os
+import requests
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+
+def run(item_id: str, sandbox: bool) -> None:
+    url = f"{API_BASE}/v1/items"
+    url = url + f"/{item_id}"
+    requests.get(url)
+
+    if sandbox:
+        branch_url = "https://sandbox.example.com/v1"
+    else:
+        branch_url = "https://prod.example.com/v1"
+    requests.post(branch_url)
+
+    base = API_BASE
+    requests.get(f"{base}/v1/a")
+"""
+        }
+    )
+    calls = [(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]]
+    assert ("GET", "API_BASE", "/v1/items/{item_id}") in calls
+    assert not any("/v1/items/{item_id}/{item_id}" in p for _, _, p in calls)
+    assert ("POST", "", "https://sandbox.example.com/v1") in calls
+    assert ("POST", "", "https://prod.example.com/v1") in calls
+    assert ("GET", "API_BASE", "/v1/a") in calls
+
+
+def test_url_rstrip_and_format_kwargs(extract: ExtractFn) -> None:
     data = extract(
         {
             "app.py": """import os
@@ -460,20 +492,7 @@ class Settings:
 
 settings = Settings()
 
-def run(item_id: str, sandbox: bool) -> None:
-    url = f"{API_BASE}/v1/items"
-    url = url + f"/{item_id}"
-    requests.get(url)
-
-    branch_url = "https://sandbox.example.com/v1" if sandbox else "https://prod.example.com/v1"
-    if sandbox:
-        branch_url = "https://sandbox.example.com/v1"
-    else:
-        branch_url = "https://prod.example.com/v1"
-    requests.post(branch_url)
-
-    base = API_BASE
-    requests.get(f"{base}/v1/a")
+def run(item_id: str) -> None:
     requests.get(f"{API_BASE.rstrip('/')}/v1/b")
     requests.get(f"{str(settings.PAYMENTS_URL).rstrip('/')}/v1/c")
     requests.put("{base}/v1/{item_id}".format(base=API_BASE, item_id=item_id))
@@ -481,14 +500,43 @@ def run(item_id: str, sandbox: bool) -> None:
         }
     )
     calls = [(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]]
-    assert ("GET", "API_BASE", "/v1/items/{item_id}") in calls
-    assert not any("/v1/items/{item_id}/{item_id}" in p for _, _, p in calls)
-    assert ("POST", "", "https://sandbox.example.com/v1") in calls
-    assert ("POST", "", "https://prod.example.com/v1") in calls
-    assert ("GET", "API_BASE", "/v1/a") in calls
     assert ("GET", "API_BASE", "/v1/b") in calls
     assert ("GET", "PAYMENTS_URL", "/v1/c") in calls
     assert ("PUT", "API_BASE", "/v1/{item_id}") in calls
+
+
+def test_decorated_class_http_wrapper(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import requests
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+
+def retry(fn):
+    return fn
+
+class ApiClient:
+    def __init__(self) -> None:
+        self.session = requests.Session()
+        self.base_url = API_BASE
+
+    @retry
+    def _request(self, method: str, path: str) -> None:
+        self.session.request(method, f"{self.base_url}{path}")
+
+    def ping(self) -> None:
+        self._request("GET", "/health")
+"""
+        }
+    )
+    assert any(
+        c["function"] == "ApiClient.ping"
+        and c["method"] == "GET"
+        and c["base"] == "API_BASE"
+        and c["path"] == "/health"
+        for c in data["outbound_calls"]
+    )
 
 
 def test_sdk_chained_and_subresource_calls(extract: ExtractFn) -> None:

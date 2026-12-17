@@ -60,6 +60,7 @@ __all__ = [
     "strip_quotes",
     "unwind_call_chain",
     "unwrap_assignment",
+    "unwrap_decorated",
     "unwrap_parens",
     "walk",
     "walk_scope",
@@ -94,6 +95,14 @@ def unwrap_assignment(stmt: Node) -> Node | None:
         if expr.type == "assignment":
             return expr
     return None
+
+
+def unwrap_decorated(stmt: Node) -> Node:
+    if stmt.type == "decorated_definition":
+        defn = stmt.child_by_field_name("definition")
+        if defn is not None:
+            return defn
+    return stmt
 
 
 def iter_assignments(body: Node) -> list[Node]:
@@ -179,7 +188,7 @@ def call_args(call_node: Node) -> tuple[list[Node], dict[str, Node]]:
 
 
 def iter_params(fn_node: Node, src: bytes) -> list[tuple[str, str]]:
-    """Return ordered `(name, clean_type_or_empty)` pairs for a function_definition node."""
+    """Return ordered (name, clean_type_or_empty) pairs for a function_definition node."""
     params_n = fn_node.child_by_field_name("parameters")
     if params_n is None:
         return []
@@ -211,7 +220,7 @@ def param_names(fn_node: Node, src: bytes) -> list[str]:
 
 
 def alias_target_name(alias_node: Node | None, src: bytes) -> str:
-    """Return identifier name from an `as` alias target node, or empty string."""
+    """Return identifier name from an 'as' alias target node, or empty string."""
     if alias_node is None:
         return ""
     target = alias_node.named_children[0] if alias_node.named_children else alias_node
@@ -225,7 +234,7 @@ def iter_dict_literal_entries(
     *,
     splat_vars: list[str] | None = None,
 ) -> list[tuple[str, Node]]:
-    """Flatten nested dictionary literals into `(dotted_key, leaf_value_node)` pairs."""
+    """Flatten nested dictionary literals into (dotted_key, leaf_value_node) pairs."""
     entries: list[tuple[str, Node]] = []
     for pair in dict_node.named_children:
         if pair.type == "dictionary_splat" and splat_vars is not None:
@@ -275,7 +284,7 @@ def is_outermost_chain_call(node: Node) -> bool:
 
 
 def unwind_call_chain(call_node: Node, src: bytes) -> tuple[Node, list[CallStep]]:
-    """Unwind `root.m1(...).m2(...)` into (root_node, [(m1, call1, pos1, kw1), ...])."""
+    """Unwind root.m1(...).m2(...) into (root_node, [(m1, call1, pos1, kw1), ...])."""
     steps: list[CallStep] = []
     cur: Node = call_node
     while cur.type == "call":
@@ -500,7 +509,7 @@ def extract_generic_type_arg(
     container_names: Iterable[str],
     src: bytes,
 ) -> str:
-    """Extract the inner type argument name from `Container[T]` or `Container['T']` AST nodes."""
+    """Extract the inner type argument name from Container[T] or Container['T'] AST nodes."""
     if node is None:
         return ""
     targets = set(container_names)
@@ -525,7 +534,7 @@ def extract_generic_type_arg(
 
 
 def extract_from_queryset_arg(superclasses: Node | None, src: bytes) -> str:
-    """Extract `QS` from `Manager.from_queryset(QS)` in a class superclasses AST node."""
+    """Extract QS from Manager.from_queryset(QS) in a class superclasses AST node."""
     if superclasses is None:
         return ""
     for cur in walk(superclasses):
@@ -595,7 +604,7 @@ def _record_assignment(
             scope.var_strings.pop(var_name, None)
         return
 
-    # Track the first unpacked identifier (e.g. `obj, created = Model.objects.get_or_create(...)`)
+    # Track the first unpacked identifier (e.g. obj, created = Model.objects.get_or_create(...))
     if (
         left is not None
         and left.type in ("pattern_list", "tuple_pattern")

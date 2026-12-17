@@ -1,3 +1,5 @@
+"""Shared context and helpers for Python DB extractors."""
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -15,7 +17,7 @@ from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class DbCallContext:
     """Shared per-call-site state passed across DB target resolution and emission."""
 

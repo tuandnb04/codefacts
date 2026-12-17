@@ -7,9 +7,9 @@ import pytest
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main
-from codefacts.llm import LlmStats, load_complete_fn_hook, load_prompt_blob, resolve_with_llm
+from codefacts.llm import LlmStats, load_complete_fn_hook, load_llm_blob, resolve_with_llm
 from codefacts.llm.snippets import SnippetCutter
-from codefacts.pipeline import _load_llm_blob, _load_rules_blob, extract_repo
+from codefacts.pipeline import _load_rules_blob, extract_repo
 from codefacts.schema import (
     CodeFactsReport,
     DbAccess,
@@ -27,11 +27,12 @@ def fake_cli_hook(system: str, user: str) -> str:
     return "[]"
 
 
-def test_load_prompt_blob_normalized() -> None:
-    blob = load_prompt_blob()
+def test_load_llm_blob_normalized() -> None:
+    blob = load_llm_blob()
     assert b"\r\n" not in blob
-    assert b"SYSTEM_PROMPT" in blob
-    assert blob == load_prompt_blob()
+    assert b"prompts.py\x00" in blob
+    assert b"resolver.py\x00" in blob
+    assert blob == load_llm_blob()
 
 
 def test_rules_blob_excludes_prompts() -> None:
@@ -39,11 +40,6 @@ def test_rules_blob_excludes_prompts() -> None:
     assert b"llm/prompts.py\x00" not in blob
     assert b"llm/resolver.py\x00" not in blob
     assert b"cache.py\x00" not in blob
-
-    llm_blob = _load_llm_blob()
-    assert b"\r\n" not in llm_blob
-    assert b"prompts.py\x00" in llm_blob
-    assert b"resolver.py\x00" in llm_blob
 
 
 @pytest.mark.parametrize("spec", ["not_a_valid_spec", "tests.test_llm:__name__"])
@@ -460,7 +456,7 @@ def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
         "def run(qs, val):\n    return qs.filter(email=val)\n",
         encoding="utf-8",
     )
-    extra_tables = [f"extra_{i:02d}" for i in range(25)]
+    extra_tables = [f"aaa_extra_{i:02d}" for i in range(50)]
     table_schemas: dict[str, set[str]] = {t: {"id", "email", "status"} for t in extra_tables}
     table_schemas["invoices"] = {"id", "email", "total_cents"}
 
@@ -498,7 +494,9 @@ def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
         return "[]"
 
     resolve_with_llm(report, ctx, fake_complete)
-    assert prompts and all("invoices" in p for p in prompts)
+    assert prompts
+    assert "invoices" in prompts[0]
+    assert "aaa_extra_00" not in prompts[0]
 
 
 def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:

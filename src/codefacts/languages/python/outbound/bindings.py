@@ -349,7 +349,7 @@ def _bind_assignment_client(
 
 
 def bind_scope_vars(scope_node: Node, fn_name: str, file_ctx: OutboundFileCtx) -> ScopeBindings:
-    """Bind SDK, gRPC, HTTP, Redis, Kafka, and AMQP client variables in scope_node."""
+    """Bind outbound client variables and config objects within scope_node."""
     bindings = ScopeBindings()
     grpc_channels: dict[str, str] = {}
     _bind_param_clients(scope_node, fn_name, file_ctx, bindings)

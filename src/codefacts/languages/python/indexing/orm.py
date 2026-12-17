@@ -21,6 +21,7 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     strip_quotes,
     unwrap_assignment,
+    unwrap_decorated,
     walk,
 )
 from codefacts.languages.python.indexing.models import (
@@ -576,11 +577,12 @@ def _index_querysets_and_bindings(
         key = (rel_path, cname)
         cls_imap = index.imports_by_file.get(rel_path)
         for stmt in body.named_children:
-            if stmt.type == "function_definition" and (
+            target = unwrap_decorated(stmt)
+            if target.type == "function_definition" and (
                 key in index.orm.django_models_by_file or key in index.orm.queryset_models_by_file
             ):
-                mname = field_text(stmt, "name", src)
-                mbody = stmt.child_by_field_name("body")
+                mname = field_text(target, "name", src)
+                mbody = target.child_by_field_name("body")
                 if mbody is not None and _method_body_has_django_write(mbody, src):
                     index.orm.django_write_methods_by_file.setdefault(key, set()).add(mname)
                     owner_key = index.orm.queryset_models_by_file.get(key)
@@ -596,7 +598,7 @@ def _index_querysets_and_bindings(
                 if model_info is not None and not model_info.abstract:
                     m_key = (model_info.rel_path, model_info.name)
                     index.orm.class_model_bindings_by_file.setdefault(key, []).append(m_key)
-                    # Propagate `model = X` onto base classes for `self.model.objects`.
+                    # Propagate model = X onto base classes for self.model.objects.
                     for base_key in index.iter_class_mro(rel_path, cname)[1:]:
                         index.orm.class_model_bindings_by_file.setdefault(base_key, []).append(
                             m_key

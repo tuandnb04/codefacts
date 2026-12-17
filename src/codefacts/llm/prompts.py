@@ -1,6 +1,5 @@
 """Prompt templates for optional LLM resolution of db_access and log_write items."""
 
-from pathlib import Path
 
 SYSTEM_PROMPT = (
     "Return a JSON array only (no markdown fences or commentary). "
@@ -41,7 +40,3 @@ Return a JSON array of objects:
 [{{"name": "<field_name>", "from": "<table.column from schema or empty string>"}}]
 Return [] if uncertain."""
 
-
-def load_prompt_blob() -> bytes:
-    """Return normalized prompt file bytes for deterministic analyzer_version hashing."""
-    return Path(__file__).read_bytes().replace(b"\r\n", b"\n")

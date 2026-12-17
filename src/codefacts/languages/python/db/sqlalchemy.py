@@ -40,7 +40,7 @@ _SA_SESSION_TYPES = frozenset(
 def _is_sa_session_type_name(param_type: str, imap: ImportMap) -> bool:
     if not param_type:
         return False
-    # Disambiguate `requests.Session` from `sqlalchemy.orm.Session`
+    # Disambiguate requests.Session from sqlalchemy.orm.Session
     if param_type == "Session":
         return not imap.symbols.get("Session", ("", ""))[0].startswith("requests")
     if param_type in _SA_SESSION_TYPES:
@@ -255,7 +255,7 @@ def _resolve_joined_model(
     join_arg: Node,
     primary: SqlAlchemyModelInfo,
     call: DbCallContext,
-    join_cols: list[str],
+    join_cols: list[str] | None,
 ) -> SqlAlchemyModelInfo | None:
     src, index, rel_path, imap = call.src, call.index, call.rel_path, call.imap
     if join_arg.type == "attribute":
@@ -272,7 +272,7 @@ def _resolve_joined_model(
             )
             if joined_model is not None and owner.name == primary.name:
                 fk_col = owner.fk_columns.get(joined_model.table.split(".")[-1])
-                if fk_col:
+                if fk_col and join_cols is not None:
                     join_cols.append(fk_col)
             return joined_model
         return None
@@ -309,7 +309,7 @@ def _append_joined_model(
     target_node: Node,
     primary: SqlAlchemyModelInfo,
     call: DbCallContext,
-    join_cols: list[str],
+    join_cols: list[str] | None,
     joined_models: list[SqlAlchemyModelInfo],
 ) -> None:
     joined_model = _resolve_joined_model(target_node, primary, call, join_cols)
@@ -335,7 +335,7 @@ def _collect_sa_option_joins(
             continue
         opt_pos_args, _ = call_args(opt_call)
         if opt_pos_args and opt_pos_args[0].type == "attribute":
-            _append_joined_model(opt_pos_args[0], primary, call, [], joined_models)
+            _append_joined_model(opt_pos_args[0], primary, call, None, joined_models)
 
 
 def _collect_sa_chain_clauses(
@@ -380,8 +380,8 @@ def _collect_sa2_chain(
     if depth > 6:
         return None
     limits = var_limits if var_limits is not None else {}
-    # In SA 2.0, `stmt = select(T); stmt = stmt.where(...)` stores reassignments sequentially
-    # in `scope.var_exprs[var]`; walk backwards per variable via `var_limits`.
+    # In SA 2.0, stmt = select(T); stmt = stmt.where(...) stores reassignments sequentially
+    # in scope.var_exprs[var]; walk backwards per variable via var_limits.
     if expr_node.type == "identifier":
         var_name = node_text(expr_node, src)
         rhs_list = scope.var_exprs.get(var_name, [])
@@ -481,7 +481,7 @@ def _emit_sa_query_chain(
 
 
 def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
-    """Handle SQLAlchemy 2.0 select(Model)/update(Model)/delete(Model)/insert(Model)."""
+    """Handle SQLAlchemy 2.0 select/update/delete/insert statements."""
     target = _resolve_sa2_target(expr_node, call)
     if target is None:
         return False
@@ -579,7 +579,7 @@ def try_sqlalchemy_chain(
     step_names: list[str],
     call: DbCallContext,
 ) -> bool:
-    """Handle SQLAlchemy session.query / add / get / bulk_* / execute chains."""
+    """Handle SQLAlchemy session query, write, bulk, and execute chains."""
     if not _is_sqlalchemy_session_var(root_text, call.scope, call.imap, call.src):
         return False
 

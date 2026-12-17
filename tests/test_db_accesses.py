@@ -556,13 +556,19 @@ def test_resolve_table_multi_schema(
 def test_sqlalchemy_ignores_docstring_markers(extract: ExtractFn) -> None:
     data = extract(
         {
-            "app.py": """class HelperOnly:
+            "app.py": """from sqlalchemy.orm import Session
+
+class HelperOnly:
     '''Docstring mentioning __tablename__ and Column("x") is not a model.'''
     pass
+
+def run(session: Session) -> None:
+    session.query(HelperOnly).all()
 """
         }
     )
-    assert not any("helper" in d["table"] for d in data["db_accesses"])
+    assert data["db_accesses"] == []
+    assert len([u for u in data["unresolved"] if u["kind"] == "db_access"]) == 1
 
 
 def test_sqlalchemy_schema_qualified_fk_join(extract: ExtractFn) -> None:
@@ -782,8 +788,6 @@ class Widget(AppModelBase):
     name = Column(String)
 
 def run(session: Session) -> None:
-    class LocalShadow:
-        session = {}
     session.query(Widget).filter(Widget.name == "x").all()
 """
     }
@@ -805,6 +809,32 @@ def run(session: Session) -> None:
 
     with_wl = extract(files_no_default, tables=["tenant_prod.widget"])
     assert any(d["table"] == "tenant_prod.widget" for d in with_wl["db_accesses"])
+
+
+def test_nested_class_attr_does_not_shadow_session_param(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa_shadow.py": """from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Widget(Base):
+    __tablename__ = "widget"
+    id = Column(Integer, primary_key=True)
+    name = Column(String)
+
+def run(session: Session) -> None:
+    class LocalShadow:
+        session = {}
+    session.query(Widget).filter(Widget.name == "x").all()
+"""
+        }
+    )
+    assert any(
+        d["table"] == "widget" and d["filter_columns"] == ["name"] for d in data["db_accesses"]
+    )
 
 
 def test_raw_sql_subquery_where_scope(extract: ExtractFn) -> None:
@@ -863,7 +893,7 @@ def run() -> None:
     assert [d["table"] for d in data["db_accesses"]] == ["public.rootorder"]
 
 
-def test_sqlalchemy_multimodel_and_reversed_comparison(extract: ExtractFn) -> None:
+def test_sqlalchemy_multimodel_query(extract: ExtractFn) -> None:
     data = extract(
         {
             "sa_multi.py": """from sqlalchemy import Column, Integer, String, select
@@ -882,7 +912,7 @@ class User(Base):
     id = Column(Integer, primary_key=True)
 
 def run(session: Session) -> None:
-    session.query(Order, User).filter("open" == Order.status, User.id == 1).all()
+    session.query(Order, User).filter(Order.status == "open", User.id == 1).all()
     session.execute(select(Order, User).where(Order.id == 2, User.id == 3))
 """
         }
@@ -894,10 +924,10 @@ def run(session: Session) -> None:
     assert len(q_users) == 2
 
 
-def test_sa_func_count_and_multi_var_sa2_chain(extract: ExtractFn) -> None:
+def test_sqlalchemy_reversed_literal_comparison(extract: ExtractFn) -> None:
     data = extract(
         {
-            "sa_extra.py": """from sqlalchemy import Column, Integer, String, func, select
+            "sa_rev.py": """from sqlalchemy import Column, Integer, String
 from sqlalchemy.orm import DeclarativeBase, Session
 
 class Base(DeclarativeBase):
@@ -909,31 +939,72 @@ class Order(Base):
     status = Column(String)
 
 def run(session: Session) -> None:
+    session.query(Order).filter("open" == Order.status).all()
+"""
+        }
+    )
+    assert data["db_accesses"][0]["filter_columns"] == ["status"]
+    assert data["db_accesses"][0]["conditions"] == ["status = 'open'"]
+
+
+def test_sqlalchemy_func_count_query(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa_count.py": """from sqlalchemy import Column, Integer, func
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+
+def run(session: Session) -> None:
     _ = session.query(func.count(Order)).scalar()
+"""
+        }
+    )
+    assert len(data["db_accesses"]) == 1
+    assert data["db_accesses"][0]["table"] == "orders"
+    assert data["db_accesses"][0]["op"] == "read"
+
+
+def test_sqlalchemy_v2_multi_var_chain(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa_chain.py": """from sqlalchemy import Column, Integer, String, select
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+
+def run(session: Session) -> None:
     stmt1 = select(Order).where(Order.status == "open")
     stmt2 = stmt1.where(Order.id == 1)
     session.execute(stmt2)
 """
         }
     )
-    dbs = data["db_accesses"]
-    assert len(dbs) == 2
-    assert any(d["filter_columns"] == ["id", "status"] for d in dbs)
+    assert len(data["db_accesses"]) == 1
+    assert data["db_accesses"][0]["filter_columns"] == ["id", "status"]
 
 
-def test_method_local_does_not_leak_and_non_write_prefix(extract: ExtractFn) -> None:
+def test_django_non_write_method_prefix(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": """from django.db import models
 
 class Order(models.Model):
     status = models.CharField(max_length=20)
-    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
-    total = models.Field(net_amount_field="total_net_amount")
 
     def create_context(self) -> dict:
-        local_val = "SHOULD_NOT_BE_ENUM"
-        return {"v": local_val}
+        return {"v": self.status}
 """,
             "app/views.py": """from app.models import Order
 
@@ -943,3 +1014,73 @@ def run() -> None:
         }
     )
     assert not any(d["op"] == "write" for d in data["db_accesses"])
+
+
+def test_django_backing_field_lineage(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Order(models.Model):
+    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    total = models.Field(net_amount_field="total_net_amount")
+""",
+            "app/views.py": """import logging
+from app.models import Order
+
+logger = logging.getLogger(__name__)
+
+def run(order: Order) -> None:
+    logger.info("total", extra={"amt": order.total_net_amount})
+""",
+        }
+    )
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "amt", "from": "public.app_order.total_net_amount"}
+    ]
+
+
+def test_method_local_string_not_indexed_as_class_enum(tmp_path: Path) -> None:
+    from codefacts.languages.python import PythonAnalyzer
+
+    models_py = tmp_path / "models.py"
+    models_py.write_text(
+        """class Order:
+    DEFAULT_STATUS = "OPEN"
+
+    def create_context(self) -> dict:
+        local_val = "SHOULD_NOT_BE_ENUM"
+        return {"v": local_val}
+""",
+        encoding="utf-8",
+    )
+    analyzer = PythonAnalyzer()
+    analyzer.index_repo([("models.py", models_py, "sha256:dummy")], AnalyzerContext(root=tmp_path))
+    enums = analyzer._index.enum_values_by_file
+    assert enums[("models.py", "Order", "DEFAULT_STATUS")] == "OPEN"
+    assert ("models.py", "Order", "local_val") not in enums
+
+
+def test_django_decorated_write_method(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models, transaction
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
+
+    @transaction.atomic
+    def mark_paid(self) -> None:
+        self.save()
+""",
+            "app/views.py": """from app.models import Order
+
+def run(order: Order) -> None:
+    order.mark_paid()
+""",
+        }
+    )
+    assert any(
+        d["file"] == "app/models.py" and d["table"] == "public.app_order" and d["op"] == "write"
+        for d in data["db_accesses"]
+    )

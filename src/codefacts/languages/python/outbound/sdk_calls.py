@@ -105,7 +105,7 @@ def _dispatch_ref_target(
 def try_dispatch_wrapper(
     node: Node, file_ctx: OutboundFileCtx, site: CallSite
 ) -> OutboundCall | None:
-    """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
+    """Resolve make_call(client, 'method', ...) style dynamic SDK wrappers."""
     fn_ref = callee_text(node, file_ctx.src)
     hit = file_ctx.index.resolve_from_map(
         file_ctx.rel_path, fn_ref, file_ctx.index.outbound.dispatch_wrappers_by_file, file_ctx.imap
@@ -189,7 +189,7 @@ def try_module_sdk_call(
     file_ctx: OutboundFileCtx,
     site: CallSite,
 ) -> bool:
-    """Handle module-style SDK calls like `stripe.Customer.create(...)`."""
+    """Handle module-style SDK calls like stripe.Customer.create(...)."""
     root_parts = root_text.split(".")
     root_base, root_attrs = root_parts[0], root_parts[1:]
     for sdk_name, spec in file_ctx.active_specs.items():

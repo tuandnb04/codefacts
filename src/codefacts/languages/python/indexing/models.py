@@ -342,7 +342,7 @@ class RepoIndex:
         *,
         predicate: Callable[[str, str], bool] | None = None,
     ) -> tuple[str, str] | None:
-        """Resolve `sym` or `mod.sym` in from_rel to (defining_file, symbol_name)."""
+        """Resolve sym or mod.sym in from_rel to (defining_file, symbol_name)."""
         if "." not in ref_text:
             return self.resolve_symbol_target(from_rel, ref_text, imap, predicate=predicate)
         base, attr = ref_text.rsplit(".", 1)
@@ -370,7 +370,7 @@ class RepoIndex:
         keys: Container[tuple[str, str]],
         imap: ImportMap | None = None,
     ) -> tuple[str, str] | None:
-        """Resolve a symbol reference to a `(rel_path, symbol)` key in `keys`."""
+        """Resolve a symbol reference to a (rel_path, symbol) key in keys."""
         return self.resolve_dotted_target(
             from_rel,
             ref_text,
@@ -385,7 +385,7 @@ class RepoIndex:
         by_file: dict[tuple[str, str], T],
         imap: ImportMap | None = None,
     ) -> tuple[tuple[str, str], T] | None:
-        """Resolve a symbol reference to its entry in a `(rel_path, symbol) -> value` dict."""
+        """Resolve a symbol reference to its entry in a (rel_path, symbol) -> value dict."""
         target = self.resolve_in_keys(from_rel, ref_text, by_file, imap)
         if target is not None:
             return target, by_file[target]
@@ -409,7 +409,7 @@ class RepoIndex:
         )
 
     def iter_class_mro(self, rel_path: str, class_name: str) -> list[tuple[str, str]]:
-        """Yield `(rel_path, class_name)` and its base classes in BFS order (bounded)."""
+        """Return (rel_path, class_name) and its base classes in BFS order (bounded)."""
         if not class_name:
             return []
         result: list[tuple[str, str]] = []
@@ -433,7 +433,7 @@ class RepoIndex:
         member: str,
         by_file: dict[tuple[str, str, str], T],
     ) -> T | None:
-        """Resolve `(rel_path, class_name, member)` walking inherited base classes."""
+        """Resolve (rel_path, class_name, member) walking inherited base classes."""
         for cls_rel, cls_n in self.iter_class_mro(rel_path, class_name):
             key = (cls_rel, cls_n, member)
             if key in by_file:
@@ -506,7 +506,7 @@ class RepoIndex:
         )
 
     def find_django_model_by_app(self, app_label: str, model_name: str) -> DjangoModelInfo | None:
-        """Find a Django model by exact `(app_label, model_name)`."""
+        """Find a Django model by exact (app_label, model_name)."""
         for cand in self.orm.django_models_by_name.get(model_name, ()):
             if cand.app_label == app_label:
                 return cand
@@ -630,7 +630,7 @@ class RepoIndex:
         names: set[str] = set(self.config.vars_by_file.get(rel_path, ()))
         objects: dict[str, set[str]] = {}
 
-        # Local `var = SettingsClass()` instances in this file
+        # Local var = SettingsClass() instances in this file
         for (f_rel, var_name), cls_key in self.config.var_classes_by_file.items():
             if f_rel == rel_path and cls_key in self.config.classes_by_file:
                 objects[var_name] = set(self.config.classes_by_file[cls_key])

@@ -85,7 +85,7 @@ _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_di
 
 
 def iter_q_calls(node: Node, src: bytes) -> list[tuple[Node, bool]]:
-    """Return all `(Q(...) call, is_negated)` pairs nested within `node`."""
+    """Return all (Q(...) call, is_negated) pairs nested within node."""
     results: list[tuple[Node, bool]] = []
     stack: list[tuple[Node, bool]] = [(node, False)]
     while stack:
@@ -148,7 +148,7 @@ def _resolve_through_model(
     rel_path: str = "",
     imap: ImportMap | None = None,
 ) -> DjangoModelInfo | None:
-    """Resolve `Model.m2m_field.through` to a synthetic DjangoModelInfo."""
+    """Resolve Model.m2m_field.through to a synthetic DjangoModelInfo."""
     if expr_node.type != "attribute":
         return None
     if field_text(expr_node, "attribute", src) != "through":
@@ -489,7 +489,7 @@ def resolve_relation_path_models(
     path_str: str,
     index: RepoIndex,
 ) -> list[DjangoModelInfo]:
-    """Walk a Django `__` relation path and return all traversed concrete models."""
+    """Walk a Django '__' relation path and return all traversed concrete models."""
     models: list[DjangoModelInfo] = []
     cur: DjangoModelInfo | None = start_model
     for seg in path_str.split("__"):
@@ -575,7 +575,7 @@ def _resolve_manager_target(
     node: Node,
     call: DbCallContext,
 ) -> tuple[list[DjangoModelInfo], bool]:
-    """Resolve `Model.objects...` or `instance.rel_set...` attribute roots.
+    """Resolve Model.objects... or instance.rel_set... attribute roots.
 
     Returns (models, handled).
     """
@@ -679,7 +679,7 @@ def resolve_django_target(
             if model_key is not None and model_key in index.orm.django_models_by_file:
                 return [index.orm.django_models_by_file[model_key]], False
         if any(m in DJANGO_READ_OPS or m in DJANGO_WRITE_OPS for m in step_names):
-            # A bare `.get(key)` without kwargs or Q(...) is usually dict.get(), not QuerySet.get()
+            # A bare .get(key) without kwargs or Q(...) is usually dict.get(), not QuerySet.get()
             if len(steps) == 1:
                 step0_name, _, step0_pos, step0_kw = steps[0]
                 if step0_name == "get" and not step0_kw:
