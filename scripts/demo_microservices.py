@@ -53,12 +53,31 @@ def _service_from_file(rel_path: str) -> str:
     return ""
 
 
-def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]], set[str]]:
-    """Return (deployment_env: {svc: {VAR: value}}, service_names)."""
+def _iter_deployment_containers(doc: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    if str(doc.get("kind", "")) != "Deployment":
+        return None
+    meta = doc.get("metadata") or {}
+    name = str(meta.get("name", "")) if isinstance(meta, dict) else ""
+    if not name:
+        return None
+    spec = doc.get("spec")
+    template = spec.get("template") if isinstance(spec, dict) else None
+    pod_spec = template.get("spec") if isinstance(template, dict) else None
+    containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+    if not isinstance(containers, list):
+        return name, []
+    return name, [c for c in containers if isinstance(c, dict)]
+
+
+def _parse_k8s_manifests(
+    manifests_dir: Path,
+) -> tuple[dict[str, dict[str, str]], set[str], dict[str, list[str]]]:
+    """Return (deployment_env: {svc: {VAR: value}}, service_names, host_refs)."""
     dep_env: dict[str, dict[str, str]] = {}
     k8s_services: set[str] = set()
+    host_refs: dict[str, list[str]] = {}
     if not manifests_dir.is_dir():
-        return dep_env, k8s_services
+        return dep_env, k8s_services, host_refs
     for yml_path in sorted(manifests_dir.glob("*.yaml")):
         text = yml_path.read_text(encoding="utf-8", errors="ignore")
         for doc in yaml.safe_load_all(text):
@@ -69,25 +88,24 @@ def _parse_k8s_manifests(manifests_dir: Path) -> tuple[dict[str, dict[str, str]]
             name = str(meta.get("name", "")) if isinstance(meta, dict) else ""
             if kind == "Service" and name:
                 k8s_services.add(name)
-            elif kind == "Deployment" and name:
-                env_map: dict[str, str] = {}
-                spec = doc.get("spec")
-                template = spec.get("template") if isinstance(spec, dict) else None
-                pod_spec = template.get("spec") if isinstance(template, dict) else None
-                containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
-                if not isinstance(containers, list):
-                    containers = []
-                for c in containers:
-                    if not isinstance(c, dict):
-                        continue
-                    env_items = c.get("env") or []
-                    if not isinstance(env_items, list):
-                        continue
-                    for item in env_items:
-                        if isinstance(item, dict) and "name" in item and "value" in item:
-                            env_map[str(item["name"])] = str(item["value"])
-                dep_env[name] = env_map
-    return dep_env, k8s_services
+                continue
+            dep = _iter_deployment_containers(doc)
+            if dep is None:
+                continue
+            dep_name, containers = dep
+            env_map: dict[str, str] = {}
+            for c in containers:
+                for item in c.get("env") or []:
+                    if isinstance(item, dict) and "name" in item and "value" in item:
+                        env_map[str(item["name"])] = str(item["value"])
+                for key in ("command", "args"):
+                    items = c.get(key)
+                    if isinstance(items, list):
+                        joined = " ".join(str(x) for x in items)
+                        for m in _HOST_FLAG_RE.findall(joined):
+                            host_refs.setdefault(dep_name, []).append(m)
+            dep_env[dep_name] = env_map
+    return dep_env, k8s_services, host_refs
 
 
 _HOST_FLAG_RE = re.compile(r"""--host(?:=|\s+)["']?([^\s"']+)["']?""")
@@ -125,38 +143,13 @@ def _extract_dockerfile_host_refs(dockerfile: Path) -> list[str]:
     return refs
 
 
-def _collect_service_host_refs(manifests_dir: Path, services: set[str]) -> dict[str, list[str]]:
-    host_refs: dict[str, list[str]] = {}
-    if manifests_dir.is_dir():
-        for yml_path in sorted(manifests_dir.glob("*.yaml")):
-            text = yml_path.read_text(encoding="utf-8", errors="ignore")
-            for doc in yaml.safe_load_all(text):
-                if not isinstance(doc, dict) or str(doc.get("kind", "")) != "Deployment":
-                    continue
-                meta = doc.get("metadata") or {}
-                name = str(meta.get("name", "")) if isinstance(meta, dict) else ""
-                if not name:
-                    continue
-                spec = doc.get("spec")
-                template = spec.get("template") if isinstance(spec, dict) else None
-                pod_spec = template.get("spec") if isinstance(template, dict) else None
-                containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
-                if not isinstance(containers, list):
-                    continue
-                for c in containers:
-                    if not isinstance(c, dict):
-                        continue
-                    for key in ("command", "args"):
-                        items = c.get(key)
-                        if isinstance(items, list):
-                            joined = " ".join(str(x) for x in items)
-                            for m in _HOST_FLAG_RE.findall(joined):
-                                host_refs.setdefault(name, []).append(m)
+def _add_dockerfile_host_refs(
+    repo_src_dir: Path, services: set[str], host_refs: dict[str, list[str]]
+) -> None:
     for svc in sorted(services):
-        df_refs = _extract_dockerfile_host_refs(manifests_dir.parent / "src" / svc / "Dockerfile")
+        df_refs = _extract_dockerfile_host_refs(repo_src_dir / svc / "Dockerfile")
         if df_refs:
             host_refs.setdefault(svc, []).extend(df_refs)
-    return host_refs
 
 
 def _resolve_default_host_targets(
@@ -197,7 +190,7 @@ def build_service_graph(
     languages: str = "python",
 ) -> set[tuple[str, str]]:
     """Build directed (caller_service, callee_service) edges from facts + K8s manifests."""
-    dep_env, k8s_services = _parse_k8s_manifests(manifests_dir)
+    dep_env, k8s_services, host_refs = _parse_k8s_manifests(manifests_dir)
 
     # Map (service, config_name) -> env_var_name
     cfg_by_svc_name: dict[tuple[str, str], str] = {}
@@ -211,7 +204,7 @@ def build_service_graph(
         svc = _service_from_file(str(call.get("file", "")))
         if svc:
             services_seen.add(svc)
-    host_refs = _collect_service_host_refs(manifests_dir, services_seen)
+    _add_dockerfile_host_refs(manifests_dir.parent / "src", services_seen, host_refs)
 
     edges: set[tuple[str, str]] = set()
     for call in facts_data.get("outbound_calls", []):

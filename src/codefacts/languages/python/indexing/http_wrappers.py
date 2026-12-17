@@ -5,21 +5,19 @@ from tree_sitter import Node, Tree
 from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
+    callee_text,
     contains_identifier,
+    field_text,
     node_text,
     param_names,
     parse_imports,
-    strip_quotes,
+    quoted_text,
     walk,
 )
+from codefacts.languages.python.constants import HTTP_METHODS, HTTP_WRAPPER_LIBS
 from codefacts.languages.python.indexing.models import (
     HttpWrapperSpec,
     RepoIndex,
-)
-
-_HTTP_WRAPPER_LIBS = frozenset({"requests", "httpx", "aiohttp"})
-_HTTP_WRAPPER_METHODS = frozenset(
-    {"get", "post", "put", "patch", "delete", "head", "options", "request"}
 )
 
 
@@ -40,7 +38,7 @@ def _extract_http_call_spec(
             if method_node.type == "identifier" and node_text(method_node, src) in param_list:
                 method_param_idx = param_list.index(node_text(method_node, src))
             elif method_node.type == "string":
-                method_str = strip_quotes(node_text(method_node, src)).upper() or "GET"
+                method_str = quoted_text(method_node, src).upper() or "GET"
         if len(call_pos_args) >= 2:
             url_node = call_pos_args[1]
         elif "url" in call_kwargs:
@@ -67,12 +65,8 @@ def _find_wrapper_base_config(
             ident = node_text(sub, src)
             if ident in cfg_names:
                 return ident
-        elif (
-            class_name
-            and sub.type == "attribute"
-            and node_text(sub.child_by_field_name("object"), src) == "self"
-        ):
-            attr_name = node_text(sub.child_by_field_name("attribute"), src)
+        elif class_name and sub.type == "attribute" and field_text(sub, "object", src) == "self":
+            attr_name = field_text(sub, "attribute", src)
             candidate = index.resolve_class_member(
                 rel_path, class_name, attr_name, index.class_string_attrs_by_file
             )
@@ -112,7 +106,7 @@ def _resolve_forwarded_method(
         if method_arg.type == "identifier" and node_text(method_arg, src) in param_list:
             method_param_idx = param_list.index(node_text(method_arg, src))
         else:
-            method_str = strip_quotes(node_text(method_arg, src)).upper() or method_str
+            method_str = quoted_text(method_arg, src).upper() or method_str
     return method_str, method_param_idx
 
 
@@ -150,7 +144,7 @@ def _extract_direct_method_wrapper(
     src: bytes,
     index: RepoIndex,
 ) -> None:
-    method_name = node_text(stmt.child_by_field_name("name"), src)
+    method_name = field_text(stmt, "name", src)
     raw_params = param_names(stmt, src)
     method_body = stmt.child_by_field_name("body")
     if method_body is None or not raw_params or raw_params[0] not in ("self", "cls"):
@@ -164,8 +158,8 @@ def _extract_direct_method_wrapper(
         callee_node = call_node.child_by_field_name("function")
         if callee_node is None or callee_node.type != "attribute":
             continue
-        obj_text = node_text(callee_node.child_by_field_name("object"), src)
-        attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
+        obj_text = field_text(callee_node, "object", src)
+        attr_name = field_text(callee_node, "attribute", src)
         self_attr = obj_text.split(".", 1)[1] if obj_text.startswith("self.") else ""
         client_pair = (
             index.resolve_class_member(
@@ -175,8 +169,7 @@ def _extract_direct_method_wrapper(
             else None
         )
         if not (
-            (obj_text in _HTTP_WRAPPER_LIBS or client_pair is not None)
-            and attr_name in _HTTP_WRAPPER_METHODS
+            (obj_text in HTTP_WRAPPER_LIBS or client_pair is not None) and attr_name in HTTP_METHODS
         ):
             continue
         parsed = _extract_http_call_spec(call_node, attr_name, call_params, src)
@@ -205,7 +198,7 @@ def _index_direct_class_wrappers(
 ) -> None:
     for rel_path, cls_node, src, _bases in raw_classes:
         imap = index.imports_by_file.get(rel_path) or ImportMap()
-        class_name = node_text(cls_node.child_by_field_name("name"), src)
+        class_name = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         if body is None:
             continue
@@ -223,7 +216,7 @@ def _try_forward_class_wrapper(
 ) -> bool:
     if stmt.type != "function_definition":
         return False
-    method_name = node_text(stmt.child_by_field_name("name"), src)
+    method_name = field_text(stmt, "name", src)
     if (rel_path, class_name, method_name) in index.class_http_wrappers_by_file:
         return False
     raw_params = param_names(stmt, src)
@@ -237,9 +230,9 @@ def _try_forward_class_wrapper(
         callee_node = call_node.child_by_field_name("function")
         if callee_node is None or callee_node.type != "attribute":
             continue
-        if node_text(callee_node.child_by_field_name("object"), src) != "self":
+        if field_text(callee_node, "object", src) != "self":
             continue
-        callee_name = node_text(callee_node.child_by_field_name("attribute"), src)
+        callee_name = field_text(callee_node, "attribute", src)
         wrapper_spec = index.resolve_class_member(
             rel_path, class_name, callee_name, index.class_http_wrappers_by_file
         )
@@ -266,7 +259,7 @@ def index_class_http_wrappers(
     while True:
         added = False
         for rel_path, cls_node, src, _bases in raw_classes:
-            class_name = node_text(cls_node.child_by_field_name("name"), src)
+            class_name = field_text(cls_node, "name", src)
             body = cls_node.child_by_field_name("body")
             if body is None:
                 continue
@@ -280,12 +273,12 @@ def index_class_http_wrappers(
 def _index_direct_module_wrappers(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
-        if not any(imap.has_package(lib) for lib in _HTTP_WRAPPER_LIBS):
+        if not any(imap.has_package(lib) for lib in HTTP_WRAPPER_LIBS):
             continue
         for node in walk(tree.root_node):
             if node.type != "function_definition":
                 continue
-            fn_name = node_text(node.child_by_field_name("name"), src)
+            fn_name = field_text(node, "name", src)
             raw_params = param_names(node, src)
             body = node.child_by_field_name("body")
             if body is None or not raw_params or raw_params[0] in ("self", "cls"):
@@ -296,9 +289,9 @@ def _index_direct_module_wrappers(trees: dict[str, tuple[bytes, Tree]], index: R
                 callee_node = call_node.child_by_field_name("function")
                 if callee_node is None or callee_node.type != "attribute":
                     continue
-                obj_text = node_text(callee_node.child_by_field_name("object"), src)
-                attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
-                if obj_text in _HTTP_WRAPPER_LIBS and attr_name in _HTTP_WRAPPER_METHODS:
+                obj_text = field_text(callee_node, "object", src)
+                attr_name = field_text(callee_node, "attribute", src)
+                if obj_text in HTTP_WRAPPER_LIBS and attr_name in HTTP_METHODS:
                     parsed = _extract_http_call_spec(call_node, attr_name, raw_params, src)
                     if parsed is None:
                         continue
@@ -327,7 +320,7 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], index: Repo
             for node in walk(tree.root_node):
                 if node.type != "function_definition":
                     continue
-                fn_name = node_text(node.child_by_field_name("name"), src)
+                fn_name = field_text(node, "name", src)
                 if (rel_path, fn_name) in index.http_wrappers_by_file:
                     continue
                 raw_params = param_names(node, src)
@@ -337,7 +330,7 @@ def index_module_http_wrappers(trees: dict[str, tuple[bytes, Tree]], index: Repo
                 for call_node in walk(body):
                     if call_node.type != "call":
                         continue
-                    callee_ref = node_text(call_node.child_by_field_name("function"), src)
+                    callee_ref = callee_text(call_node, src)
                     hit = index.resolve_from_map(
                         rel_path, callee_ref, index.http_wrappers_by_file, imap
                     )

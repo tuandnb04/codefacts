@@ -9,9 +9,12 @@ from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
     call_args,
+    callee_text,
     clean_type_annotation,
+    field_text,
     node_text,
     strip_quotes,
+    walk_scope,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.indexing import RepoIndex
@@ -19,7 +22,7 @@ from codefacts.languages.python.indexing.wrappers import (
     resolve_chained_sdk_factory,
     resolve_direct_sdk_factory,
 )
-from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
+from codefacts.languages.python.outbound.url_resolver import UrlResolveCtx, resolve_url_candidates
 from codefacts.registry import SdkSpec
 
 
@@ -57,7 +60,7 @@ _GRPC_CHANNEL_CTORS = (
 
 
 def _extract_grpc_channel_base(call_node: Node, src: bytes, config_names: set[str]) -> str:
-    callee_name = node_text(call_node.child_by_field_name("function"), src)
+    callee_name = callee_text(call_node, src)
     if callee_name not in _GRPC_CHANNEL_CTORS:
         return ""
     pos_args, _ = call_args(call_node)
@@ -83,28 +86,16 @@ def _extract_config_base_from_node(
         return ident if ident in config_names else ""
     candidates = resolve_url_candidates(
         node,
-        src,
-        FunctionScope(),
-        consts,
-        config_names,
-        sdk_url_consts,
-        config_objects=config_objects,
+        UrlResolveCtx(
+            src=src,
+            scope=FunctionScope(),
+            consts=consts,
+            config_names=config_names,
+            sdk_url_consts=sdk_url_consts,
+            config_objects=config_objects,
+        ),
     )
     return candidates[0][0] if candidates and candidates[0][0] else ""
-
-
-def _walk_scope_nodes(scope_node: Node) -> list[Node]:
-    """Walk scope_node without descending into nested function_definition or class_definition."""
-    out: list[Node] = []
-    stack: list[Node] = list(reversed(scope_node.children))
-    while stack:
-        cur = stack.pop()
-        if cur != scope_node and cur.type in ("function_definition", "class_definition"):
-            continue
-        out.append(cur)
-        for ch in reversed(cur.children):
-            stack.append(ch)
-    return out
 
 
 def _bind_http_or_grpc_ctor(
@@ -122,12 +113,14 @@ def _bind_http_or_grpc_ctor(
         if base_node is not None:
             base_candidates = resolve_url_candidates(
                 base_node,
-                bctx.src,
-                FunctionScope(),
-                bctx.consts,
-                bctx.config_names,
-                bctx.sdk_url_consts,
-                config_objects={**bctx.config_objects, **bindings.local_config_objects},
+                UrlResolveCtx(
+                    src=bctx.src,
+                    scope=FunctionScope(),
+                    consts=bctx.consts,
+                    config_names=bctx.config_names,
+                    sdk_url_consts=bctx.sdk_url_consts,
+                    config_objects={**bctx.config_objects, **bindings.local_config_objects},
+                ),
             )
             if base_candidates:
                 base_pair = base_candidates[0]
@@ -158,7 +151,7 @@ def _bind_param_clients(
                 if ch.type == "identifier":
                     pname = node_text(ch, bctx.src)
                     break
-            tname = clean_type_annotation(node_text(p.child_by_field_name("type"), bctx.src))
+            tname = clean_type_annotation(field_text(p, "type", bctx.src))
             if pname and tname:
                 matched_sdk = False
                 for sname, sp in bctx.specs.items():
@@ -326,8 +319,8 @@ def _bind_sdk_client(
             return
         _bind_sdk_subresource(
             target_name,
-            node_text(fn_call.child_by_field_name("object"), bctx.src),
-            node_text(fn_call.child_by_field_name("attribute"), bctx.src),
+            field_text(fn_call, "object", bctx.src),
+            field_text(fn_call, "attribute", bctx.src),
             bctx,
             bindings,
         )
@@ -351,8 +344,8 @@ def _bind_assignment_client(
     if right.type == "attribute":
         _bind_sdk_subresource(
             target_name,
-            node_text(right.child_by_field_name("object"), bctx.src),
-            node_text(right.child_by_field_name("attribute"), bctx.src),
+            field_text(right, "object", bctx.src),
+            field_text(right, "attribute", bctx.src),
             bctx,
             bindings,
         )
@@ -360,7 +353,7 @@ def _bind_assignment_client(
     if right.type != "call":
         return
 
-    callee_name = node_text(right.child_by_field_name("function"), bctx.src)
+    callee_name = callee_text(right, bctx.src)
     callee_short = callee_name.split(".")[-1]
     pos_args, right_kwargs = call_args(right)
     merged_cfg_objs = {**bctx.config_objects, **bindings.local_config_objects}
@@ -407,7 +400,7 @@ def bind_scope_vars(scope_node: Node, bctx: ScopeBindingContext) -> ScopeBinding
     grpc_channels: dict[str, str] = {}
     _bind_param_clients(scope_node, bctx, bindings)
 
-    for node in _walk_scope_nodes(scope_node):
+    for node in walk_scope(scope_node):
         if node.type == "as_pattern" and node.named_children:
             alias_node = node.child_by_field_name("alias")
             expr_node = node.named_children[0]
@@ -416,7 +409,7 @@ def bind_scope_vars(scope_node: Node, bctx: ScopeBindingContext) -> ScopeBinding
                     alias_node.named_children[0] if alias_node.named_children else alias_node
                 )
                 if target_node.type == "identifier":
-                    callee_name = node_text(expr_node.child_by_field_name("function"), bctx.src)
+                    callee_name = callee_text(expr_node, bctx.src)
                     _bind_http_or_grpc_ctor(
                         node_text(target_node, bctx.src),
                         expr_node,

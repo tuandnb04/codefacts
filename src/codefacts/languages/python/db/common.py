@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from codefacts.analyzer import AnalyzerContext
-from codefacts.languages.python.ast_utils import FunctionScope, ImportMap, node_text, strip_quotes
+from codefacts.languages.python.ast_utils import (
+    FunctionScope,
+    ImportMap,
+    is_fstring,
+    node_text,
+    quoted_text,
+)
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
 
@@ -34,12 +40,12 @@ def literal_str(node: Node | None, src: bytes) -> str | None:
         return None
     if node.type in ("true", "false", "none", "integer", "float"):
         return node_text(node, src)
-    if node.type == "string" and not any(c.type == "interpolation" for c in node.children):
-        return f"'{strip_quotes(node_text(node, src))}'"
+    if node.type == "string" and not is_fstring(node):
+        return f"'{quoted_text(node, src)}'"
     return None
 
 
-def snake_to_model(var_name: str, models: Mapping[str, object]) -> str | None:
+def _snake_to_model(var_name: str, models: Mapping[str, object]) -> str | None:
     """Map a snake_case variable name to a matching ORM model name if present."""
     parts = var_name.strip("_").split("_")
     cand = "".join(p.capitalize() for p in parts if p)
@@ -59,9 +65,9 @@ def guess_model_by_var_name[M](
 ) -> M | None:
     """Guess an ORM model from a variable name, preferring scoped models."""
     if scoped_models:
-        guessed = snake_to_model(var_name, scoped_models)
+        guessed = _snake_to_model(var_name, scoped_models)
         if guessed:
             return scoped_models[guessed]
     unique_models = {name: cands[0] for name, cands in models_by_name.items() if len(cands) == 1}
-    guessed = snake_to_model(var_name, unique_models)
+    guessed = _snake_to_model(var_name, unique_models)
     return unique_models[guessed] if guessed else None

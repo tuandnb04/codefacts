@@ -10,6 +10,7 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     ScopeCache,
     call_args,
+    callee_text,
     enclosing_function,
     eval_string_expr,
     ident_tokens,
@@ -67,7 +68,7 @@ _VECTORSTORE_PACKAGES = frozenset(
 def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes) -> bool:
     for rhs in scope.var_exprs.get(root_text, []):
         if rhs.type == "call":
-            fn_text = node_text(rhs.child_by_field_name("function"), src)
+            fn_text = callee_text(rhs, src)
             if is_http_client_ctor(fn_text, imap):
                 return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
@@ -83,15 +84,7 @@ def _extract_prefetch_related_objects(node: Node, db_call: DbCallContext) -> Non
     obj_node = pos_args[0]
     if obj_node.type == "list" and obj_node.named_children:
         obj_node = obj_node.named_children[0]
-    base_model = resolve_expr_model(
-        obj_node,
-        db_call.src,
-        db_call.scope,
-        db_call.index,
-        allow_guess=False,
-        rel_path=db_call.rel_path,
-        imap=db_call.imap,
-    )
+    base_model = resolve_expr_model(obj_node, db_call, allow_guess=False)
     if base_model is None:
         return
     for lookup_path in extract_lookup_strings(
@@ -251,7 +244,7 @@ def extract_db_accesses(
         )
         root, steps = unwind_call_chain(node, src)
         if not steps:
-            fn_short = node_text(node.child_by_field_name("function"), src).split(".")[-1]
+            fn_short = callee_text(node, src).split(".")[-1]
             if fn_short == "prefetch_related_objects":
                 _extract_prefetch_related_objects(node, db_call)
             continue

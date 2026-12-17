@@ -4,7 +4,13 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from codefacts.languages.python.ast_utils import call_args, eval_string_expr, node_text, walk
+from codefacts.languages.python.ast_utils import (
+    call_args,
+    callee_text,
+    eval_string_expr,
+    node_text,
+    walk,
+)
 from codefacts.languages.python.db.common import DbCallContext, literal_str
 from codefacts.languages.python.db.django_resolve import (
     DJANGO_READ_OPS,
@@ -79,64 +85,29 @@ class _DjangoChainState:
     annotated_aliases: set[str]
 
 
-def _map_django_field(
+def _append_literal_condition(
+    col: str, lookup: str, rhs_node: Node | None, src: bytes, conditions: list[str]
+) -> None:
+    if lookup in ("", "exact"):
+        lit = literal_str(rhs_node, src)
+        if lit is not None:
+            conditions.append(f"{col} = {lit}")
+
+
+def _map_django_relation_field(
     model: DjangoModelInfo,
-    raw_key: str,
+    segments: list[str],
+    lookup: str,
     rhs_node: Node | None,
     src: bytes,
     index: RepoIndex,
     state: _DjangoChainState,
 ) -> None:
-    if raw_key in ("defaults", "create_defaults"):
-        return
-    segments = raw_key.split("__")
-    lookup = ""
-    if len(segments) > 1 and segments[-1] in _DJANGO_LOOKUPS:
-        lookup = segments.pop()
-
-    if len(segments) == 1:
-        field_name = segments[0]
-        # Ignore .annotate() aliases unless they shadow a real model field
-        if (
-            state.annotated_aliases
-            and field_name in state.annotated_aliases
-            and field_name not in model.fields
-            and field_name != model.pk_column
-        ):
-            return
-        is_reverse = bool(
-            model.rel_path
-            and (model.rel_path, model.name, field_name) in index.reverse_relation_keys
-        )
-        if field_name in model.m2m_targets or is_reverse:
-            if is_reverse and (
-                lookup == "isnull" or (rhs_node is not None and node_text(rhs_node, src) == "None")
-            ):
-                target_model = index.resolve_django_relation_target(model, field_name)
-                if target_model is not None and not target_model.abstract:
-                    state.extra_accesses.append((target_model.table, [], [], []))
-            return
-        if field_name == "pk":
-            real_col = model.pk_column
-        elif field_name in model.fk_columns:
-            real_col = model.fk_columns[field_name]
-        else:
-            real_col = field_name
-        state.filter_cols.append(real_col)
-        if lookup in ("", "exact"):
-            lit = literal_str(rhs_node, src)
-            if lit is not None:
-                state.conditions.append(f"{real_col} = {lit}")
-        return
-
     first_seg = segments[0]
     if first_seg in model.fk_targets and len(segments) == 2 and segments[1] in ("pk", "id"):
         real_col = model.fk_columns.get(first_seg, f"{first_seg}_id")
         state.filter_cols.append(real_col)
-        if lookup in ("", "exact"):
-            lit = literal_str(rhs_node, src)
-            if lit is not None:
-                state.conditions.append(f"{real_col} = {lit}")
+        _append_literal_condition(real_col, lookup, rhs_node, src, state.conditions)
         return
 
     if first_seg in model.fk_columns:
@@ -153,12 +124,54 @@ def _map_django_field(
         leaf = segments[-1]
         target_col = cur_model.pk_column if leaf == "pk" else cur_model.fk_columns.get(leaf, leaf)
         target_conds: list[str] = []
-        if lookup in ("", "exact"):
-            lit = literal_str(rhs_node, src)
-            if lit is not None:
-                target_conds.append(f"{target_col} = {lit}")
+        _append_literal_condition(target_col, lookup, rhs_node, src, target_conds)
         target_join_cols = [cur_model.pk_column] if first_seg in model.fk_columns else []
         state.extra_accesses.append((cur_model.table, [target_col], target_join_cols, target_conds))
+
+
+def _map_django_field(
+    model: DjangoModelInfo,
+    raw_key: str,
+    rhs_node: Node | None,
+    src: bytes,
+    index: RepoIndex,
+    state: _DjangoChainState,
+) -> None:
+    if raw_key in ("defaults", "create_defaults"):
+        return
+    segments = raw_key.split("__")
+    lookup = segments.pop() if len(segments) > 1 and segments[-1] in _DJANGO_LOOKUPS else ""
+
+    if len(segments) > 1:
+        _map_django_relation_field(model, segments, lookup, rhs_node, src, index, state)
+        return
+
+    field_name = segments[0]
+    # Ignore .annotate() aliases unless they shadow a real model field
+    if (
+        state.annotated_aliases
+        and field_name in state.annotated_aliases
+        and field_name not in model.fields
+        and field_name != model.pk_column
+    ):
+        return
+    is_reverse = bool(
+        model.rel_path and (model.rel_path, model.name, field_name) in index.reverse_relation_keys
+    )
+    if field_name in model.m2m_targets or is_reverse:
+        if is_reverse and (
+            lookup == "isnull" or (rhs_node is not None and node_text(rhs_node, src) == "None")
+        ):
+            target_model = index.resolve_django_relation_target(model, field_name)
+            if target_model is not None and not target_model.abstract:
+                state.extra_accesses.append((target_model.table, [], [], []))
+        return
+    if field_name == "pk":
+        real_col = model.pk_column
+    else:
+        real_col = model.fk_columns.get(field_name, field_name)
+    state.filter_cols.append(real_col)
+    _append_literal_condition(real_col, lookup, rhs_node, src, state.conditions)
 
 
 def _extract_q_filters(
@@ -212,6 +225,30 @@ def _extract_raw_django_steps(
             )
 
 
+def _collect_f_expr_relations(
+    arg_nodes: list[Node],
+    dj_model: DjangoModelInfo,
+    dj_ctx: DbCallContext,
+    state: _DjangoChainState,
+) -> None:
+    for arg_node in arg_nodes:
+        for sub_call in walk(arg_node):
+            if sub_call.type != "call":
+                continue
+            fn_short = callee_text(sub_call, dj_ctx.src).split(".")[-1]
+            if fn_short != "F":
+                continue
+            f_pos, _ = call_args(sub_call)
+            if not f_pos:
+                continue
+            f_path = eval_string_expr(f_pos[0], dj_ctx.src, dj_ctx.consts)
+            if f_path and "__" in f_path:
+                for rel_model in resolve_relation_path_models(
+                    dj_model, "__".join(f_path.split("__")[:-1]), dj_ctx.index
+                ):
+                    state.extra_accesses.append((rel_model.table, [], [], []))
+
+
 def _collect_django_chain_state(
     dj_model: DjangoModelInfo,
     steps: list[tuple[str, Node, list[Node], dict[str, Node]]],
@@ -239,23 +276,9 @@ def _collect_django_chain_state(
                 for rel_model in resolve_relation_path_models(dj_model, lookup_path, dj_ctx.index):
                     state.extra_accesses.append((rel_model.table, [], [], []))
         elif method_name in ("values", "values_list", "annotate"):
-            for arg_node in list(pos_args) + list(kw_args.values()):
-                for sub_call in walk(arg_node):
-                    if (
-                        sub_call.type == "call"
-                        and node_text(sub_call.child_by_field_name("function"), dj_ctx.src).split(
-                            "."
-                        )[-1]
-                        == "F"
-                    ):
-                        f_pos, _ = call_args(sub_call)
-                        if f_pos:
-                            f_path = eval_string_expr(f_pos[0], dj_ctx.src, dj_ctx.consts)
-                            if f_path and "__" in f_path:
-                                for rel_model in resolve_relation_path_models(
-                                    dj_model, "__".join(f_path.split("__")[:-1]), dj_ctx.index
-                                ):
-                                    state.extra_accesses.append((rel_model.table, [], [], []))
+            _collect_f_expr_relations(
+                list(pos_args) + list(kw_args.values()), dj_model, dj_ctx, state
+            )
     return state
 
 

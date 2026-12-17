@@ -1,6 +1,7 @@
 """Built-in declarative client SDK specifications for Python outbound_calls."""
 
 from codefacts.languages.python.ast_utils import ImportMap
+from codefacts.languages.python.constants import CONFIG_LIB_MODULES
 from codefacts.registry import SdkSpec, register_sdk_spec
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
@@ -243,4 +244,36 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
         return imap.has_package("aiohttp")
     if callee_name == "PoolManager":
         return imap.has_package("urllib3")
+    return False
+
+
+def is_os_environ(text: str, imap: ImportMap) -> bool:
+    """Return True if text refers to os.environ."""
+    return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
+
+
+def is_starlette_or_decouple_ctor(
+    fn_text: str, imap: ImportMap, *, include_callable: bool = False
+) -> bool:
+    """Return True if fn_text constructs or calls starlette.config / decouple."""
+    names = ("Config", "config") if include_callable else ("Config",)
+    if any(fn_text == f"{mod}.{name}" for mod in CONFIG_LIB_MODULES for name in names):
+        return True
+    mod, orig = imap.symbols.get(fn_text, ("", ""))
+    if orig in names:
+        return mod in CONFIG_LIB_MODULES
+    if fn_text in names:
+        return any(imap.has_package(m) for m in CONFIG_LIB_MODULES)
+    return False
+
+
+def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
+    """Return True if fn_text constructs environs.Env."""
+    if fn_text == "environs.Env":
+        return True
+    mod, orig = imap.symbols.get(fn_text, ("", ""))
+    if orig == "Env":
+        return mod == "environs"
+    if fn_text == "Env":
+        return imap.has_package("environs")
     return False

@@ -8,8 +8,10 @@ from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
     call_args,
+    callee_text,
+    field_text,
     node_text,
-    strip_quotes,
+    quoted_text,
     unwind_call_chain,
 )
 from codefacts.languages.python.indexing import RepoIndex
@@ -44,10 +46,10 @@ def _make_sdk_call(call_ctx: SdkCallContext, path: str) -> OutboundCall:
 
 def _resolve_method_arg(arg_node: Node, call_ctx: SdkCallContext) -> str:
     if arg_node.type == "string":
-        return strip_quotes(node_text(arg_node, call_ctx.src))
+        return quoted_text(arg_node, call_ctx.src)
     if arg_node.type == "attribute":
-        cls_ref = node_text(arg_node.child_by_field_name("object"), call_ctx.src)
-        attr_name = node_text(arg_node.child_by_field_name("attribute"), call_ctx.src)
+        cls_ref = field_text(arg_node, "object", call_ctx.src)
+        attr_name = field_text(arg_node, "attribute", call_ctx.src)
         cls_target = call_ctx.index.resolve_dotted_target(
             call_ctx.rel_path,
             cls_ref,
@@ -99,8 +101,8 @@ def _dispatch_ref_target(
         return _make_sdk_call(call_ctx, f"{sdk_name}/{method_name}")
     if obj_arg.type != "attribute":
         return None
-    obj_name = node_text(obj_arg.child_by_field_name("object"), call_ctx.src)
-    attr_name = node_text(obj_arg.child_by_field_name("attribute"), call_ctx.src)
+    obj_name = field_text(obj_arg, "object", call_ctx.src)
+    attr_name = field_text(obj_arg, "attribute", call_ctx.src)
     cls_name = call_ctx.scope.param_types.get(obj_name, "")
     if not cls_name:
         return None
@@ -125,7 +127,7 @@ def _dispatch_ref_target(
 
 def try_dispatch_wrapper(node: Node, call_ctx: SdkCallContext) -> OutboundCall | None:
     """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
-    fn_ref = node_text(node.child_by_field_name("function"), call_ctx.src)
+    fn_ref = callee_text(node, call_ctx.src)
     hit = call_ctx.index.resolve_from_map(
         call_ctx.rel_path, fn_ref, call_ctx.index.dispatch_wrappers_by_file, call_ctx.imap
     )

@@ -9,14 +9,22 @@ from codefacts.languages.python.ast_utils import (
     PY_LANGUAGE,
     ImportMap,
     call_args,
+    callee_text,
     eval_string_expr,
+    field_text,
+    is_fstring,
     node_text,
     parse_imports,
+    quoted_text,
     rel_path_to_modules,
     strip_quotes,
     walk,
 )
-from codefacts.languages.python.client_specs import is_http_client_ctor
+from codefacts.languages.python.client_specs import (
+    is_http_client_ctor,
+    is_os_environ,
+    is_starlette_or_decouple_ctor,
+)
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, MOUNTED_CONFIG_PREFIXES
 from codefacts.languages.python.indexing.http_wrappers import (
     index_class_http_wrappers,
@@ -52,11 +60,11 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
     """Return True if an AST expression reads env vars, config libs, or mounted secret files."""
     for sub in walk(expr):
         if sub.type == "subscript":
-            val_text = node_text(sub.child_by_field_name("value"), src)
-            if val_text == "os.environ" or imap.symbols.get(val_text) == ("os", "environ"):
+            val_text = field_text(sub, "value", src)
+            if is_os_environ(val_text, imap):
                 return True
         elif sub.type == "call":
-            callee = node_text(sub.child_by_field_name("function"), src)
+            callee = callee_text(sub, src)
             sym_mod, sym_orig = imap.symbols.get(callee, ("", ""))
             if callee in ("os.getenv", "os.environ.get", "os.environ.setdefault") or (
                 sym_mod == "os" and sym_orig == "getenv"
@@ -64,13 +72,7 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
                 return True
             if callee in ("dj_database_url.config", "django_cache_url.config"):
                 return True
-            if (
-                sym_mod in ("decouple", "starlette.config") and sym_orig in ("config", "Config")
-            ) or callee in ("starlette.config.Config", "decouple.config"):
-                return True
-            if callee in ("Config", "config") and (
-                imap.has_package("starlette.config") or imap.has_package("decouple")
-            ):
+            if is_starlette_or_decouple_ctor(callee, imap, include_callable=True):
                 return True
             if imap.has_package("environs") and "." in callee:
                 return True
@@ -79,9 +81,7 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
             ):
                 pos_args, _ = call_args(sub)
                 if pos_args and pos_args[0].type == "string":
-                    if strip_quotes(node_text(pos_args[0], src)).startswith(
-                        MOUNTED_CONFIG_PREFIXES
-                    ):
+                    if quoted_text(pos_args[0], src).startswith(MOUNTED_CONFIG_PREFIXES):
                         return True
     return False
 
@@ -90,7 +90,7 @@ def _expr_creates_http_client(expr: Node, src: bytes, imap: ImportMap) -> bool:
     """Return True if an AST expression instantiates a tracked HTTP client."""
     for sub in walk(expr):
         if sub.type == "call":
-            callee = node_text(sub.child_by_field_name("function"), src)
+            callee = callee_text(sub, src)
             if is_http_client_ctor(callee, imap):
                 return True
     return False
@@ -101,11 +101,11 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
     for node in walk(tree.root_node):
         dict_node: Node | None = None
         if node.type == "keyword_argument":
-            k = node_text(node.child_by_field_name("name"), src)
+            k = field_text(node, "name", src)
             if k == "schema_translate_map":
                 dict_node = node.child_by_field_name("value")
         elif node.type == "pair":
-            k = strip_quotes(node_text(node.child_by_field_name("key"), src))
+            k = strip_quotes(field_text(node, "key", src))
             if k == "schema_translate_map":
                 dict_node = node.child_by_field_name("value")
         if dict_node is None or dict_node.type != "dictionary":
@@ -118,8 +118,8 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
             if pair_key is None or pair_key.type != "none" or pair_val is None:
                 continue
             if pair_val.type == "string":
-                if not any(ch.type == "interpolation" for ch in pair_val.children):
-                    return strip_quotes(node_text(pair_val, src))
+                if not is_fstring(pair_val):
+                    return quoted_text(pair_val, src)
                 # Replace dynamic template segments (e.g. org_{slug}) with "default"
                 parts = [
                     "default" if ch.type == "interpolation" else node_text(ch, src)
@@ -177,7 +177,7 @@ def _index_sa_core_table(
     table_pos, table_kwargs = call_args(call_node)
     if not table_pos or table_pos[0].type != "string":
         return
-    raw_table = strip_quotes(node_text(table_pos[0], src))
+    raw_table = quoted_text(table_pos[0], src)
     schema_name = (
         strip_quotes(node_text(table_kwargs["schema"], src))
         if "schema" in table_kwargs
@@ -191,12 +191,12 @@ def _index_sa_core_table(
     for arg_node in table_pos[2:]:
         if arg_node.type != "call":
             continue
-        arg_fn = node_text(arg_node.child_by_field_name("function"), src).split(".")[-1]
+        arg_fn = callee_text(arg_node, src).split(".")[-1]
         if arg_fn != "Column":
             continue
         col_pos, col_kwargs = call_args(arg_node)
         if col_pos and col_pos[0].type == "string":
-            col_name = strip_quotes(node_text(col_pos[0], src))
+            col_name = quoted_text(col_pos[0], src)
             columns.add(col_name)
             if "primary_key" in col_kwargs and node_text(col_kwargs["primary_key"], src) == "True":
                 pk_col = col_name
@@ -251,7 +251,7 @@ def _index_module_assignments(
         if _expr_reads_config(right, src, imports):
             _record_config_var(rel_path, var_name, index)
         if right.type == "call":
-            callee_name = node_text(right.child_by_field_name("function"), src)
+            callee_name = callee_text(right, src)
             callee_short = callee_name.split(".")[-1]
             if callee_short == "Table" and imports.has_package("sqlalchemy"):
                 _index_sa_core_table(rel_path, var_name, right, src, index, ctx)
@@ -286,7 +286,7 @@ def _index_class_definitions(
     for node in walk(tree.root_node):
         if node.type != "class_definition":
             continue
-        class_name = node_text(node.child_by_field_name("name"), src)
+        class_name = field_text(node, "name", src)
         index.defined_classes_by_file.setdefault(rel_path, set()).add(class_name)
         bases = extract_bases(node, src)
         raw_classes.append((rel_path, node, src, bases))
@@ -299,8 +299,8 @@ def _index_class_definitions(
         if any(base in PYDANTIC_BASES for base in bases):
             pydantic_classes.setdefault(rel_path, set()).add(class_name)
 
-        is_base_settings = "BaseSettings" in bases or "BaseSettings" in node_text(
-            node.child_by_field_name("superclasses"), src
+        is_base_settings = "BaseSettings" in bases or "BaseSettings" in field_text(
+            node, "superclasses", src
         )
         if is_base_settings:
             index.pydantic_settings_classes_by_file.setdefault(rel_path, set()).add(class_name)
@@ -319,7 +319,7 @@ def _index_class_definitions(
             attr_name = node_text(attr_left, src)
             attr_rhs_text = node_text(attr_right, src) if attr_right is not None else ""
             if attr_right is not None and attr_right.type == "call":
-                fn_short = node_text(attr_right.child_by_field_name("function"), src).split(".")[-1]
+                fn_short = callee_text(attr_right, src).split(".")[-1]
                 if fn_short in ("Column", "mapped_column"):
                     cols.add(attr_name)
             elif attr_right is not None and attr_right.type == "string":
@@ -410,7 +410,7 @@ def _index_env_wrapper_assignments(trees: dict[str, tuple[bytes, Tree]], index: 
             right = expr.child_by_field_name("right")
             if left is None or left.type != "identifier" or right is None or right.type != "call":
                 continue
-            callee_ref = node_text(right.child_by_field_name("function"), src)
+            callee_ref = callee_text(right, src)
             if (
                 index.resolve_from_map(rel_path, callee_ref, index.env_wrappers_by_file, imap)
                 is not None
@@ -433,7 +433,7 @@ def _index_logger_var_factories(trees: dict[str, tuple[bytes, Tree]], index: Rep
             right = expr.child_by_field_name("right")
             if left is None or left.type != "identifier" or right is None or right.type != "call":
                 continue
-            callee_ref = node_text(right.child_by_field_name("function"), src)
+            callee_ref = callee_text(right, src)
             if (
                 index.resolve_from_map(rel_path, callee_ref, index.logger_factories_by_file, imap)
                 is not None
@@ -476,9 +476,7 @@ def build_repo_index(
         tree = parser.parse(src)
         trees[rel_path] = (src, tree)
         index.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
-        mods = rel_path_to_modules(rel_path)
-        index.file_modules[rel_path] = mods
-        for mod in mods:
+        for mod in rel_path_to_modules(rel_path):
             index.module_to_files.setdefault(mod, []).append(rel_path)
         for stmt in tree.root_node.named_children:
             target = (
@@ -487,7 +485,7 @@ def build_repo_index(
                 else stmt
             )
             if target is not None and target.type == "function_definition":
-                fn_name = node_text(target.child_by_field_name("name"), src)
+                fn_name = field_text(target, "name", src)
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)
         if not index.sa_default_schema:

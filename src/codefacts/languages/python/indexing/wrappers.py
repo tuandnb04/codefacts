@@ -8,15 +8,19 @@ from tree_sitter import Node, Tree
 from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
+    callee_text,
+    clean_type_annotation,
     collect_scope,
     enclosing_class_name,
     eval_string_expr,
+    field_text,
     iter_dict_literal_entries,
     node_text,
     param_names,
     parse_imports,
     strip_quotes,
     unwind_call_chain,
+    unwrap_assignment,
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
@@ -71,7 +75,7 @@ def _index_env_wrapper(
     matched_param: str | None = None
     for sub in walk(body):
         if sub.type == "call":
-            fn_text = node_text(sub.child_by_field_name("function"), src)
+            fn_text = callee_text(sub, src)
             is_env_call = fn_text in ("os.getenv", "os.environ.get") or (
                 imap.symbols.get(fn_text) == ("os", "getenv")
             )
@@ -83,7 +87,7 @@ def _index_env_wrapper(
                         matched_param = cand
                         break
         elif sub.type == "subscript":
-            target_text = node_text(sub.child_by_field_name("value"), src)
+            target_text = field_text(sub, "value", src)
             key_node = sub.child_by_field_name("subscript")
             if (
                 (target_text == "os.environ" or imap.symbols.get(target_text) == ("os", "environ"))
@@ -126,7 +130,7 @@ def _index_dispatch_wrapper(
             continue
         callee_node = call_node.child_by_field_name("function")
         if callee_node is not None and callee_node.type == "call":
-            inner_fn = node_text(callee_node.child_by_field_name("function"), src)
+            inner_fn = callee_text(callee_node, src)
             if inner_fn == "getattr":
                 getattr_pos, _ = call_args(callee_node)
                 if len(getattr_pos) >= 2:
@@ -139,8 +143,8 @@ def _index_dispatch_wrapper(
                             method_param_idx=param_list.index(method_text),
                         )
         elif dispatch_methods and callee_node is not None and callee_node.type == "attribute":
-            attr_name = node_text(callee_node.child_by_field_name("attribute"), src)
-            obj_name = node_text(callee_node.child_by_field_name("object"), src)
+            attr_name = field_text(callee_node, "attribute", src)
+            obj_name = field_text(callee_node, "object", src)
             if attr_name in dispatch_methods and obj_name in param_list:
                 call_pos, _ = call_args(call_node)
                 if call_pos and call_pos[0].type == "identifier":
@@ -166,7 +170,7 @@ def _index_logger_factory(
     for sub in walk(body):
         if sub.type != "call":
             continue
-        callee_short = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
+        callee_short = callee_text(sub, src).split(".")[-1]
         if callee_short in LOGGER_FACTORY_NAMES:
             index.logger_factories_by_file[(rel_path, fn_name)] = True
             return
@@ -176,8 +180,8 @@ def _extract_dict_log_templates(dict_node: Node, src: bytes) -> list[LogFieldTem
     templates: list[LogFieldTemplate] = []
     for full_k, value_node in iter_dict_literal_entries(dict_node, src):
         if value_node.type == "attribute":
-            obj_name = node_text(value_node.child_by_field_name("object"), src).split(".")[-1]
-            attr_name = node_text(value_node.child_by_field_name("attribute"), src)
+            obj_name = field_text(value_node, "object", src).split(".")[-1]
+            attr_name = field_text(value_node, "attribute", src)
             templates.append(LogFieldTemplate(name=full_k, obj_hint=obj_name, attr_name=attr_name))
         else:
             templates.append(LogFieldTemplate(name=full_k, obj_hint="", attr_name=""))
@@ -203,7 +207,7 @@ def resolve_direct_sdk_factory(
     index: RepoIndex,
 ) -> tuple[str, str] | None:
     """Resolve `factory(...)` against scoped Pass 1 `sdk_factories_by_file`."""
-    callee_name = node_text(call_node.child_by_field_name("function"), src)
+    callee_name = callee_text(call_node, src)
     hit = index.resolve_from_map(rel_path, callee_name, index.sdk_factories_by_file, imap)
     if hit is None:
         return None
@@ -223,7 +227,7 @@ def resolve_chained_sdk_factory(
     root_expr, root_steps = unwind_call_chain(call_node, src)
     if root_expr.type != "call" or not root_steps:
         return None
-    root_fn = node_text(root_expr.child_by_field_name("function"), src)
+    root_fn = callee_text(root_expr, src)
     hit = index.resolve_from_map(rel_path, root_fn, index.sdk_factories_by_file, imap)
     if hit is None:
         return None
@@ -239,7 +243,7 @@ def _match_sdk_factory(
     active_specs: dict[str, SdkSpec],
     src: bytes,
 ) -> str | None:
-    callee_name = node_text(rhs_node.child_by_field_name("function"), src)
+    callee_name = callee_text(rhs_node, src)
     callee_short = callee_name.split(".")[-1]
     for sdk_name, sdk_spec in active_specs.items():
         if (
@@ -256,10 +260,7 @@ def _find_assigned_rhs(body: Node, var_name: str, src: bytes) -> Node | None:
         if body_stmt.type != "expression_statement" or not body_stmt.named_children:
             continue
         expr_stmt = body_stmt.named_children[0]
-        if (
-            expr_stmt.type == "assignment"
-            and node_text(expr_stmt.child_by_field_name("left"), src) == var_name
-        ):
+        if expr_stmt.type == "assignment" and field_text(expr_stmt, "left", src) == var_name:
             return expr_stmt.child_by_field_name("right")
     return None
 
@@ -271,11 +272,11 @@ def _extract_django_qs_factory_model(
     if (
         not steps
         or root.type != "attribute"
-        or node_text(root.child_by_field_name("attribute"), src) != "objects"
+        or field_text(root, "attribute", src) != "objects"
         or any(step[0] in _DJANGO_TERMINAL_OPS for step in steps)
     ):
         return None
-    model_ref = node_text(root.child_by_field_name("object"), src).strip()
+    model_ref = field_text(root, "object", src).strip()
     model_info = index.resolve_django_model(model_ref, rel_path, imap)
     if model_info is None:
         return None
@@ -300,7 +301,7 @@ class _FileWrapperIndexer:
         self.index = index
 
     def index_function(self, node: Node) -> None:
-        fn_name = node_text(node.child_by_field_name("name"), self.src)
+        fn_name = field_text(node, "name", self.src)
         param_list = param_names(node, self.src)
         body = node.child_by_field_name("body")
         if body is None:
@@ -504,15 +505,15 @@ def _index_init_assignments(
         assign_right = sub.child_by_field_name("right")
         if assign_left is None or assign_left.type != "attribute" or assign_right is None:
             continue
-        if node_text(assign_left.child_by_field_name("object"), src) != "self":
+        if field_text(assign_left, "object", src) != "self":
             continue
-        attr_name = node_text(assign_left.child_by_field_name("attribute"), src)
+        attr_name = field_text(assign_left, "attribute", src)
         if attr_name == "extra" and assign_right.type == "dictionary":
             templates = _extract_dict_log_templates(assign_right, src)
             if templates:
                 index.class_extra_fields_by_file[(rel_path, class_name)] = templates
         elif assign_right.type == "call":
-            callee_name = node_text(assign_right.child_by_field_name("function"), src)
+            callee_name = callee_text(assign_right, src)
             callee_short = callee_name.split(".")[-1]
             if is_http_client_ctor(callee_name, imap):
                 _, call_kwargs = call_args(assign_right)
@@ -540,6 +541,43 @@ def _index_init_assignments(
                 )
 
 
+def _index_class_field(
+    expr: Node,
+    rel_path: str,
+    class_name: str,
+    src: bytes,
+    file_consts: ChainMap[str, str],
+    index: RepoIndex,
+) -> None:
+    left = expr.child_by_field_name("left")
+    if left is None or left.type != "identifier":
+        return
+    attr_name = node_text(left, src)
+    type_node = expr.child_by_field_name("type")
+    if type_node is not None:
+        type_clean = clean_type_annotation(node_text(type_node, src))
+        if type_clean:
+            index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = type_clean
+    right = expr.child_by_field_name("right")
+    if right is not None:
+        str_val = eval_string_expr(right, src, file_consts)
+        if str_val is not None:
+            index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
+
+
+def _index_class_extra(
+    method_body: Node, rel_path: str, class_name: str, src: bytes, index: RepoIndex
+) -> None:
+    for sub in walk(method_body):
+        if sub.type == "return_statement" and sub.named_children:
+            ret_val = sub.named_children[0]
+            if ret_val.type == "dictionary":
+                templates = _extract_dict_log_templates(ret_val, src)
+                if templates:
+                    index.class_extra_fields_by_file[(rel_path, class_name)] = templates
+                return
+
+
 def index_class_attributes(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
     index: RepoIndex,
@@ -548,55 +586,25 @@ def index_class_attributes(
     for rel_path, cls_node, src, _bases in raw_classes:
         imap = index.imports_by_file.get(rel_path) or ImportMap()
         file_consts = index.resolve_consts_for_file(rel_path, imap)
-        class_name = node_text(cls_node.child_by_field_name("name"), src)
+        class_name = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         if body is None:
             continue
         for stmt in body.named_children:
-            if stmt.type == "expression_statement" and stmt.named_children:
-                expr = stmt.named_children[0]
-                if expr.type == "assignment":
-                    left = expr.child_by_field_name("left")
-                    type_node = expr.child_by_field_name("type")
-                    right = expr.child_by_field_name("right")
-                    if left is not None and left.type == "identifier":
-                        attr_name = node_text(left, src)
-                        if type_node is not None:
-                            type_clean = (
-                                node_text(type_node, src)
-                                .split("|")[0]
-                                .split("[")[-1]
-                                .strip("]\"' ")
-                                .split(".")[-1]
-                            )
-                            if type_clean:
-                                index.class_attr_types_by_file[
-                                    (rel_path, class_name, attr_name)
-                                ] = type_clean
-                        if right is not None:
-                            str_val = eval_string_expr(right, src, file_consts)
-                            if str_val is not None:
-                                index.class_string_attrs_by_file[
-                                    (rel_path, class_name, attr_name)
-                                ] = str_val
-            elif stmt.type == "function_definition":
-                method_name = node_text(stmt.child_by_field_name("name"), src)
-                method_body = stmt.child_by_field_name("body")
-                if method_body is None:
-                    continue
-                if method_name == "__init__":
-                    _index_init_assignments(rel_path, class_name, method_body, imap, src, index)
-                elif method_name == "extra":
-                    for sub in walk(method_body):
-                        if sub.type == "return_statement" and sub.named_children:
-                            ret_val = sub.named_children[0]
-                            if ret_val.type == "dictionary":
-                                templates = _extract_dict_log_templates(ret_val, src)
-                                if templates:
-                                    index.class_extra_fields_by_file[(rel_path, class_name)] = (
-                                        templates
-                                    )
-                                break
+            expr = unwrap_assignment(stmt)
+            if expr is not None:
+                _index_class_field(expr, rel_path, class_name, src, file_consts, index)
+                continue
+            if stmt.type != "function_definition":
+                continue
+            method_name = field_text(stmt, "name", src)
+            method_body = stmt.child_by_field_name("body")
+            if method_body is None:
+                continue
+            if method_name == "__init__":
+                _index_init_assignments(rel_path, class_name, method_body, imap, src, index)
+            elif method_name == "extra":
+                _index_class_extra(method_body, rel_path, class_name, src, index)
 
 
 def _collect_local_sdks(
@@ -621,7 +629,7 @@ def _collect_local_sdks(
         ):
             continue
         target_name = node_text(assign_left, src)
-        callee_name = node_text(assign_right.child_by_field_name("function"), src)
+        callee_name = callee_text(assign_right, src)
         callee_short = callee_name.split(".")[-1]
         direct_factory = resolve_direct_sdk_factory(assign_right, rel_path, imap, src, index)
         if direct_factory is not None:
@@ -666,7 +674,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
                 fn_params = param_names(node, src)
                 if fn_params and fn_params[0] in ("self", "cls"):
                     continue
-                fn_defs[node_text(node.child_by_field_name("name"), src)] = fn_params
+                fn_defs[field_text(node, "name", src)] = fn_params
         if not fn_defs:
             continue
         for node in walk(tree.root_node):
@@ -681,7 +689,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
             for sub in walk(body):
                 if sub.type != "call":
                     continue
-                callee = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
+                callee = callee_text(sub, src).split(".")[-1]
                 if callee not in fn_defs:
                     continue
                 callee_params = fn_defs[callee]

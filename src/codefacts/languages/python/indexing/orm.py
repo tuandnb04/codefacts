@@ -9,8 +9,12 @@ from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
+    callee_text,
     camel_to_snake,
+    field_text,
+    iter_assignments,
     node_text,
+    quoted_text,
     strip_quotes,
     walk,
 )
@@ -50,7 +54,7 @@ def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
         ):
             return True
         if right is not None and right.type == "call":
-            fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
+            fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
                 return True
     return False
@@ -63,11 +67,11 @@ def _method_body_has_django_write(mbody: Node, src: bytes) -> bool:
         fn_node = sub.child_by_field_name("function")
         if fn_node is None or fn_node.type != "attribute":
             continue
-        attr = node_text(fn_node.child_by_field_name("attribute"), src)
+        attr = field_text(fn_node, "attribute", src)
         if attr in _DJANGO_WRITE_ATTR_CALLS:
             return True
         if attr == "save":
-            obj_text = node_text(fn_node.child_by_field_name("object"), src)
+            obj_text = field_text(fn_node, "object", src)
             if obj_text == "self" or obj_text.startswith("super("):
                 return True
     return False
@@ -84,7 +88,7 @@ def _register_relation_raw(
 ) -> None:
     if not pos_args:
         return
-    raw_target = strip_quotes(node_text(pos_args[0], src))
+    raw_target = quoted_text(pos_args[0], src)
     if not raw_target:
         return
     raw_targets[fname] = raw_target
@@ -97,7 +101,7 @@ def _register_relation_raw(
         raw_reverse_specs.append((info, raw_target, rel_name))
 
 
-def infer_django_app_label(rel_path: str, app_dirs: set[str]) -> str:
+def _infer_django_app_label(rel_path: str, app_dirs: set[str]) -> str:
     p = Path(rel_path)
     for parent in p.parents:
         if parent.as_posix() in app_dirs:
@@ -132,7 +136,7 @@ def _parse_class_meta(body: Node, src: bytes) -> tuple[bool, str, str]:
     for stmt in body.named_children:
         if stmt.type != "class_definition":
             continue
-        if node_text(stmt.child_by_field_name("name"), src) != "Meta":
+        if field_text(stmt, "name", src) != "Meta":
             continue
         meta_body = stmt.child_by_field_name("body")
         if meta_body is None:
@@ -143,8 +147,8 @@ def _parse_class_meta(body: Node, src: bytes) -> tuple[bool, str, str]:
             expr = meta_stmt.named_children[0]
             if expr.type != "assignment":
                 continue
-            key = node_text(expr.child_by_field_name("left"), src)
-            val = node_text(expr.child_by_field_name("right"), src)
+            key = field_text(expr, "left", src)
+            val = field_text(expr, "right", src)
             if key == "abstract" and val == "True":
                 abstract = True
             elif key == "db_table":
@@ -158,9 +162,9 @@ def _parse_sa_table_args_schema(expr: Node, src: bytes) -> str:
     def _from_dict(dict_node: Node) -> str:
         for pair in dict_node.named_children:
             if pair.type == "pair":
-                key = strip_quotes(node_text(pair.child_by_field_name("key"), src))
+                key = strip_quotes(field_text(pair, "key", src))
                 if key == "schema":
-                    return strip_quotes(node_text(pair.child_by_field_name("value"), src))
+                    return strip_quotes(field_text(pair, "value", src))
         return ""
 
     if expr.type == "dictionary":
@@ -193,7 +197,7 @@ def _parse_django_fields(
         if left is None or left.type != "identifier" or right is None or right.type != "call":
             continue
         fname = node_text(left, src)
-        short_fn = node_text(right.child_by_field_name("function"), src).split(".")[-1]
+        short_fn = callee_text(right, src).split(".")[-1]
         pos, kw = call_args(right)
 
         if (
@@ -211,9 +215,7 @@ def _parse_django_fields(
                     if qs_cls:
                         mgr_cls = qs_cls
                 elif fn_target is not None and fn_target.type == "call":
-                    inner_short = node_text(fn_target.child_by_field_name("function"), src).split(
-                        "."
-                    )[-1]
+                    inner_short = callee_text(fn_target, src).split(".")[-1]
                     inner_pos, _ = call_args(fn_target)
                     if inner_short == "from_queryset" and inner_pos:
                         qs_cls = node_text(inner_pos[0], src).split(".")[-1]
@@ -306,15 +308,15 @@ def _collect_orm_candidates(
     sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
 
     for rel_path, cls_node, src, bases in raw_classes:
-        cname = node_text(cls_node.child_by_field_name("name"), src)
+        cname = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         imap = index.imports_by_file.get(rel_path) or ImportMap()
         if cname in pydantic_classes.get(rel_path, ()):
             continue
         if any(b in pydantic_classes.get(rel_path, ()) or b in PYDANTIC_BASES for b in bases):
             continue
-        is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in node_text(
-            cls_node.child_by_field_name("superclasses"), src
+        is_dj = any(b in DJANGO_BASE_HINTS for b in bases) or "models.Model" in field_text(
+            cls_node, "superclasses", src
         )
         is_sa = _body_has_sa_markers(body, src) or any(
             _is_sa_base_ref(rel_path, b, imap, index) for b in bases
@@ -329,7 +331,7 @@ def _collect_orm_candidates(
     while changed:
         changed = False
         for rel_path, cls_node, src, bases in raw_classes:
-            cname = node_text(cls_node.child_by_field_name("name"), src)
+            cname = field_text(cls_node, "name", src)
             key = (rel_path, cname)
             if cname in pydantic_classes.get(rel_path, ()):
                 continue
@@ -359,7 +361,7 @@ def _build_django_models(
     for (rel_path, cname), (cls_node, src, bases) in django_candidates.items():
         body = cls_node.child_by_field_name("body")
         abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
-        app_label = meta_app or infer_django_app_label(rel_path, app_dirs)
+        app_label = meta_app or _infer_django_app_label(rel_path, app_dirs)
         raw_tbl = (
             (db_table if "." in db_table else f"public.{db_table}")
             if db_table
@@ -448,31 +450,44 @@ def _propagate_django_inheritance(index: RepoIndex) -> None:
                     changed = True
 
 
+def _extract_sa_foreign_keys(col_pos_args: list[Node], src: bytes) -> list[str]:
+    fk_tables: list[str] = []
+    for sub_arg in col_pos_args:
+        for sub in walk(sub_arg):
+            if sub.type != "call":
+                continue
+            sub_fn = callee_text(sub, src).split(".")[-1]
+            if sub_fn != "ForeignKey":
+                continue
+            fk_pos, _ = call_args(sub)
+            if fk_pos and fk_pos[0].type == "string":
+                fk_target = quoted_text(fk_pos[0], src)
+                if fk_target:
+                    fk_parts = fk_target.split(".")
+                    fk_tables.append(fk_parts[-2] if len(fk_parts) >= 2 else fk_parts[0])
+    return fk_tables
+
+
 def _parse_sa_model_body(
-    body: Node, src: bytes, cols: set[str]
+    body: Node, src: bytes
 ) -> tuple[str, str, str, dict[str, str], dict[str, str]]:
     explicit_tbl = ""
     explicit_schema = ""
     pk_col = "id"
     rels: dict[str, str] = {}
     fk_cols: dict[str, str] = {}
-    for stmt in body.named_children:
-        if stmt.type != "expression_statement" or not stmt.named_children:
-            continue
-        expr = stmt.named_children[0]
-        if expr.type != "assignment":
-            continue
+    for expr in iter_assignments(body):
         left = expr.child_by_field_name("left")
         right = expr.child_by_field_name("right")
         if left is None or left.type != "identifier" or right is None:
             continue
         field_name = node_text(left, src)
         if field_name == "__tablename__":
-            explicit_tbl = strip_quotes(node_text(right, src))
+            explicit_tbl = quoted_text(right, src)
         elif field_name == "__table_args__":
             explicit_schema = _parse_sa_table_args_schema(right, src)
         elif right.type == "call":
-            fn_short = node_text(right.child_by_field_name("function"), src).split(".")[-1]
+            fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
                 col_pos_args, col_kw_args = call_args(right)
                 if (
@@ -480,23 +495,12 @@ def _parse_sa_model_body(
                     and node_text(col_kw_args["primary_key"], src) == "True"
                 ):
                     pk_col = field_name
-                for sub_arg in col_pos_args:
-                    for sub in walk(sub_arg):
-                        if sub.type != "call":
-                            continue
-                        sub_fn = node_text(sub.child_by_field_name("function"), src).split(".")[-1]
-                        if sub_fn == "ForeignKey":
-                            fk_pos, _ = call_args(sub)
-                            if fk_pos and fk_pos[0].type == "string":
-                                fk_target = strip_quotes(node_text(fk_pos[0], src))
-                                if fk_target:
-                                    fk_parts = fk_target.split(".")
-                                    fk_tbl = fk_parts[-2] if len(fk_parts) >= 2 else fk_parts[0]
-                                    fk_cols[fk_tbl] = field_name
+                for fk_tbl in _extract_sa_foreign_keys(col_pos_args, src):
+                    fk_cols[fk_tbl] = field_name
             elif fn_short == "relationship":
                 rel_pos_args, _ = call_args(right)
                 if rel_pos_args:
-                    target = strip_quotes(node_text(rel_pos_args[0], src)).split(".")[-1]
+                    target = quoted_text(rel_pos_args[0], src).split(".")[-1]
                     if target:
                         rels[field_name] = target
     return explicit_tbl, explicit_schema, pk_col, rels, fk_cols
@@ -515,9 +519,7 @@ def _build_sqlalchemy_models(
         for base_rel, base_name in index.class_bases_by_file.get((rel_path, cname), ()):
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
         if body is not None:
-            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = _parse_sa_model_body(
-                body, src, cols
-            )
+            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = _parse_sa_model_body(body, src)
         else:
             explicit_tbl, explicit_schema, pk_col, rels, fk_cols = "", "", "id", {}, {}
         tbl_name = explicit_tbl or camel_to_snake(cname)
@@ -562,8 +564,8 @@ def _index_querysets_and_bindings(
                 index.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
     for rel_path, cls_node, src, bases in raw_classes:
-        cname = node_text(cls_node.child_by_field_name("name"), src)
-        super_txt = node_text(cls_node.child_by_field_name("superclasses"), src)
+        cname = field_text(cls_node, "name", src)
+        super_txt = field_text(cls_node, "superclasses", src)
         qs_imap = index.imports_by_file.get(rel_path)
         if (
             any(b in ("QuerySet", "Manager") for b in bases)
@@ -591,7 +593,7 @@ def _index_querysets_and_bindings(
                     )
 
     for rel_path, cls_node, src, _bases in raw_classes:
-        cname = node_text(cls_node.child_by_field_name("name"), src)
+        cname = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         if body is None:
             continue
@@ -601,7 +603,7 @@ def _index_querysets_and_bindings(
             if stmt.type == "function_definition" and (
                 key in index.django_models_by_file or key in index.queryset_models_by_file
             ):
-                mname = node_text(stmt.child_by_field_name("name"), src)
+                mname = field_text(stmt, "name", src)
                 mbody = stmt.child_by_field_name("body")
                 if mbody is not None and _method_body_has_django_write(mbody, src):
                     index.django_write_methods_by_file.setdefault(key, set()).add(mname)
@@ -610,11 +612,8 @@ def _index_querysets_and_bindings(
                         index.django_write_methods_by_file.setdefault(owner_key, set()).add(mname)
             elif stmt.type == "expression_statement" and stmt.named_children:
                 expr = stmt.named_children[0]
-                if (
-                    expr.type == "assignment"
-                    and node_text(expr.child_by_field_name("left"), src) == "model"
-                ):
-                    m_ref = node_text(expr.child_by_field_name("right"), src).strip()
+                if expr.type == "assignment" and field_text(expr, "left", src) == "model":
+                    m_ref = field_text(expr, "right", src).strip()
                     model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
                     if model_info is not None and not model_info.abstract:
                         m_key = (model_info.rel_path, model_info.name)

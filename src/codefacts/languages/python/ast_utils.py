@@ -18,6 +18,54 @@ def node_text(node: Node | None, src: bytes) -> str:
     return src[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
 
 
+def field_text(node: Node | None, field_name: str, src: bytes) -> str:
+    if node is None:
+        return ""
+    return node_text(node.child_by_field_name(field_name), src)
+
+
+def callee_text(call_node: Node, src: bytes) -> str:
+    return field_text(call_node, "function", src)
+
+
+def attr_parts(attr_node: Node, src: bytes) -> tuple[str, str]:
+    return field_text(attr_node, "object", src), field_text(attr_node, "attribute", src)
+
+
+def quoted_text(node: Node | None, src: bytes) -> str:
+    return strip_quotes(node_text(node, src))
+
+
+def is_fstring(node: Node) -> bool:
+    return node.type == "string" and any(c.type == "interpolation" for c in node.children)
+
+
+def unwrap_assignment(stmt: Node) -> Node | None:
+    if stmt.type == "expression_statement" and stmt.named_children:
+        expr = stmt.named_children[0]
+        if expr.type == "assignment":
+            return expr
+    return None
+
+
+def iter_assignments(body: Node) -> list[Node]:
+    return [expr for stmt in body.named_children if (expr := unwrap_assignment(stmt)) is not None]
+
+
+def walk_scope(scope_node: Node) -> list[Node]:
+    """Walk scope_node without descending into nested function_definition or class_definition."""
+    out: list[Node] = []
+    stack: list[Node] = list(reversed(scope_node.children))
+    while stack:
+        cur = stack.pop()
+        if cur != scope_node and cur.type in ("function_definition", "class_definition"):
+            continue
+        out.append(cur)
+        for ch in reversed(cur.children):
+            stack.append(ch)
+    return out
+
+
 def strip_quotes(text: str) -> str:
     s = text.strip()
     for prefix in ("f", "r", "b", "u", "fr", "rf", "br", "rb"):
@@ -227,9 +275,9 @@ def eval_string_expr(
             return eval_string_expr(ch, src, consts)
         return None
     if node.type == "string":
-        if any(c.type == "interpolation" for c in node.children):
+        if is_fstring(node):
             return None
-        return strip_quotes(node_text(node, src))
+        return quoted_text(node, src)
     if node.type == "concatenated_string":
         parts: list[str] = []
         for ch in node.named_children:
@@ -596,11 +644,7 @@ def collect_scope(scope_node: Node, src: bytes, module_consts: Mapping[str, str]
     _collect_param_types(scope_node, src, scope)
 
     # Walk direct body (do not descend into nested function/class definitions)
-    stack: list[Node] = list(reversed(scope_node.children))
-    while stack:
-        cur = stack.pop()
-        if cur != scope_node and cur.type in ("function_definition", "class_definition"):
-            continue
+    for cur in walk_scope(scope_node):
         if cur.type == "assignment":
             _record_assignment(cur, src, scope, lookup)
         elif cur.type == "augmented_assignment":
@@ -618,8 +662,6 @@ def collect_scope(scope_node: Node, src: bytes, module_consts: Mapping[str, str]
             _record_except_clause(cur, src, scope)
         elif cur.type == "call":
             _record_list_mutation(cur, src, scope, lookup)
-        for child in reversed(cur.children):
-            stack.append(child)
     return scope
 
 

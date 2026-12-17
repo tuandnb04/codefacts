@@ -9,12 +9,15 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     ScopeCache,
     call_args,
+    callee_text,
     enclosing_function,
     enclosing_scope_node,
     eval_string_expr,
+    field_text,
     ident_tokens,
     iter_dict_literal_entries,
     node_text,
+    quoted_text,
     strip_quotes,
     walk,
 )
@@ -64,7 +67,7 @@ class _LogExtractor:
 
             if func_node is None or func_node.type != "attribute":
                 continue
-            attr = node_text(func_node.child_by_field_name("attribute"), self.src)
+            attr = field_text(func_node, "attribute", self.src)
             if attr not in _LOG_LEVELS:
                 continue
             obj_node = func_node.child_by_field_name("object")
@@ -190,8 +193,8 @@ class _LogExtractor:
         return ""
 
     def _resolve_attr_node_lineage(self, attr_node: Node, scope: FunctionScope) -> str:
-        obj_hint = node_text(attr_node.child_by_field_name("object"), self.src).split(".")[-1]
-        attr_name = node_text(attr_node.child_by_field_name("attribute"), self.src)
+        obj_hint = field_text(attr_node, "object", self.src).split(".")[-1]
+        attr_name = field_text(attr_node, "attribute", self.src)
         return self._resolve_column_lineage(obj_hint, attr_name, scope)
 
     def _resolve_value_lineage(self, value_node: Node, scope: FunctionScope) -> str:
@@ -223,7 +226,7 @@ class _LogExtractor:
             return True
         for rhs in scope.var_exprs.get(obj_text, []):
             if rhs.type == "call":
-                callee_ref = node_text(rhs.child_by_field_name("function"), self.src)
+                callee_ref = callee_text(rhs, self.src)
                 callee_short = callee_ref.split(".")[-1]
                 if callee_short in LOGGER_FACTORY_NAMES:
                     return True
@@ -259,7 +262,7 @@ class _LogExtractor:
         if (
             callee is None
             or callee.type != "attribute"
-            or node_text(callee.child_by_field_name("attribute"), self.src) != "bind"
+            or field_text(callee, "attribute", self.src) != "bind"
         ):
             return None
         _, bind_kwargs = call_args(call_node)
@@ -323,7 +326,7 @@ class _LogExtractor:
         for node in walk(self.tree.root_node):
             if node.type != "pair":
                 continue
-            key = strip_quotes(node_text(node.child_by_field_name("key"), self.src))
+            key = strip_quotes(field_text(node, "key", self.src))
             value_node = node.child_by_field_name("value")
             if key != "formatters" or value_node is None or value_node.type != "dictionary":
                 continue
@@ -336,7 +339,7 @@ class _LogExtractor:
                 for sub_pair in formatter_dict.named_children:
                     if sub_pair.type != "pair":
                         continue
-                    sub_key = strip_quotes(node_text(sub_pair.child_by_field_name("key"), self.src))
+                    sub_key = strip_quotes(field_text(sub_pair, "key", self.src))
                     sub_value = sub_pair.child_by_field_name("value")
                     if sub_key == "format" and sub_value is not None:
                         fmt_str = eval_string_expr(sub_value, self.src, self.consts)
@@ -360,7 +363,7 @@ class _LogExtractor:
             if rhs.type == "dictionary":
                 fields.extend(self._extract_dict_fields(rhs, scope))
             elif rhs.type == "call":
-                helper_ref = node_text(rhs.child_by_field_name("function"), self.src)
+                helper_ref = callee_text(rhs, self.src)
                 helper_hit = self.index.resolve_from_map(
                     self.rel_path, helper_ref, self.index.log_helpers_by_file, self.imap
                 )
@@ -371,14 +374,14 @@ class _LogExtractor:
             if sub_node.type == "assignment":
                 left_node = sub_node.child_by_field_name("left")
                 if left_node is not None and left_node.type == "subscript":
-                    sub_val = node_text(left_node.child_by_field_name("value"), self.src)
+                    sub_val = field_text(left_node, "value", self.src)
                     subscript_node = left_node.child_by_field_name("subscript")
                     if (
                         sub_val == var_name
                         and subscript_node is not None
                         and subscript_node.type == "string"
                     ):
-                        key_name = strip_quotes(node_text(subscript_node, self.src))
+                        key_name = quoted_text(subscript_node, self.src)
                         if key_name and not any(f.name == key_name for f in fields):
                             fields.append(LogField(name=key_name))
 
@@ -458,7 +461,7 @@ class _LogExtractor:
         elif extra_node.type == "identifier":
             self._extract_extra_var_fields(node_text(extra_node, self.src), node, scope, fields)
         elif extra_node.type == "attribute":
-            extra_obj = node_text(extra_node.child_by_field_name("object"), self.src).split(".")[-1]
+            extra_obj = field_text(extra_node, "object", self.src).split(".")[-1]
             extra_cls = scope.except_types.get(extra_obj) or scope.param_types.get(extra_obj, "")
             if extra_cls:
                 cls_hit = self.index.resolve_from_map(
@@ -467,7 +470,7 @@ class _LogExtractor:
                 if cls_hit is not None:
                     self._append_template_fields(cls_hit[1], scope, fields)
         elif extra_node.type == "call":
-            helper_ref = node_text(extra_node.child_by_field_name("function"), self.src)
+            helper_ref = callee_text(extra_node, self.src)
             helper_hit = self.index.resolve_from_map(
                 self.rel_path, helper_ref, self.index.log_helpers_by_file, self.imap
             )
@@ -485,9 +488,7 @@ class _LogExtractor:
         if not pos_args:
             return False
         first_arg = pos_args[0]
-        if first_arg.type != "call" or not node_text(
-            first_arg.child_by_field_name("function"), self.src
-        ).endswith("dumps"):
+        if first_arg.type != "call" or not callee_text(first_arg, self.src).endswith("dumps"):
             return False
         json_pos_args, _ = call_args(first_arg)
         if not json_pos_args:

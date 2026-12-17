@@ -80,42 +80,23 @@ class ConfigFileAnalyzer:
             return
 
         lines = no_comments.splitlines()
+
+        def _add_pattern(raw: str | None) -> None:
+            pat = raw.strip() if raw else ""
+            if pat:
+                facts.log_formats.append(
+                    LogFormat(file=rel_path, line=self._find_line(lines, pat), format=pat)
+                )
+
         has_json_layout = False
         for elem in root.iter():
             tag = _local_tag(elem.tag)
-            if tag in ("encoder", "layout"):
+            if tag == "PatternLayout":
+                _add_pattern(elem.attrib.get("pattern"))
+            if tag in ("encoder", "layout", "PatternLayout"):
                 for child in elem:
-                    if _local_tag(child.tag).lower() == "pattern" and child.text:
-                        pat = child.text.strip()
-                        if pat:
-                            facts.log_formats.append(
-                                LogFormat(
-                                    file=rel_path,
-                                    line=self._find_line(lines, pat),
-                                    format=pat,
-                                )
-                            )
-            elif tag == "PatternLayout":
-                pat_attr = elem.attrib.get("pattern", "").strip()
-                if pat_attr:
-                    facts.log_formats.append(
-                        LogFormat(
-                            file=rel_path,
-                            line=self._find_line(lines, pat_attr),
-                            format=pat_attr,
-                        )
-                    )
-                for child in elem:
-                    if _local_tag(child.tag).lower() == "pattern" and child.text:
-                        pat = child.text.strip()
-                        if pat:
-                            facts.log_formats.append(
-                                LogFormat(
-                                    file=rel_path,
-                                    line=self._find_line(lines, pat),
-                                    format=pat,
-                                )
-                            )
+                    if _local_tag(child.tag).lower() == "pattern":
+                        _add_pattern(child.text)
             elif tag == "JsonLayout":
                 has_json_layout = True
 

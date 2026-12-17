@@ -87,12 +87,25 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
 
 
 @dataclass
+class _RepoCaches:
+    tables_key: tuple[str, ...] | None = None
+    tables_exact: set[str] = field(default_factory=set)
+    tables_by_bare: dict[str, list[str]] = field(default_factory=dict)
+    tables_by_norm: dict[str, list[str]] = field(default_factory=dict)
+    module_file: dict[tuple[str, str], str | None] = field(default_factory=dict)
+    scoped_dj: dict[str, dict[str, DjangoModelInfo]] = field(default_factory=dict)
+    scoped_sa: dict[str, dict[str, SqlAlchemyModelInfo]] = field(default_factory=dict)
+    consts_frozen: bool = False
+    consts: dict[str, ChainMap[str, str]] = field(default_factory=dict)
+    config_scope: dict[str, tuple[set[str], dict[str, set[str]]]] = field(default_factory=dict)
+
+
+@dataclass
 class RepoIndex:
     """Repository-wide index built in Pass 1 without executing repo code."""
 
     # File <-> module mapping & defined class registry
     module_to_files: dict[str, list[str]] = field(default_factory=dict)
-    file_modules: dict[str, tuple[str, ...]] = field(default_factory=dict)
     defined_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     defined_functions_by_file: dict[str, set[str]] = field(default_factory=dict)
     class_bases_by_file: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
@@ -148,43 +161,17 @@ class RepoIndex:
     constants_by_file: dict[str, dict[str, str]] = field(default_factory=dict)
     imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
     sa_default_schema: str = ""
-
-    _tables_cache_key: tuple[str, ...] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _tables_exact: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
-    _tables_by_bare: dict[str, list[str]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _tables_by_norm: dict[str, list[str]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _module_file_cache: dict[tuple[str, str], str | None] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _scoped_dj_cache: dict[str, dict[str, DjangoModelInfo]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _scoped_sa_cache: dict[str, dict[str, SqlAlchemyModelInfo]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _consts_frozen: bool = field(default=False, init=False, repr=False, compare=False)
-    _consts_cache: dict[str, ChainMap[str, str]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
-    _config_scope_cache: dict[str, tuple[set[str], dict[str, set[str]]]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
+    _cache: _RepoCaches = field(default_factory=_RepoCaches, init=False, repr=False, compare=False)
 
     def freeze_pass1_caches(self) -> None:
         """Enable Pass 2 read-only caches once repo indexing is complete."""
-        self._consts_frozen = True
-        self._consts_cache.clear()
-        self._config_scope_cache.clear()
+        self._cache.consts_frozen = True
+        self._cache.consts.clear()
+        self._cache.config_scope.clear()
 
     def _ensure_table_cache(self, tables: list[str]) -> None:
         key = tuple(tables)
-        if self._tables_cache_key == key:
+        if self._cache.tables_key == key:
             return
         exact: set[str] = set()
         by_bare: dict[str, list[str]] = {}
@@ -194,10 +181,10 @@ class RepoIndex:
             bare = tbl.split(".")[-1]
             by_bare.setdefault(bare, []).append(tbl)
             by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
-        self._tables_cache_key = key
-        self._tables_exact = exact
-        self._tables_by_bare = by_bare
-        self._tables_by_norm = by_norm
+        self._cache.tables_key = key
+        self._cache.tables_exact = exact
+        self._cache.tables_by_bare = by_bare
+        self._cache.tables_by_norm = by_norm
 
     def resolve_table(
         self, raw_table: str, ctx: AnalyzerContext, *, strict_whitelist: bool = True
@@ -206,10 +193,10 @@ class RepoIndex:
         if not ctx.tables:
             return raw_table
         self._ensure_table_cache(ctx.tables)
-        if raw_table in self._tables_exact:
+        if raw_table in self._cache.tables_exact:
             return raw_table
         raw_bare = raw_table.rsplit(".", maxsplit=1)[-1]
-        matches = self._tables_by_bare.get(raw_bare, [])
+        matches = self._cache.tables_by_bare.get(raw_bare, [])
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -219,11 +206,11 @@ class RepoIndex:
                     if m.startswith(raw_schema + "."):
                         return m
             public_match = f"public.{raw_bare}"
-            if public_match in self._tables_exact:
+            if public_match in self._cache.tables_exact:
                 return public_match
             return None if strict_whitelist else raw_table
         raw_norm = raw_bare.replace("_", "")
-        norm_matches = self._tables_by_norm.get(raw_norm, [])
+        norm_matches = self._cache.tables_by_norm.get(raw_norm, [])
         if len(norm_matches) == 1:
             return norm_matches[0]
         return None if strict_whitelist else raw_table
@@ -233,8 +220,8 @@ class RepoIndex:
         if not mod_name:
             return None
         cache_key = (from_rel, mod_name)
-        if cache_key in self._module_file_cache:
-            return self._module_file_cache[cache_key]
+        if cache_key in self._cache.module_file:
+            return self._cache.module_file[cache_key]
         cands = self.module_to_files.get(mod_name)
         if not cands:
             # Handle service-root imports like `from logger import ...` inside `src/svc/...`
@@ -255,7 +242,7 @@ class RepoIndex:
                 sorted(cands),
                 key=lambda p: _longest_common_prefix_len(from_parts, tuple(p.split("/"))),
             )
-        self._module_file_cache[cache_key] = res
+        self._cache.module_file[cache_key] = res
         return res
 
     def resolve_symbol_target(
@@ -447,6 +434,29 @@ class RepoIndex:
         cur_imap = imap or self.imports_by_file.get(from_rel)
         return cur_imap is not None and name in cur_imap.symbols
 
+    def _resolve_model[M](
+        self,
+        ref_text: str,
+        from_rel: str,
+        by_file: dict[tuple[str, str], M],
+        by_name: dict[str, list[M]],
+        imap: ImportMap | None,
+        allow_unique_fallback: bool,
+    ) -> M | None:
+        hit = self.resolve_from_map(from_rel, ref_text, by_file, imap)
+        if hit is not None:
+            return hit[1]
+        short = ref_text.split(".")[-1]
+        if (
+            allow_unique_fallback
+            and "." not in ref_text
+            and not self._is_shadowed_locally(from_rel, short, imap)
+        ):
+            cands = by_name.get(short, [])
+            if len(cands) == 1:
+                return cands[0]
+        return None
+
     def resolve_django_model(
         self,
         ref_text: str,
@@ -456,30 +466,14 @@ class RepoIndex:
         allow_unique_fallback: bool = True,
     ) -> DjangoModelInfo | None:
         """Resolve a Django model reference using imports first, then safe unambiguous fallback."""
-        hit = self.resolve_from_map(from_rel, ref_text, self.django_models_by_file, imap)
-        if hit is not None:
-            return hit[1]
-        short = ref_text.split(".")[-1]
-        if "." in ref_text:
-            base, _attr = ref_text.rsplit(".", 1)
-            cur_imap = imap or self.imports_by_file.get(from_rel)
-            if cur_imap is not None and (
-                base in cur_imap.module_aliases
-                or base in cur_imap.all_modules
-                or base in cur_imap.symbols
-            ):
-                # Module is known/imported; if it didn't resolve to a Django model, don't guess
-                if self.resolve_dotted_target(from_rel, ref_text, cur_imap) is not None:
-                    return None
-        if (
-            allow_unique_fallback
-            and "." not in ref_text
-            and not self._is_shadowed_locally(from_rel, short, imap)
-        ):
-            cands = self.django_models_by_name.get(short, [])
-            if len(cands) == 1:
-                return cands[0]
-        return None
+        return self._resolve_model(
+            ref_text,
+            from_rel,
+            self.django_models_by_file,
+            self.django_models_by_name,
+            imap,
+            allow_unique_fallback,
+        )
 
     def resolve_sa_model(
         self,
@@ -490,19 +484,14 @@ class RepoIndex:
         allow_unique_fallback: bool = True,
     ) -> SqlAlchemyModelInfo | None:
         """Resolve a SQLAlchemy model reference using imports first, then safe fallback."""
-        hit = self.resolve_from_map(from_rel, ref_text, self.sa_models_by_file, imap)
-        if hit is not None:
-            return hit[1]
-        short = ref_text.split(".")[-1]
-        if (
-            allow_unique_fallback
-            and "." not in ref_text
-            and not self._is_shadowed_locally(from_rel, short, imap)
-        ):
-            cands = self.sa_models_by_name.get(short, [])
-            if len(cands) == 1:
-                return cands[0]
-        return None
+        return self._resolve_model(
+            ref_text,
+            from_rel,
+            self.sa_models_by_file,
+            self.sa_models_by_name,
+            imap,
+            allow_unique_fallback,
+        )
 
     def resolve_django_relation_target(
         self, model: DjangoModelInfo, rel_name: str
@@ -523,8 +512,8 @@ class RepoIndex:
 
     def resolve_consts_for_file(self, rel_path: str, imap: ImportMap) -> ChainMap[str, str]:
         """Build scoped string constants (local module + explicitly imported constants)."""
-        if self._consts_frozen and rel_path in self._consts_cache:
-            return self._consts_cache[rel_path]
+        if self._cache.consts_frozen and rel_path in self._cache.consts:
+            return self._cache.consts[rel_path]
         local = self.constants_by_file.get(rel_path, {})
         imported: dict[str, str] = {}
         if self.constants_by_file:
@@ -545,60 +534,64 @@ class RepoIndex:
                     for k, v in self.constants_by_file.get(star_file, {}).items():
                         imported.setdefault(k, v)
         res = ChainMap(dict(local), imported)
-        if self._consts_frozen:
-            self._consts_cache[rel_path] = res
+        if self._cache.consts_frozen:
+            self._cache.consts[rel_path] = res
         return res
+
+    def _get_scoped_models[M: (DjangoModelInfo, SqlAlchemyModelInfo)](
+        self,
+        rel_path: str,
+        by_file: dict[tuple[str, str], M],
+        by_name: dict[str, list[M]],
+        cache: dict[str, dict[str, M]],
+        imap: ImportMap | None,
+    ) -> dict[str, M]:
+        if rel_path in cache:
+            return cache[rel_path]
+        scoped: dict[str, M] = {}
+        for cname in self.defined_classes_by_file.get(rel_path, ()):
+            model = by_file.get((rel_path, cname))
+            if model is not None:
+                scoped[cname] = model
+        cur_imap = imap or self.imports_by_file.get(rel_path)
+        if cur_imap is not None:
+            for local_name in cur_imap.symbols:
+                model = self._resolve_model(local_name, rel_path, by_file, by_name, cur_imap, False)
+                if model is not None:
+                    scoped[model.name] = model
+        cache[rel_path] = scoped
+        return scoped
 
     def get_scoped_django_models(
         self, rel_path: str, imap: ImportMap | None = None
     ) -> dict[str, DjangoModelInfo]:
         """Return Django models defined in or explicitly imported into rel_path (cached)."""
-        if rel_path in self._scoped_dj_cache:
-            return self._scoped_dj_cache[rel_path]
-        scoped: dict[str, DjangoModelInfo] = {}
-        for cname in self.defined_classes_by_file.get(rel_path, ()):
-            dj = self.django_models_by_file.get((rel_path, cname))
-            if dj is not None:
-                scoped[cname] = dj
-        cur_imap = imap or self.imports_by_file.get(rel_path)
-        if cur_imap is not None:
-            for local_name in cur_imap.symbols:
-                dj = self.resolve_django_model(
-                    local_name, rel_path, cur_imap, allow_unique_fallback=False
-                )
-                if dj is not None:
-                    scoped[dj.name] = dj
-        self._scoped_dj_cache[rel_path] = scoped
-        return scoped
+        return self._get_scoped_models(
+            rel_path,
+            self.django_models_by_file,
+            self.django_models_by_name,
+            self._cache.scoped_dj,
+            imap,
+        )
 
     def get_scoped_sa_models(
         self, rel_path: str, imap: ImportMap | None = None
     ) -> dict[str, SqlAlchemyModelInfo]:
         """Return SQLAlchemy models defined in or explicitly imported into rel_path (cached)."""
-        if rel_path in self._scoped_sa_cache:
-            return self._scoped_sa_cache[rel_path]
-        scoped: dict[str, SqlAlchemyModelInfo] = {}
-        for cname in self.defined_classes_by_file.get(rel_path, ()):
-            sa = self.sa_models_by_file.get((rel_path, cname))
-            if sa is not None:
-                scoped[cname] = sa
-        cur_imap = imap or self.imports_by_file.get(rel_path)
-        if cur_imap is not None:
-            for local_name in cur_imap.symbols:
-                sa = self.resolve_sa_model(
-                    local_name, rel_path, cur_imap, allow_unique_fallback=False
-                )
-                if sa is not None:
-                    scoped[sa.name] = sa
-        self._scoped_sa_cache[rel_path] = scoped
-        return scoped
+        return self._get_scoped_models(
+            rel_path,
+            self.sa_models_by_file,
+            self.sa_models_by_name,
+            self._cache.scoped_sa,
+            imap,
+        )
 
     def resolve_config_scope(
         self, rel_path: str, imap: ImportMap, local_config_names: set[str]
     ) -> tuple[set[str], dict[str, set[str]]]:
         """Return (scoped_config_names, scoped_config_objects) visible in rel_path."""
-        if self._consts_frozen and rel_path in self._config_scope_cache:
-            base_names, base_objects = self._config_scope_cache[rel_path]
+        if self._cache.consts_frozen and rel_path in self._cache.config_scope:
+            base_names, base_objects = self._cache.config_scope[rel_path]
             return base_names | local_config_names, {k: set(v) for k, v in base_objects.items()}
 
         names: set[str] = set(self.config_vars_by_file.get(rel_path, ()))
@@ -659,8 +652,8 @@ class RepoIndex:
                 if star_file is not None:
                     names.update(self.config_vars_by_file.get(star_file, ()))
 
-        if self._consts_frozen:
-            self._config_scope_cache[rel_path] = (
+        if self._cache.consts_frozen:
+            self._cache.config_scope[rel_path] = (
                 set(names),
                 {k: set(v) for k, v in objects.items()},
             )

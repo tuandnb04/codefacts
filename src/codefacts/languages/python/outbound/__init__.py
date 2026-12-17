@@ -10,16 +10,19 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     ScopeCache,
     call_args,
+    callee_text,
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
     ident_tokens,
     is_outermost_chain_call,
     node_text,
+    quoted_text,
     strip_quotes,
     unwind_call_chain,
     walk,
 )
+from codefacts.languages.python.constants import HTTP_LIBS, HTTP_METHODS
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import HttpWrapperSpec
 from codefacts.languages.python.outbound.bindings import (
@@ -33,14 +36,12 @@ from codefacts.languages.python.outbound.sdk_calls import (
     try_module_sdk_call,
     try_sdk_var_call,
 )
-from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
+from codefacts.languages.python.outbound.url_resolver import UrlResolveCtx, resolve_url_candidates
 from codefacts.registry import SdkSpec, get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
 
 __all__ = ["extract_outbound_calls"]
 
-_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request"})
-_HTTP_LIBS = frozenset({"requests", "httpx", "aiohttp", "urllib3"})
 _IMPLICIT_HTTP_CLIENT_FRAMEWORKS = frozenset({"locust"})
 _REDIS_CMDS = frozenset(
     {
@@ -122,15 +123,17 @@ def _emit_resolved_http_calls(
 ) -> None:
     candidates = resolve_url_candidates(
         url_node,
-        file_ctx.src,
-        site.scope,
-        file_ctx.consts,
-        file_ctx.config_names,
-        file_ctx.sdk_url_consts,
-        config_objects=_effective_config_objects(file_ctx, site),
-        index=file_ctx.index,
-        rel_path=file_ctx.rel_path,
-        cls_name=site.cls_name,
+        UrlResolveCtx(
+            src=file_ctx.src,
+            scope=site.scope,
+            consts=file_ctx.consts,
+            config_names=file_ctx.config_names,
+            sdk_url_consts=file_ctx.sdk_url_consts,
+            config_objects=_effective_config_objects(file_ctx, site),
+            index=file_ctx.index,
+            rel_path=file_ctx.rel_path,
+            cls_name=site.cls_name,
+        ),
     )
     if candidates:
         for cand_base, cand_path in candidates:
@@ -196,7 +199,7 @@ def _emit_http_wrapper_call(
             else kw_args.get("method")
         )
         if method_node is not None and method_node.type == "string":
-            method = strip_quotes(node_text(method_node, file_ctx.src)).upper() or method
+            method = quoted_text(method_node, file_ctx.src).upper() or method
     url_node = (
         pos_args[wrapper_spec.url_param_idx]
         if wrapper_spec.url_param_idx < len(pos_args)
@@ -221,7 +224,7 @@ def _handle_standalone_call(
     if wrapped is not None:
         file_ctx.calls.append(wrapped)
         return
-    fn_text = node_text(node.child_by_field_name("function"), file_ctx.src)
+    fn_text = callee_text(node, file_ctx.src)
     wrapper_hit = file_ctx.index.resolve_from_map(
         file_ctx.rel_path, fn_text, file_ctx.index.http_wrappers_by_file, file_ctx.imap
     )
@@ -292,14 +295,14 @@ def _handle_http_client_call(
     )
     is_self_http_client = self_client_pair is not None
     is_http_receiver = (
-        root_text in _HTTP_LIBS
+        root_text in HTTP_LIBS
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
         or _is_framework_http_client(root_text, file_ctx.imap)
     )
     http_step = next(
-        (s for s in steps if s[0] in _HTTP_METHODS or s[0] == "send_request"),
+        (s for s in steps if s[0] in HTTP_METHODS or s[0] == "send_request"),
         None,
     )
     if not (is_http_receiver and http_step is not None):
@@ -311,7 +314,7 @@ def _handle_http_client_call(
     if method in ("REQUEST", "SEND_REQUEST"):
         method_node = step_pos_args[0] if step_pos_args else step_kwargs.get("method")
         if method_node is not None and method_node.type == "string":
-            method = strip_quotes(node_text(method_node, file_ctx.src)).upper() or "GET"
+            method = quoted_text(method_node, file_ctx.src).upper() or "GET"
         url_node = step_pos_args[1] if len(step_pos_args) >= 2 else step_kwargs.get("url")
 
     if self_client_pair is not None:
@@ -358,7 +361,7 @@ def _handle_messaging_call(
             )
         )
     ):
-        key = strip_quotes(node_text(last_pos[0], file_ctx.src)) if last_pos else ""
+        key = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
         file_ctx.calls.append(
             OutboundCall(
                 file=file_ctx.rel_path,
@@ -382,7 +385,7 @@ def _handle_messaging_call(
             or _has_ident_token(root_text, ("kafka", "producer"))
         )
     ):
-        topic = strip_quotes(node_text(last_pos[0], file_ctx.src)) if last_pos else ""
+        topic = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
         file_ctx.calls.append(
             OutboundCall(
                 file=file_ctx.rel_path,
@@ -402,7 +405,7 @@ def _handle_messaging_call(
             strip_quotes(node_text(last_kw["routing_key"], file_ctx.src))
             if "routing_key" in last_kw
             else (
-                strip_quotes(node_text(last_pos[1], file_ctx.src))
+                quoted_text(last_pos[1], file_ctx.src)
                 if (last_attr == "publish" and len(last_pos) >= 2 and last_pos[1].type == "string")
                 else ""
             )

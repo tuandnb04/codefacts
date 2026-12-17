@@ -6,7 +6,7 @@ import importlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from codefacts.analyzer import AnalyzerContext, CompleteFn
@@ -89,16 +89,15 @@ def resolve_with_llm(
         if parsed:
             # Drop anything outside the indexed schema to avoid hallucinations
             if task.kind == "db_access" and task.unresolved is not None:
-                added = _apply_db_items(
-                    parsed, task.file, task.line, fn_name, allowed, report, existing_db
-                )
-                if added > 0:
-                    stats.resolved_db += added
+                new_items = _build_db_items(parsed, task, fn_name, allowed, existing_db)
+                if new_items:
+                    report.db_accesses.extend(new_items)
+                    stats.resolved_db += len(new_items)
                     resolved_unresolved.add(_unresolved_key(task.unresolved))
             elif task.kind == "log_write" and task.unresolved is not None:
-                if _apply_log_write(
-                    parsed, task.file, task.line, fn_name, allowed, report, existing_log_locs
-                ):
+                new_lw = _build_log_write(parsed, task, fn_name, allowed, existing_log_locs)
+                if new_lw is not None:
+                    report.log_writes.append(new_lw)
                     stats.resolved_logs += 1
                     resolved_unresolved.add(_unresolved_key(task.unresolved))
             elif task.kind == "log_lineage" and task.log_write is not None:
@@ -326,16 +325,14 @@ def _valid_conditions(raw: object, known_cols: set[str]) -> list[str]:
     return out
 
 
-def _apply_db_items(
+def _build_db_items(
     items: list[dict[str, Any]],
-    rel_path: str,
-    line: int,
+    task: _Task,
     fn_name: str,
     allowed: dict[str, set[str]],
-    report: CodeFactsReport,
     existing_keys: set[tuple[str, int, str, str]],
-) -> int:
-    added = 0
+) -> list[DbAccess]:
+    built: list[DbAccess] = []
     for item in items:
         op = item.get("op")
         raw_table = item.get("table")
@@ -344,43 +341,29 @@ def _apply_db_items(
         table = _resolve_table_name(raw_table, allowed)
         if table is None:
             continue
-        key = (rel_path, line, op, table)
+        key = (task.file, task.line, op, table)
         if key in existing_keys:
             continue
         known_cols = allowed[table]
-        filter_cols = _valid_columns(item.get("filter_columns"), known_cols)
-        join_cols = _valid_columns(item.get("join_columns"), known_cols)
-        conditions = _valid_conditions(item.get("conditions"), known_cols)
-        report.db_accesses.append(
+        built.append(
             DbAccess(
-                file=rel_path,
-                line=line,
+                file=task.file,
+                line=task.line,
                 function=fn_name,
                 op=op,
                 table=table,
-                filter_columns=filter_cols,
-                join_columns=join_cols,
-                conditions=conditions,
+                filter_columns=_valid_columns(item.get("filter_columns"), known_cols),
+                join_columns=_valid_columns(item.get("join_columns"), known_cols),
+                conditions=_valid_conditions(item.get("conditions"), known_cols),
                 found_by="llm",
             )
         )
         existing_keys.add(key)
-        added += 1
-    return added
+    return built
 
 
-def _apply_log_write(
-    items: list[dict[str, Any]],
-    rel_path: str,
-    line: int,
-    fn_name: str,
-    allowed: dict[str, set[str]],
-    report: CodeFactsReport,
-    existing_log_locs: set[tuple[str, int]],
-) -> bool:
-    if (rel_path, line) in existing_log_locs:
-        return False
-    new_fields: list[LogField] = []
+def _parse_log_fields(items: list[dict[str, Any]], allowed: dict[str, set[str]]) -> list[LogField]:
+    fields: list[LogField] = []
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
@@ -388,14 +371,26 @@ def _apply_log_write(
             lineage = (
                 _resolve_column_lineage(raw_from, allowed) if isinstance(raw_from, str) else ""
             )
-            new_fields.append(LogField(name=name.strip(), from_=lineage))
+            fields.append(LogField(name=name.strip(), from_=lineage))
+    return fields
+
+
+def _build_log_write(
+    items: list[dict[str, Any]],
+    task: _Task,
+    fn_name: str,
+    allowed: dict[str, set[str]],
+    existing_log_locs: set[tuple[str, int]],
+) -> LogWrite | None:
+    if (task.file, task.line) in existing_log_locs:
+        return None
+    new_fields = _parse_log_fields(items, allowed)
     if not new_fields:
-        return False
-    report.log_writes.append(
-        LogWrite(file=rel_path, line=line, function=fn_name, fields=new_fields, found_by="llm")
+        return None
+    existing_log_locs.add((task.file, task.line))
+    return LogWrite(
+        file=task.file, line=task.line, function=fn_name, fields=new_fields, found_by="llm"
     )
-    existing_log_locs.add((rel_path, line))
-    return True
 
 
 def _enrich_log_lineage(
@@ -404,14 +399,7 @@ def _enrich_log_lineage(
     allowed: dict[str, set[str]],
     report: CodeFactsReport,
 ) -> int:
-    lineage_map: dict[str, str] = {}
-    for entry in items:
-        name = entry.get("name")
-        raw_from = entry.get("from", "")
-        if isinstance(name, str) and name.strip() and isinstance(raw_from, str) and raw_from:
-            resolved = _resolve_column_lineage(raw_from, allowed)
-            if resolved:
-                lineage_map[name.strip()] = resolved
+    lineage_map = {f.name: f.from_ for f in _parse_log_fields(items, allowed) if f.from_}
     if not lineage_map:
         return 0
     enriched = 0
@@ -425,11 +413,5 @@ def _enrich_log_lineage(
     if enriched == 0:
         return 0
     idx = report.log_writes.index(log_write)
-    report.log_writes[idx] = LogWrite(
-        file=log_write.file,
-        line=log_write.line,
-        function=log_write.function,
-        fields=updated_fields,
-        found_by=log_write.found_by,
-    )
+    report.log_writes[idx] = replace(log_write, fields=updated_fields)
     return enriched

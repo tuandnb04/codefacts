@@ -12,7 +12,9 @@ from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
     call_args,
+    callee_text,
     eval_string_expr,
+    is_fstring,
     node_text,
 )
 from codefacts.languages.python.indexing import RepoIndex
@@ -72,7 +74,7 @@ def resolve_sql_expr(
                     sql_parts.append(aug_res)
             return "".join(sql_parts)
         return None
-    if node.type == "string" and any(c.type == "interpolation" for c in node.children):
+    if is_fstring(node):
         parts: list[str] = []
         lookup = {**consts, **scope.var_strings}
         for ch in node.children:
@@ -93,7 +95,7 @@ def resolve_sql_expr(
                     parts.append(":__param__")
         return "".join(parts)
     if node.type == "call":
-        fn_ref = node_text(node.child_by_field_name("function"), src)
+        fn_ref = callee_text(node, src)
         fn_short = fn_ref.split(".")[-1]
         if rel_path:
             builder_hit = index.resolve_from_map(rel_path, fn_ref, index.sql_builders_by_file, imap)

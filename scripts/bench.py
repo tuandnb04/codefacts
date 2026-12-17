@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.demo_microservices import PYTHON_EXPECTED_EDGES, build_service_graph  # noqa: E402
+
+
+@dataclass(frozen=True)
+class _RepoBench:
+    elapsed: float
+    det: bool
+    truth: dict[str, Any]
+    full: dict[str, Any]
+    scoped: dict[str, Any]
 
 
 def _filter_report(data: dict[str, Any], pred: Any) -> dict[str, Any]:
@@ -104,9 +114,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _bench_saleor(
-    repos_dir: Path, out_dir: Path
-) -> tuple[float, bool, dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _bench_saleor(repos_dir: Path, out_dir: Path) -> _RepoBench:
     sa_dir = repos_dir / "saleor"
     elapsed, det = _run_extract_twice(sa_dir, out_dir / "saleor.1.json", out_dir / "saleor.2.json")
     facts = json.loads((out_dir / "saleor.1.json").read_text(encoding="utf-8"))
@@ -126,12 +134,10 @@ def _bench_saleor(
         return True
 
     scoped = score_reports(_filter_report(facts, _scope), _filter_report(truth, _scope))
-    return elapsed, det, truth, full, scoped
+    return _RepoBench(elapsed=elapsed, det=det, truth=truth, full=full, scoped=scoped)
 
 
-def _bench_dispatch(
-    repos_dir: Path, out_dir: Path
-) -> tuple[float, bool, dict[str, Any], dict[str, Any]]:
+def _bench_dispatch(repos_dir: Path, out_dir: Path) -> _RepoBench:
     dp_dir = repos_dir / "dispatch"
     elapsed, det = _run_extract_twice(
         dp_dir, out_dir / "dispatch.1.json", out_dir / "dispatch.2.json"
@@ -143,12 +149,12 @@ def _bench_dispatch(
         return k != "outbound_calls" or str(x.get("file", "")).startswith("src/dispatch/plugins/")
 
     scoped = score_reports(_filter_report(facts, _scope), _filter_report(truth, _scope))
-    return elapsed, det, truth, scoped
+    return _RepoBench(elapsed=elapsed, det=det, truth=truth, full=scoped, scoped=scoped)
 
 
 def _bench_microservices(
     repos_dir: Path, out_dir: Path
-) -> tuple[float, bool, dict[str, Any], set[tuple[str, str]], bool]:
+) -> tuple[_RepoBench, set[tuple[str, str]], bool]:
     ms_dir = repos_dir / "microservices-demo"
     elapsed, det = _run_extract_twice(ms_dir, out_dir / "ms.1.json", out_dir / "ms.2.json")
     facts = json.loads((out_dir / "ms.1.json").read_text(encoding="utf-8"))
@@ -170,86 +176,72 @@ def _bench_microservices(
     )
     edges = build_service_graph(facts, ms_dir / "kubernetes-manifests", languages="python")
     edge_ok = PYTHON_EXPECTED_EDGES.issubset(edges)
-    return elapsed, det, py_scores, edges, edge_ok
+    return (
+        _RepoBench(elapsed=elapsed, det=det, truth=truth, full=py_scores, scoped=py_scores),
+        edges,
+        edge_ok,
+    )
+
+
+def _print_repo_scores(
+    scores: dict[str, Any], *, outbound_label: str, show_thresholds: bool
+) -> None:
+    cfg = scores["config_reads"]
+    out = scores["outbound_calls"]
+    tgt = scores["outbound_target"]
+    cfg_suf = " (>=90%/95%)" if show_thresholds else ""
+    out_suf = " (>=85%/60%/90%)" if show_thresholds else ""
+    print(f"  config_reads          : R={cfg['recall']:.1%} P={cfg['precision']:.1%}{cfg_suf}")
+    print(
+        f"  {outbound_label:22s}: R={out['recall']:.1%} "
+        f"target={tgt['recall']:.1%} P={out['precision']:.1%}{out_suf}"
+    )
 
 
 def _print_summary(
-    sa_t: float,
-    sa_det: bool,
-    sa_full: dict[str, Any],
-    sa_scoped: dict[str, Any],
-    dp_t: float,
-    dp_det: bool,
-    dp_scoped: dict[str, Any],
-    ms_t: float,
-    ms_det: bool,
-    ms_py: dict[str, Any],
+    sa: _RepoBench,
+    dp: _RepoBench,
+    ms: _RepoBench,
     ms_edges: set[tuple[str, str]],
     ms_edge_ok: bool,
 ) -> None:
-    sa_db = sa_scoped["db_accesses"]
-    sa_cfg = sa_scoped["config_reads"]
-    sa_out = sa_scoped["outbound_calls"]
-    sa_tgt = sa_scoped["outbound_target"]
-    sa_lw = sa_scoped["log_writes"]
-    sa_lf = sa_scoped["log_formats"]
-
+    sa_db, sa_lw, sa_lf = (
+        sa.scoped["db_accesses"],
+        sa.scoped["log_writes"],
+        sa.scoped["log_formats"],
+    )
     print("\n=== Benchmark Summary ===")
-    print(f"saleor   : time={sa_t:.2f}s (<600s) | deterministic={sa_det}")
-    print(f"  table_coverage (full) : {sa_full['table_coverage']['coverage']:.1%} (>=85%)")
+    print(f"saleor   : time={sa.elapsed:.2f}s (<600s) | deterministic={sa.det}")
+    print(f"  table_coverage (full) : {sa.full['table_coverage']['coverage']:.1%} (>=85%)")
     print(f"  db_accesses (scoped)  : P={sa_db['precision']:.1%} R={sa_db['recall']:.1%}")
-    print(f"  filter_columns        : P={sa_scoped['filter_columns']['precision']:.1%} (>=95%)")
-    print(
-        f"  config_reads          : R={sa_cfg['recall']:.1%} "
-        f"P={sa_cfg['precision']:.1%} (>=90%/95%)"
-    )
-    print(
-        f"  outbound_calls        : R={sa_out['recall']:.1%} "
-        f"target={sa_tgt['recall']:.1%} P={sa_out['precision']:.1%} (>=85%/60%/90%)"
-    )
+    print(f"  filter_columns        : P={sa.scoped['filter_columns']['precision']:.1%} (>=95%)")
+    _print_repo_scores(sa.scoped, outbound_label="outbound_calls", show_thresholds=True)
     print(
         f"  log_writes / formats  : P={sa_lw['precision']:.1%} R={sa_lw['recall']:.1%} | "
         f"fmt P={sa_lf['precision']:.1%} R={sa_lf['recall']:.1%}"
     )
-    print(f"  silent_miss (full)    : {sa_full['silent_miss']['rate']:.1%} (<=5%)")
+    print(f"  silent_miss (full)    : {sa.full['silent_miss']['rate']:.1%} (<=5%)")
 
-    dp_db = dp_scoped["db_accesses"]
-    dp_cfg = dp_scoped["config_reads"]
-    dp_out = dp_scoped["outbound_calls"]
-    dp_tgt = dp_scoped["outbound_target"]
-    dp_lw = dp_scoped["log_writes"]
-    dp_lf = dp_scoped["log_formats"]
-
-    print(f"\ndispatch : time={dp_t:.2f}s | deterministic={dp_det}")
+    dp_db, dp_lw, dp_lf = (
+        dp.scoped["db_accesses"],
+        dp.scoped["log_writes"],
+        dp.scoped["log_formats"],
+    )
+    print(f"\ndispatch : time={dp.elapsed:.2f}s | deterministic={dp.det}")
     print(f"  db_accesses           : P={dp_db['precision']:.1%} R={dp_db['recall']:.1%}")
-    print(f"  filter_columns        : P={dp_scoped['filter_columns']['precision']:.1%} (>=95%)")
-    print(
-        f"  config_reads          : R={dp_cfg['recall']:.1%} "
-        f"P={dp_cfg['precision']:.1%} (>=90%/95%)"
-    )
-    print(
-        f"  outbound_calls (plug) : R={dp_out['recall']:.1%} "
-        f"target={dp_tgt['recall']:.1%} P={dp_out['precision']:.1%} (>=85%/60%/90%)"
-    )
+    print(f"  filter_columns        : P={dp.scoped['filter_columns']['precision']:.1%} (>=95%)")
+    _print_repo_scores(dp.scoped, outbound_label="outbound_calls (plug)", show_thresholds=True)
     print(
         f"  log_writes / formats  : P={dp_lw['precision']:.1%} R={dp_lw['recall']:.1%} | "
         f"fmt P={dp_lf['precision']:.1%} R={dp_lf['recall']:.1%}"
     )
-    print(f"  silent_miss           : {dp_scoped['silent_miss']['rate']:.1%} (<=5%)")
+    print(f"  silent_miss           : {dp.scoped['silent_miss']['rate']:.1%} (<=5%)")
 
-    ms_cfg = ms_py["config_reads"]
-    ms_out = ms_py["outbound_calls"]
-    ms_tgt = ms_py["outbound_target"]
-    ms_lf = ms_py["log_formats"]
-
-    print(f"\nmicroservices-demo (Python): time={ms_t:.2f}s | deterministic={ms_det}")
-    print(f"  config_reads          : R={ms_cfg['recall']:.1%} P={ms_cfg['precision']:.1%}")
-    print(
-        f"  outbound_calls        : R={ms_out['recall']:.1%} "
-        f"target={ms_tgt['recall']:.1%} P={ms_out['precision']:.1%}"
-    )
+    ms_lf = ms.scoped["log_formats"]
+    print(f"\nmicroservices-demo (Python): time={ms.elapsed:.2f}s | deterministic={ms.det}")
+    _print_repo_scores(ms.scoped, outbound_label="outbound_calls", show_thresholds=False)
     print(f"  log_formats           : P={ms_lf['precision']:.1%} R={ms_lf['recall']:.1%}")
-    print(f"  silent_miss           : {ms_py['silent_miss']['rate']:.1%} (<=5%)")
+    print(f"  silent_miss           : {ms.scoped['silent_miss']['rate']:.1%} (<=5%)")
     print(
         f"  service graph edges   : "
         f"{len(ms_edges & PYTHON_EXPECTED_EDGES)}/{len(PYTHON_EXPECTED_EDGES)} "
@@ -258,61 +250,50 @@ def _print_summary(
 
 
 def _build_checks(
-    sa_t: float,
-    sa_det: bool,
-    sa_full: dict[str, Any],
-    sa_scoped: dict[str, Any],
-    dp_det: bool,
-    dp_scoped: dict[str, Any],
-    ms_det: bool,
-    ms_py: dict[str, Any],
+    sa: _RepoBench,
+    dp: _RepoBench,
+    ms: _RepoBench,
     ms_edge_ok: bool,
     prev_single_ok: bool,
     prev_bytes_ok: bool,
 ) -> tuple[list[tuple[str, bool]], int, int, float]:
-    sa_cfg = sa_scoped["config_reads"]
-    sa_out = sa_scoped["outbound_calls"]
-    sa_tgt = sa_scoped["outbound_target"]
-    dp_cfg = dp_scoped["config_reads"]
-    dp_out = dp_scoped["outbound_calls"]
-    dp_tgt = dp_scoped["outbound_target"]
-    ms_cfg = ms_py["config_reads"]
-    ms_out = ms_py["outbound_calls"]
+    sa_cfg = sa.scoped["config_reads"]
+    sa_out = sa.scoped["outbound_calls"]
+    sa_tgt = sa.scoped["outbound_target"]
+    dp_cfg = dp.scoped["config_reads"]
+    dp_out = dp.scoped["outbound_calls"]
+    dp_tgt = dp.scoped["outbound_target"]
+    ms_cfg = ms.scoped["config_reads"]
+    ms_out = ms.scoped["outbound_calls"]
 
     agg_out_tp = int(sa_out["tp"]) + int(dp_out["tp"]) + int(ms_out["tp"])
     agg_out_pred = int(sa_out["pred"]) + int(dp_out["pred"]) + int(ms_out["pred"])
     agg_out_prec = agg_out_tp / agg_out_pred if agg_out_pred else 0.0
 
     checks: list[tuple[str, bool]] = [
-        ("saleor.deterministic", sa_det),
-        ("saleor.time<=600s", sa_t <= 600.0),
-        ("saleor.table_coverage>=85%", float(sa_full["table_coverage"]["coverage"]) >= 0.85),
-        (
-            "saleor.filter_columns_P>=95%",
-            float(sa_scoped["filter_columns"]["precision"]) >= 0.95,
-        ),
+        ("saleor.deterministic", sa.det),
+        ("saleor.time<=600s", sa.elapsed <= 600.0),
+        ("saleor.table_coverage>=85%", float(sa.full["table_coverage"]["coverage"]) >= 0.85),
+        ("saleor.filter_columns_P>=95%", float(sa.scoped["filter_columns"]["precision"]) >= 0.95),
         ("saleor.config_reads_R>=90%", float(sa_cfg["recall"]) >= 0.90),
         ("saleor.config_reads_P>=95%", float(sa_cfg["precision"]) >= 0.95),
         ("saleor.outbound_R>=85%", float(sa_out["recall"]) >= 0.85),
         ("saleor.outbound_target>=60%", float(sa_tgt["recall"]) >= 0.60),
         ("saleor.outbound_P>=90%", float(sa_out["precision"]) >= 0.90),
-        ("saleor.silent_miss<=5%", float(sa_full["silent_miss"]["rate"]) <= 0.05),
-        ("dispatch.deterministic", dp_det),
-        (
-            "dispatch.filter_columns_P>=95%",
-            float(dp_scoped["filter_columns"]["precision"]) >= 0.95,
-        ),
+        ("saleor.silent_miss<=5%", float(sa.full["silent_miss"]["rate"]) <= 0.05),
+        ("dispatch.deterministic", dp.det),
+        ("dispatch.filter_columns_P>=95%", float(dp.scoped["filter_columns"]["precision"]) >= 0.95),
         ("dispatch.config_reads_R>=90%", float(dp_cfg["recall"]) >= 0.90),
         ("dispatch.config_reads_P>=95%", float(dp_cfg["precision"]) >= 0.95),
         ("dispatch.outbound_R>=85%", float(dp_out["recall"]) >= 0.85),
         ("dispatch.outbound_target>=60%", float(dp_tgt["recall"]) >= 0.60),
         ("dispatch.outbound_P>=90%", float(dp_out["precision"]) >= 0.90),
-        ("dispatch.silent_miss<=5%", float(dp_scoped["silent_miss"]["rate"]) <= 0.05),
-        ("ms.deterministic", ms_det),
+        ("dispatch.silent_miss<=5%", float(dp.scoped["silent_miss"]["rate"]) <= 0.05),
+        ("ms.deterministic", ms.det),
         ("ms.config_reads_R>=90%", float(ms_cfg["recall"]) >= 0.90),
         ("ms.config_reads_P>=95%", float(ms_cfg["precision"]) >= 0.95),
         ("ms.outbound_R>=85%", float(ms_out["recall"]) >= 0.85),
-        ("ms.silent_miss<=5%", float(ms_py["silent_miss"]["rate"]) <= 0.05),
+        ("ms.silent_miss<=5%", float(ms.scoped["silent_miss"]["rate"]) <= 0.05),
         ("ms.service_graph_100%", ms_edge_ok),
         ("aggregate.outbound_P>=90%", agg_out_prec >= 0.90),
         ("previous.single_file_reextract", prev_single_ok),
@@ -374,40 +355,17 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = args.out_dir or Path(tmp)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        sa_t, sa_det, sa_truth, sa_full, sa_scoped = _bench_saleor(args.repos_dir, out_dir)
-        dp_t, dp_det, dp_truth, dp_scoped = _bench_dispatch(args.repos_dir, out_dir)
-        ms_t, ms_det, ms_py, ms_edges, ms_edge_ok = _bench_microservices(args.repos_dir, out_dir)
+        sa = _bench_saleor(args.repos_dir, out_dir)
+        dp = _bench_dispatch(args.repos_dir, out_dir)
+        ms, ms_edges, ms_edge_ok = _bench_microservices(args.repos_dir, out_dir)
 
-        _print_summary(
-            sa_t,
-            sa_det,
-            sa_full,
-            sa_scoped,
-            dp_t,
-            dp_det,
-            dp_scoped,
-            ms_t,
-            ms_det,
-            ms_py,
-            ms_edges,
-            ms_edge_ok,
-        )
+        _print_summary(sa, dp, ms, ms_edges, ms_edge_ok)
 
         prev_single_ok, prev_bytes_ok = _check_previous_cache(
             args.repos_dir / "microservices-demo", Path(tmp)
         )
         checks, agg_out_tp, agg_out_pred, agg_out_prec = _build_checks(
-            sa_t,
-            sa_det,
-            sa_full,
-            sa_scoped,
-            dp_det,
-            dp_scoped,
-            ms_det,
-            ms_py,
-            ms_edge_ok,
-            prev_single_ok,
-            prev_bytes_ok,
+            sa, dp, ms, ms_edge_ok, prev_single_ok, prev_bytes_ok
         )
         if llm_fn is not None:
             checks.extend(
@@ -415,11 +373,10 @@ def main(argv: list[str] | None = None) -> int:
                     llm_fn,
                     args.repos_dir / "saleor",
                     args.repos_dir / "dispatch",
-                    sa_truth,
-                    dp_truth,
+                    sa.truth,
+                    dp.truth,
                 )
             )
-
         print("\n=== Threshold Checks ===")
         failed = [name for name, ok in checks if not ok]
         print(
