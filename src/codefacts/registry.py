@@ -30,13 +30,11 @@ _SDK_SPECS: dict[tuple[str, str], SdkSpec] = {}
 
 
 def register_analyzer(factory: AnalyzerFactory) -> None:
-    """Register a LanguageAnalyzer factory if not already registered."""
     if factory not in _ANALYZER_FACTORIES:
         _ANALYZER_FACTORIES.append(factory)
 
 
 def get_analyzers() -> list[LanguageAnalyzer]:
-    """Instantiate all registered LanguageAnalyzers."""
     return [factory() for factory in _ANALYZER_FACTORIES]
 
 
@@ -49,7 +47,6 @@ def register_sdk_spec(spec: SdkSpec, *, replace: bool = True) -> None:
 
 
 def unregister_sdk_spec(name: str, *, language: str | None = None) -> None:
-    """Remove a registered SDK specification if present."""
     if language is not None:
         _SDK_SPECS.pop((language, name), None)
         return
@@ -58,7 +55,6 @@ def unregister_sdk_spec(name: str, *, language: str | None = None) -> None:
 
 
 def get_sdk_specs(language: str | None = None) -> dict[str, SdkSpec]:
-    """Return registered SDK specifications, optionally filtered by language."""
     return {
         spec.name: spec
         for (lang, _), spec in _SDK_SPECS.items()

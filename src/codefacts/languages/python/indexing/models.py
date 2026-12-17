@@ -215,7 +215,7 @@ class RepoIndex:
             return self._module_file_cache[cache_key]
         cands = self.module_to_files.get(mod_name)
         if not cands:
-            # Handle service-root imports like `from logger import ...` inside `src/svc/...`
+            # Resolve sibling/subproject imports when a repo contains multiple Python roots
             dir_parts = from_rel.split("/")[:-1]
             for i in range(len(dir_parts), 0, -1):
                 prefixed = ".".join((*dir_parts[:i], mod_name))

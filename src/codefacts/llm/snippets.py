@@ -61,12 +61,12 @@ class SnippetCutter:
         import_count = 0
         for child in tree.root_node.named_children:
             if child.type in spec.import_types:
-                s_ln = child.start_point[0] + 1
-                e_ln = child.end_point[0] + 1
-                span = e_ln - s_ln + 1
+                start_line = child.start_point[0] + 1
+                end_line = child.end_point[0] + 1
+                span = end_line - start_line + 1
                 if import_count + span > MAX_IMPORT_LINES:
                     break
-                import_ranges.append((s_ln, e_ln))
+                import_ranges.append((start_line, end_line))
                 import_count += span
 
         fn_node = self._find_enclosing_function(tree.root_node, target_line - 1, spec.func_types)

@@ -7,6 +7,7 @@ from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
     FunctionScope,
+    ImportMap,
     attr_parts,
     call_args,
     contains_identifier,
@@ -99,6 +100,16 @@ def _apply_strip(text: str, method: str, chars: str | None) -> str:
     if method == "lstrip":
         return text.lstrip(chars)
     return text.strip(chars)
+
+
+def _is_from_sdk_packages(obj_text: str, packages: tuple[str, ...], imap: ImportMap) -> bool:
+    if not obj_text:
+        return False
+    root = obj_text.split(".", 1)[0]
+    if any(root == pkg or obj_text == pkg or obj_text.startswith(pkg + ".") for pkg in packages):
+        return True
+    mod = imap.symbols.get(root, ("", ""))[0] or imap.module_aliases.get(root, "")
+    return bool(mod and any(mod == pkg or mod.startswith(pkg + ".") for pkg in packages))
 
 
 class _UrlResolver:
@@ -347,7 +358,10 @@ class _UrlResolver:
         if unwrapped.type == "attribute":
             obj_text, attr = attr_parts(unwrapped, self.src)
             if attr in self.file_ctx.sdk_url_consts:
-                return [("", self.file_ctx.sdk_url_consts[attr])]
+                sdk_pkgs, sdk_url = self.file_ctx.sdk_url_consts[attr]
+                # Verify the receiver originates from the SDK package.
+                if _is_from_sdk_packages(obj_text, sdk_pkgs, self.file_ctx.imap):
+                    return [("", sdk_url)]
             cfg_base, self_val = self._lookup_config_or_self_attr(obj_text, attr)
             if cfg_base:
                 return [(cfg_base, "")]

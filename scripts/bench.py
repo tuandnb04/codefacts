@@ -148,8 +148,9 @@ def _bench_dispatch(repos_dir: Path, out_dir: Path) -> _RepoBench:
     def _scope(k: str, x: dict[str, Any]) -> bool:
         return k != "outbound_calls" or str(x.get("file", "")).startswith("src/dispatch/plugins/")
 
+    full = score_reports(facts, truth)
     scoped = score_reports(_filter_report(facts, _scope), _filter_report(truth, _scope))
-    return _RepoBench(elapsed=elapsed, det=det, truth=truth, full=scoped, scoped=scoped)
+    return _RepoBench(elapsed=elapsed, det=det, truth=truth, full=full, scoped=scoped)
 
 
 def _bench_microservices(
@@ -228,6 +229,7 @@ def _print_summary(
         dp.scoped["log_formats"],
     )
     print(f"\ndispatch : time={dp.elapsed:.2f}s | deterministic={dp.det}")
+    print(f"  table_coverage (full) : {dp.full['table_coverage']['coverage']:.1%}")
     print(f"  db_accesses           : P={dp_db['precision']:.1%} R={dp_db['recall']:.1%}")
     print(f"  filter_columns        : P={dp.scoped['filter_columns']['precision']:.1%} (>=95%)")
     _print_repo_scores(dp.scoped, outbound_label="outbound_calls (plug)", show_thresholds=True)
@@ -309,17 +311,16 @@ def _run_llm_checks(
     sa_truth: dict[str, Any],
     dp_truth: dict[str, Any],
 ) -> list[tuple[str, bool]]:
-    token_counts = [0]
+    token_count = 0
 
     def counted_llm(system_p: str, user_p: str) -> str:
+        nonlocal token_count
         resp = llm_fn(system_p, user_p)
-        token_counts[0] += (
-            estimate_tokens(system_p) + estimate_tokens(user_p) + estimate_tokens(resp)
-        )
+        token_count += estimate_tokens(system_p) + estimate_tokens(user_p) + estimate_tokens(resp)
         return resp
 
     sa_llm1 = extract_repo(sa_dir, llm_complete=counted_llm).to_dict()
-    sa_llm_tokens = token_counts[0]
+    sa_llm_tokens = token_count
     sa_llm2 = extract_repo(sa_dir, llm_complete=llm_fn).to_dict()
     sa_llm_cov = float(score_reports(sa_llm1, sa_truth)["table_coverage"]["coverage"])
     sa_llm_stab = score_stability(sa_llm1, sa_llm2)

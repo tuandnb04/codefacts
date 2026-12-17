@@ -10,6 +10,7 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
     callee_text,
+    enclosing_scope_node,
     eval_string_expr,
     field_text,
     is_fstring,
@@ -22,6 +23,7 @@ from codefacts.languages.python.ast_utils import (
     rel_path_to_modules,
     strip_quotes,
     unwrap_assignment,
+    unwrap_parens,
     walk,
     walk_scope,
 )
@@ -106,10 +108,63 @@ def _match_schema_from_tables(
     return matches[0] if len(matches) == 1 else None
 
 
+def _collect_scope_string_defaults(
+    scope_node: Node, src: bytes
+) -> tuple[dict[str, str], dict[str, Node]]:
+    string_defaults: dict[str, str] = {}
+    var_exprs: dict[str, Node] = {}
+    if scope_node.type == "function_definition":
+        params_n = scope_node.child_by_field_name("parameters")
+        if params_n is not None:
+            for param in params_n.named_children:
+                if param.type in ("default_parameter", "typed_default_parameter"):
+                    name_n = param.child_by_field_name("name")
+                    val_n = param.child_by_field_name("value")
+                    if (
+                        name_n is not None
+                        and val_n is not None
+                        and val_n.type == "string"
+                        and not is_fstring(val_n)
+                    ):
+                        string_defaults[node_text(name_n, src)] = quoted_text(val_n, src)
+    for sub in walk_scope(scope_node):
+        if sub.type != "assignment":
+            continue
+        pair = named_assignment(sub, src)
+        if pair is None:
+            continue
+        var_name, right = pair
+        var_exprs[var_name] = right
+        if right.type == "string" and not is_fstring(right):
+            string_defaults[var_name] = quoted_text(right, src)
+        elif right.type == "call":
+            fn_text = callee_text(right, src)
+            if fn_text == "getenv" or fn_text.endswith((".get", ".getenv")):
+                pos_args, kw_args = call_args(right)
+                default_node = pos_args[1] if len(pos_args) >= 2 else kw_args.get("default")
+                if (
+                    default_node is not None
+                    and default_node.type == "string"
+                    and not is_fstring(default_node)
+                ):
+                    string_defaults[var_name] = quoted_text(default_node, src)
+    return string_defaults, var_exprs
+
+
 def _extract_sa_default_schema(
     tree: Tree, src: bytes, tables: Sequence[str] = ()
-) -> str:
+) -> tuple[int, str] | None:
     """Extract default schema from AST `schema_translate_map={None: ...}` if present."""
+    scope_cache: dict[int, tuple[dict[str, str], dict[str, Node]]] = {}
+    best: tuple[int, str] | None = None
+
+    def _get_scope_info(node: Node) -> tuple[dict[str, str], dict[str, Node]]:
+        scope_node = enclosing_scope_node(node) or tree.root_node
+        key = scope_node.start_byte
+        if key not in scope_cache:
+            scope_cache[key] = _collect_scope_string_defaults(scope_node, src)
+        return scope_cache[key]
+
     for node in walk(tree.root_node):
         dict_node: Node | None = None
         if node.type == "keyword_argument":
@@ -129,29 +184,49 @@ def _extract_sa_default_schema(
             pair_val = pair.child_by_field_name("value")
             if pair_key is None or pair_key.type != "none" or pair_val is None:
                 continue
-            if pair_val.type == "string":
-                if not is_fstring(pair_val):
-                    return quoted_text(pair_val, src)
-                # Prefer an unambiguous schema from --tables; otherwise substitute "default".
-                text_parts = [
-                    node_text(ch, src)
-                    for ch in pair_val.children
-                    if ch.type == "string_content"
-                ]
-                prefix = text_parts[0] if text_parts else ""
-                suffix = text_parts[-1] if len(text_parts) > 1 else ""
-                matched = _match_schema_from_tables(prefix, suffix, tables)
-                if matched:
-                    return matched
-                parts = [
-                    "default" if ch.type == "interpolation" else node_text(ch, src)
-                    for ch in pair_val.children
-                    if ch.type in ("string_content", "interpolation")
-                ]
+            defaults, exprs = _get_scope_info(dict_node)
+            target_node: Node | None = pair_val
+            if pair_val.type == "identifier":
+                ident = node_text(pair_val, src)
+                if ident in defaults:
+                    return (1, defaults[ident])
+                target_node = exprs.get(ident)
+            if target_node is None or target_node.type != "string":
+                continue
+            if not is_fstring(target_node):
+                return (1, quoted_text(target_node, src))
+
+            text_parts = [
+                node_text(ch, src)
+                for ch in target_node.children
+                if ch.type == "string_content"
+            ]
+            prefix = text_parts[0] if text_parts else ""
+            suffix = text_parts[-1] if len(text_parts) > 1 else ""
+            matched = _match_schema_from_tables(prefix, suffix, tables)
+            if matched and (best is None or best[0] > 2):
+                best = (2, matched)
+                continue
+
+            parts: list[str] = []
+            all_resolved = True
+            for ch in target_node.children:
+                if ch.type == "string_content":
+                    parts.append(node_text(ch, src))
+                elif ch.type == "interpolation":
+                    expr = unwrap_parens(ch.child_by_field_name("expression"))
+                    if expr is not None and expr.type == "identifier":
+                        ident = node_text(expr, src)
+                        if ident in defaults:
+                            parts.append(defaults[ident])
+                            continue
+                    all_resolved = False
+                    break
+            if all_resolved:
                 joined = "".join(parts)
-                if joined:
-                    return joined
-    return ""
+                if joined and (best is None or best[0] > 3):
+                    best = (3, joined)
+    return best
 
 
 def _is_django_settings_file(rel_path: str) -> bool:
@@ -452,6 +527,7 @@ def build_repo_index(
     sa_mixin_cols: dict[tuple[str, str], set[str]] = {}
     raw_var_instantiations: list[tuple[str, str, str]] = []
 
+    best_sa_schema: tuple[int, str] | None = None
     for rel_path, _abs_path, _ in files:
         src, tree = trees[rel_path]
         index.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
@@ -467,8 +543,14 @@ def build_repo_index(
                 fn_name = field_text(target, "name", src)
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)
-        if not index.orm.sa_default_schema:
-            index.orm.sa_default_schema = _extract_sa_default_schema(tree, src, ctx.tables)
+        if best_sa_schema is None or best_sa_schema[0] > 1:
+            cand_schema = _extract_sa_default_schema(tree, src, ctx.tables)
+            if cand_schema is not None and (
+                best_sa_schema is None or cand_schema[0] < best_sa_schema[0]
+            ):
+                best_sa_schema = cand_schema
+    if best_sa_schema is not None:
+        index.orm.sa_default_schema = best_sa_schema[1]
 
     # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
     for rel_path, (src, tree) in trees.items():

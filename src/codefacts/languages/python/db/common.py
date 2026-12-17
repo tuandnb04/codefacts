@@ -1,5 +1,3 @@
-"""Shared per-call-site context and literal formatting helpers for Python DB extractors."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -34,7 +32,6 @@ class DbCallContext:
     unresolved: list[UnresolvedItem]
 
     def add_unresolved(self, reason: str) -> None:
-        """Record an unresolved db_access item at this call site."""
         self.unresolved.append(
             UnresolvedItem(file=self.rel_path, line=self.line, kind="db_access", reason=reason)
         )
@@ -48,7 +45,6 @@ class DbCallContext:
         join_columns: list[str] | None = None,
         conditions: list[str] | None = None,
     ) -> None:
-        """Append a resolved DbAccess fact at this call site."""
         self.accesses.append(
             DbAccess(
                 file=self.rel_path,

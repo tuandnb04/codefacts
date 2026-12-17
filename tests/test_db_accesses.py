@@ -764,16 +764,16 @@ def search(engine, query: str) -> None:
 
 
 def test_sqlalchemy_custom_base_and_tenant_schema(extract: ExtractFn) -> None:
-    data = extract(
-        {
-            "sa_custom.py": """from sqlalchemy import Column, Integer, String
+    files_with_default = {
+        "sa_custom.py": """from sqlalchemy import Column, Integer, String
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session
 
 # schema_translate_map={None: "comment_only_ignored"}
 AppModelBase = declarative_base()
 
-def make_tenant_engine(engine, slug: str):
+def make_tenant_engine(engine, params: dict):
+    slug = params.get("tenant", "acme")
     return engine.execution_options(schema_translate_map={None: f"tenant_{slug}"})
 
 class Widget(AppModelBase):
@@ -786,13 +786,25 @@ def run(session: Session) -> None:
         session = {}
     session.query(Widget).filter(Widget.name == "x").all()
 """
-        }
-    )
+    }
+    data = extract(files_with_default)
     assert any(
-        d["file"] == "sa_custom.py" and d["table"] == "tenant_default.widget"
+        d["file"] == "sa_custom.py" and d["table"] == "tenant_acme.widget"
         for d in data["db_accesses"]
     )
     assert not any("comment_only_ignored" in d["table"] for d in data["db_accesses"])
+
+    files_no_default = {
+        "sa_custom.py": files_with_default["sa_custom.py"].replace(
+            'slug = params.get("tenant", "acme")', 'slug = params["tenant"]'
+        )
+    }
+    no_wl = extract(files_no_default)
+    assert any(d["table"] == "widget" for d in no_wl["db_accesses"])
+    assert not any("tenant_default" in d["table"] for d in no_wl["db_accesses"])
+
+    with_wl = extract(files_no_default, tables=["tenant_prod.widget"])
+    assert any(d["table"] == "tenant_prod.widget" for d in with_wl["db_accesses"])
 
 
 def test_raw_sql_subquery_where_scope(extract: ExtractFn) -> None:

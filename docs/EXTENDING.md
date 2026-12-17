@@ -33,7 +33,7 @@ Analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
            return FileFacts()
    ```
 
-2. Register it in `src/codefacts/languages/__init__.py` inside `register_builtin_analyzers()` (which is called explicitly by `extract_repo`):
+3. Register it in `src/codefacts/languages/__init__.py` inside `register_builtin_analyzers()` (which is called explicitly by `extract_repo`):
 
    ```python
    from codefacts.languages.go import GoAnalyzer
@@ -70,7 +70,7 @@ CODEFACTS_LLM_HOOK=my_pkg.llm:complete codefacts extract ./repo --out facts.json
 
 ## Adding a client SDK
 
-Define an `SdkSpec` (`src/codefacts/registry.py`) — or `PythonSdkSpec` (`src/codefacts/languages/python/client_specs.py`) for Python-specific `class_suffixes`, `subresource_attrs`, `dispatch_methods`, or `url_constants` — and register it with `register_sdk_spec`:
+Define an `SdkSpec` (`src/codefacts/registry.py`), or `PythonSdkSpec` (`src/codefacts/languages/python/client_specs.py`) for Python-specific `class_suffixes`, `subresource_attrs`, `dispatch_methods`, or `url_constants`, and register it with `register_sdk_spec`:
 
 ```python
 from codefacts.registry import SdkSpec, register_sdk_spec

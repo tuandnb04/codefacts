@@ -392,8 +392,8 @@ def extract_outbound_calls(
 
     specs = get_sdk_specs("python")
     active_specs = active_sdk_specs(specs, imap)
-    sdk_url_consts: dict[str, str] = {
-        k: v
+    sdk_url_consts: dict[str, tuple[tuple[str, ...], str]] = {
+        k: (sdk_spec.imports, v)
         for sdk_spec in active_specs.values()
         if isinstance(sdk_spec, PythonSdkSpec)
         for k, v in sdk_spec.url_constants

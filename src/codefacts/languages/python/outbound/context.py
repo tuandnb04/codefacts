@@ -1,5 +1,3 @@
-"""Per-file and per-call-site context dataclasses for Python outbound_calls."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
@@ -57,7 +55,7 @@ class OutboundFileCtx:
     config_names: set[str]
     config_objects: dict[str, set[str]]
     local_http_symbols: set[str]
-    sdk_url_consts: dict[str, str]
+    sdk_url_consts: dict[str, tuple[tuple[str, ...], str]]
     calls: list[OutboundCall]
     unresolved: list[UnresolvedItem]
 

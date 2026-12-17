@@ -116,16 +116,16 @@ def _extract_where_clauses(
     cte_names: set[str],
     alias_to_table: dict[str, str],
     single_tbl: str,
-    per_tbl_fc: dict[str, list[str]],
-    per_tbl_cond: dict[str, list[str]],
+    filters_by_table: dict[str, list[str]],
+    conds_by_table: dict[str, list[str]],
 ) -> None:
     for where in parsed.find_all(sql_exp.Where):
         scope_single_tbl = _resolve_where_scope_table(where, cte_names, alias_to_table, single_tbl)
         for col in where.find_all(sql_exp.Column):
             if col.name:
                 target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
-                if target_t in per_tbl_fc:
-                    per_tbl_fc[target_t].append(col.name)
+                if target_t in filters_by_table:
+                    filters_by_table[target_t].append(col.name)
         for eq in where.find_all(sql_exp.EQ):
             col_exp: sql_exp.Column | None = None
             lit_exp: sql_exp.Literal | sql_exp.Boolean | None = None
@@ -144,8 +144,8 @@ def _extract_where_clauses(
                 target_t = (
                     alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
                 )
-                if target_t in per_tbl_cond:
-                    per_tbl_cond[target_t].append(f"{col_exp.name} = {lit_sql}")
+                if target_t in conds_by_table:
+                    conds_by_table[target_t].append(f"{col_exp.name} = {lit_sql}")
 
 
 def _extract_join_clauses(
@@ -153,32 +153,32 @@ def _extract_join_clauses(
     cte_names: set[str],
     alias_to_table: dict[str, str],
     single_tbl: str,
-    per_tbl_jc: dict[str, list[str]],
+    joins_by_table: dict[str, list[str]],
 ) -> None:
-    for jn in parsed.find_all(sql_exp.Join):
-        on_expr = jn.args.get("on")
+    for join in parsed.find_all(sql_exp.Join):
+        on_expr = join.args.get("on")
         if on_expr is not None:
             for col in on_expr.find_all(sql_exp.Column):
                 if col.name:
                     target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
-                    if target_t in per_tbl_jc:
-                        per_tbl_jc[target_t].append(col.name)
-        using_exprs = jn.args.get("using")
+                    if target_t in joins_by_table:
+                        joins_by_table[target_t].append(col.name)
+        using_exprs = join.args.get("using")
         if not isinstance(using_exprs, list):
             continue
-        jn_tbl = _resolve_sql_table_node(jn.args.get("this", None), cte_names, alias_to_table)
+        join_table = _resolve_sql_table_node(join.args.get("this", None), cte_names, alias_to_table)
         from_tbl = single_tbl
-        if not from_tbl and isinstance(jn.parent, sql_exp.Select):
+        if not from_tbl and isinstance(join.parent, sql_exp.Select):
             from_tbl = _resolve_sql_table_node(
-                _unwrap_from_table(jn.parent), cte_names, alias_to_table
+                _unwrap_from_table(join.parent), cte_names, alias_to_table
             )
-        for u_exp in using_exprs:
-            if not isinstance(u_exp, sql_exp.Identifier) or not u_exp.name:
+        for using_col in using_exprs:
+            if not isinstance(using_col, sql_exp.Identifier) or not using_col.name:
                 continue
-            if jn_tbl and jn_tbl in per_tbl_jc:
-                per_tbl_jc[jn_tbl].append(u_exp.name)
-            if from_tbl and from_tbl in per_tbl_jc and from_tbl != jn_tbl:
-                per_tbl_jc[from_tbl].append(u_exp.name)
+            if join_table and join_table in joins_by_table:
+                joins_by_table[join_table].append(using_col.name)
+            if from_tbl and from_tbl in joins_by_table and from_tbl != join_table:
+                joins_by_table[from_tbl].append(using_col.name)
 
 
 def extract_sql_facts(
@@ -211,12 +211,14 @@ def extract_sql_facts(
         return accesses, unresolved
 
     single_tbl = tables_in_query[0][1] if len(tables_in_query) == 1 else ""
-    per_tbl_fc: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    per_tbl_jc: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    per_tbl_cond: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
+    filters_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
+    joins_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
+    conds_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
 
-    _extract_where_clauses(parsed, cte_names, alias_to_table, single_tbl, per_tbl_fc, per_tbl_cond)
-    _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, per_tbl_jc)
+    _extract_where_clauses(
+        parsed, cte_names, alias_to_table, single_tbl, filters_by_table, conds_by_table
+    )
+    _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, joins_by_table)
 
     seen_tbls: set[str] = set()
     for _, t_name in tables_in_query:
@@ -230,9 +232,9 @@ def extract_sql_facts(
                 function=function,
                 op=op,
                 table=t_name,
-                filter_columns=per_tbl_fc.get(t_name, []),
-                join_columns=per_tbl_jc.get(t_name, []),
-                conditions=per_tbl_cond.get(t_name, []),
+                filter_columns=filters_by_table.get(t_name, []),
+                join_columns=joins_by_table.get(t_name, []),
+                conditions=conds_by_table.get(t_name, []),
             )
         )
     return accesses, unresolved

@@ -13,7 +13,7 @@ from codefacts.analyzer import (
 )
 from codefacts.cache import load_previous_cache, partition_files, reuse_cached_facts
 from codefacts.languages import register_builtin_analyzers
-from codefacts.llm import load_prompt_blob, resolve_with_llm
+from codefacts.llm import resolve_with_llm
 from codefacts.registry import get_analyzers
 from codefacts.scanner import collect_files, load_tables
 from codefacts.schema import CodeFactsReport
@@ -35,7 +35,7 @@ def extract_repo(
     active_suffixes: frozenset[str] = frozenset(s for a in analyzers for s in a.suffixes)
     files = collect_files(root, exts=active_suffixes)
 
-    prompt_blob = load_prompt_blob() if llm_complete is not None else None
+    prompt_blob = _load_llm_blob() if llm_complete is not None else None
     tables_blob = "\n".join(sorted(set(tables))).encode("utf-8") if tables else None
     analyzer_version = get_analyzer_version(prompt_blob=prompt_blob, tables_blob=tables_blob)
     previous = load_previous_cache(previous_path, analyzer_version)
@@ -113,11 +113,21 @@ def _load_rules_blob() -> bytes:
     pkg_dir = Path(__file__).parent
     parts: list[bytes] = []
     for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
-        if py_file.name in ("scorer.py", "cli.py") or (
-            py_file.parent.name == "llm" and py_file.name == "prompts.py"
-        ):
+        rel_parts = py_file.relative_to(pkg_dir).parts
+        # Exclude non-extraction and LLM-only files so they do not invalidate deterministic caches.
+        if py_file.name in ("scorer.py", "cli.py", "cache.py") or "llm" in rel_parts:
             continue
         rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
+        content = py_file.read_bytes().replace(b"\r\n", b"\n")
+        parts.append(rel + b"\0" + content + b"\0")
+    return b"".join(parts) if parts else b"empty"
+
+
+def _load_llm_blob() -> bytes:
+    llm_dir = Path(__file__).parent / "llm"
+    parts: list[bytes] = []
+    for py_file in sorted(llm_dir.rglob("*.py"), key=lambda p: p.relative_to(llm_dir).as_posix()):
+        rel = py_file.relative_to(llm_dir).as_posix().encode("utf-8")
         content = py_file.read_bytes().replace(b"\r\n", b"\n")
         parts.append(rel + b"\0" + content + b"\0")
     return b"".join(parts) if parts else b"empty"

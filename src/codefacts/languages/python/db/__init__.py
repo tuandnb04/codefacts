@@ -79,56 +79,56 @@ def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src:
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 
-def _extract_prefetch_related_objects(node: Node, db_call: DbCallContext) -> None:
+def _extract_prefetch_related_objects(node: Node, call: DbCallContext) -> None:
     pos_args, _ = call_args(node)
     if len(pos_args) < 2:
         return
     obj_node = pos_args[0]
     if obj_node.type == "list" and obj_node.named_children:
         obj_node = obj_node.named_children[0]
-    base_model = resolve_expr_model(obj_node, db_call, allow_guess=False)
+    base_model = resolve_expr_model(obj_node, call, allow_guess=False)
     if base_model is None:
         return
     for lookup_path in extract_lookup_strings(
-        pos_args[1:], db_call.src, db_call.scope, db_call.consts
+        pos_args[1:], call.src, call.scope, call.consts
     ):
-        for rel_model in resolve_relation_path_models(base_model, lookup_path, db_call.index):
-            db_call.emit_table(rel_model.table, "read", emit_unresolved=False)
+        for rel_model in resolve_relation_path_models(base_model, lookup_path, call.index):
+            call.emit_table(rel_model.table, "read", emit_unresolved=False)
 
 
 def _handle_raw_sql_call(
     root_text: str,
     steps: list[CallStep],
     step_names: list[str],
-    db_call: DbCallContext,
+    call: DbCallContext,
 ) -> bool:
     if len(steps) != 1 or step_names[0] not in _RAW_SQL_METHODS:
         return False
     pos_args = steps[0][2]
-    if pos_args and _is_sql_receiver(root_text, db_call.scope, db_call.imap, db_call.src):
-        sql_str = resolve_sql_expr(pos_args[0], db_call)
+    if pos_args and _is_sql_receiver(root_text, call.scope, call.imap, call.src):
+        sql_str = resolve_sql_expr(pos_args[0], call)
         is_fetch = step_names[0].startswith("fetch")
         if sql_str and SQL_KEYWORDS.search(sql_str):
-            extract_sql(sql_str, db_call)
-        elif sql_str is None and (not is_fetch or db_call.imap.has_package("asyncpg")):
-            db_call.add_unresolved("Dynamic SQL expression could not be resolved statically")
+            extract_sql(sql_str, call)
+        elif sql_str is None and (not is_fetch or call.imap.has_package("asyncpg")):
+            call.add_unresolved("Dynamic SQL expression could not be resolved statically")
     return True
 
 
-def _resolve_vectorstore_table(root_text: str, db_call: DbCallContext) -> tuple[str | None, bool]:
+def _resolve_vectorstore_table(root_text: str, call: DbCallContext) -> tuple[str | None, bool]:
     """Return (resolved_static_table, comes_from_config) for a VectorStore receiver."""
-    cfg_vars, _ = db_call.index.resolve_config_scope(db_call.rel_path, db_call.imap, set())
-    lookup = ChainMap(db_call.scope.var_strings, dict(db_call.consts))
-    for rhs in reversed(db_call.scope.var_exprs.get(root_text, [])):
+    cfg_vars, _ = call.index.resolve_config_scope(call.rel_path, call.imap, set())
+    lookup = ChainMap(call.scope.var_strings, dict(call.consts))
+    for rhs in reversed(call.scope.var_exprs.get(root_text, [])):
         if rhs.type != "call":
             continue
         _, kw_args = call_args(rhs)
         tbl_node = kw_args.get("table_name") or kw_args.get("collection_name")
         if tbl_node is None:
             continue
-        if tbl_node.type == "identifier" and node_text(tbl_node, db_call.src) in cfg_vars:
+        if tbl_node.type == "identifier" and node_text(tbl_node, call.src) in cfg_vars:
             return None, True
-        static_tbl = eval_string_expr(tbl_node, db_call.src, lookup)
+        static_tbl = eval_string_expr(tbl_node, call.src, lookup)
         if static_tbl:
             return static_tbl, False
         return None, False
@@ -139,23 +139,23 @@ def _handle_vectorstore_call(
     root_text: str,
     steps: list[CallStep],
     step_names: list[str],
-    db_call: DbCallContext,
+    call: DbCallContext,
 ) -> bool:
     if len(steps) != 1 or step_names[0] not in _VECTORSTORE_METHODS:
         return False
-    if not db_call.imap.has_any_package(_VECTORSTORE_PACKAGES):
+    if not call.imap.has_any_package(_VECTORSTORE_PACKAGES):
         return False
-    static_tbl, from_cfg = _resolve_vectorstore_table(root_text, db_call)
+    static_tbl, from_cfg = _resolve_vectorstore_table(root_text, call)
     if static_tbl is not None:
         op = "write" if step_names[0] in _VECTORSTORE_WRITE_METHODS else "read"
-        if db_call.emit_table(static_tbl, op, emit_unresolved=False):
+        if call.emit_table(static_tbl, op, emit_unresolved=False):
             return True
     reason = (
         "VectorStore table_name comes from configuration variable"
         if from_cfg
         else "Dynamic VectorStore table_name could not be statically resolved"
     )
-    db_call.add_unresolved(reason)
+    call.add_unresolved(reason)
     return True
 
 
@@ -182,7 +182,7 @@ def extract_db_accesses(
         line = node.start_point[0] + 1
         fn = enclosing_function(node, src)
         scope = scopes.get(node)
-        db_call = DbCallContext(
+        call = DbCallContext(
             rel_path=rel_path,
             line=line,
             fn=fn,
@@ -199,22 +199,22 @@ def extract_db_accesses(
         if not steps:
             fn_short = callee_text(node, src).split(".")[-1]
             if fn_short == "prefetch_related_objects":
-                _extract_prefetch_related_objects(node, db_call)
+                _extract_prefetch_related_objects(node, call)
             continue
 
         root_text = node_text(root, src)
         step_names = [step[0] for step in steps]
-        dj_models, handled = resolve_django_target(root, steps, step_names, node, db_call)
+        dj_models, handled = resolve_django_target(root, steps, step_names, node, call)
         if handled:
             continue
         if dj_models:
             for dj_model in dj_models:
-                extract_django_chain(dj_model, steps, step_names, db_call)
+                extract_django_chain(dj_model, steps, step_names, call)
             continue
-        if try_sqlalchemy_chain(root_text, steps, step_names, db_call):
+        if try_sqlalchemy_chain(root_text, steps, step_names, call):
             continue
-        if _handle_raw_sql_call(root_text, steps, step_names, db_call):
+        if _handle_raw_sql_call(root_text, steps, step_names, call):
             continue
-        _handle_vectorstore_call(root_text, steps, step_names, db_call)
+        _handle_vectorstore_call(root_text, steps, step_names, call)
 
     return accesses, unresolved

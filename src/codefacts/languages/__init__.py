@@ -1,5 +1,3 @@
-"""Built-in language analyzer registration."""
-
 from codefacts.languages.config_files import ConfigFileAnalyzer
 from codefacts.languages.python import PythonAnalyzer, register_python_builtins
 from codefacts.registry import register_analyzer

@@ -112,26 +112,26 @@ def _score_filter_columns(
 ) -> dict[str, float | int]:
     db_preds: list[dict[str, Any]] = facts_data.get("db_accesses", [])
     db_golds: list[dict[str, Any]] = truth_data.get("db_accesses", [])
-    fc_tp = 0
-    fc_pred = 0
-    fc_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
-    fc_matched_g: set[int] = set()
+    filter_tp = 0
+    filter_pred = 0
+    filter_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
+    matched_gold: set[int] = set()
     for p in db_preds:
-        p_fc = set(p.get("filter_columns", []))
-        if not p_fc:
+        pred_cols = set(p.get("filter_columns", []))
+        if not pred_cols:
             continue
-        fc_pred += len(p_fc)
+        filter_pred += len(pred_cols)
         for idx, g in enumerate(db_golds):
-            if idx not in fc_matched_g and _match_fact("db_accesses", p, g):
-                fc_matched_g.add(idx)
-                fc_tp += len(p_fc & set(g.get("filter_columns", [])))
+            if idx not in matched_gold and _match_fact("db_accesses", p, g):
+                matched_gold.add(idx)
+                filter_tp += len(pred_cols & set(g.get("filter_columns", [])))
                 break
     return {
-        "tp": fc_tp,
-        "pred": fc_pred,
-        "gold": fc_gold,
-        "precision": round(fc_tp / fc_pred, 4) if fc_pred else 1.0,
-        "recall": round(fc_tp / fc_gold, 4) if fc_gold else 1.0,
+        "tp": filter_tp,
+        "pred": filter_pred,
+        "gold": filter_gold,
+        "precision": round(filter_tp / filter_pred, 4) if filter_pred else 1.0,
+        "recall": round(filter_tp / filter_gold, 4) if filter_gold else 1.0,
     }
 
 

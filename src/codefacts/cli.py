@@ -25,7 +25,6 @@ _SCORE_KINDS = (
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments and dispatch to the selected subcommand."""
     args = build_parser().parse_args(argv)
     if args.command == "version":
         return _cmd_version()
@@ -37,7 +36,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Configure CLI subcommands: extract, version, and score."""
     parser = argparse.ArgumentParser(prog="codefacts", description="Static code-facts extractor")
     sub = parser.add_subparsers(dest="command", required=True)
 

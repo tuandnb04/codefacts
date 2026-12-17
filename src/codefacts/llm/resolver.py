@@ -139,7 +139,6 @@ def load_complete_fn_hook(hook_spec: str | None = None) -> CompleteFn | None:
 
 
 def estimate_tokens(text: str) -> int:
-    """Estimate token count using ~4 characters per token."""
     return len(text) // 4
 
 

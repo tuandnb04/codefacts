@@ -14,8 +14,6 @@ from codefacts.ts_utils import MOUNTED_CONFIG_PREFIXES
 
 HTTP_REQUEST_METHODS = frozenset({"request", "send_request"})
 
-_IMPLICIT_HTTP_CLIENT_FRAMEWORKS = frozenset({"locust"})
-
 _DIRECT_HTTP_CLIENT_CTORS = frozenset(
     {
         "requests.Session",
@@ -31,7 +29,6 @@ _DIRECT_HTTP_CLIENT_CTORS = frozenset(
 
 
 def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
-    """Return True if callee_name constructs an HTTP client (excluding SQLAlchemy Session)."""
     if callee_name in _DIRECT_HTTP_CLIENT_CTORS:
         return True
     # Bare Session() collides with sqlalchemy.orm.Session
@@ -53,21 +50,18 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
 
 
 def is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
-    """Return True for implicit HTTP client attributes on load-testing frameworks."""
-    return any(imap.has_package(fw) for fw in _IMPLICIT_HTTP_CLIENT_FRAMEWORKS) and (
+    return imap.has_package("locust") and (
         root_text == "self.client" or root_text.endswith(".client")
     )
 
 
 def is_os_environ(text: str, imap: ImportMap) -> bool:
-    """Return True if text refers to os.environ."""
     return text == "os.environ" or imap.symbols.get(text) == ("os", "environ")
 
 
 def is_starlette_or_decouple_ctor(
     fn_text: str, imap: ImportMap, *, include_callable: bool = False
 ) -> bool:
-    """Return True if fn_text constructs or calls starlette.config / decouple."""
     names = ("Config", "config") if include_callable else ("Config",)
     if any(fn_text == f"{mod}.{name}" for mod in CONFIG_LIB_MODULES for name in names):
         return True
@@ -80,7 +74,6 @@ def is_starlette_or_decouple_ctor(
 
 
 def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
-    """Return True if fn_text constructs environs.Env or django-environ's environ.Env."""
     if fn_text == "environs.Env":
         return True
     if fn_text == "environ.Env" and "environ" in imap.all_modules:
@@ -101,7 +94,6 @@ def is_os_env_call(
     *,
     include_setdefault: bool = True,
 ) -> bool:
-    """Return True if func_node/func_text calls os.getenv or os.environ.get/setdefault."""
     attrs = ("get", "setdefault", "pop") if include_setdefault else ("get",)
     if func_text in ("os.getenv", *(f"os.environ.{a}" for a in attrs)):
         return True
@@ -118,7 +110,6 @@ def is_os_env_call(
 def is_mounted_config_open(
     call_node: Node, func_text: str, imap: ImportMap, src: bytes
 ) -> str | None:
-    """Return mounted config file path if call_node opens a mounted config/secret path."""
     is_file_open = func_text in ("open", "Path", "pathlib.Path") or imap.symbols.get(func_text) == (
         "pathlib",
         "Path",

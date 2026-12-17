@@ -694,3 +694,22 @@ metadata:
     }
     edges = build_service_graph(facts, k8s, languages="all")
     assert ("worker", "api") in edges
+
+
+def test_sdk_url_constants_scoped_to_sdk_import(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "gw.py": """import requests
+from authorizenet.apicontrollers import constants
+
+def check(other_cfg) -> None:
+    requests.post(constants.SANDBOX)
+    requests.post(other_cfg.PRODUCTION)
+"""
+        }
+    )
+    assert [c["path"] for c in data["outbound_calls"]] == [
+        "https://apitest.authorize.net/xml/v1/request.api"
+    ]
+    assert len(data["unresolved"]) == 1
+    assert data["unresolved"][0]["line"] == 6

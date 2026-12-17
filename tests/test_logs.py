@@ -300,3 +300,32 @@ def outer() -> None:
     names = {f["name"] for lw in data["log_writes"] for f in lw["fields"]}
     assert "outer_key" in names
     assert "leaked_key" not in names
+
+
+def test_extra_subscript_lineage_and_bound_json_dumps(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "logs/models.py": _ORDER_MODEL,
+            "logs/svc.py": """import json
+import logging
+import structlog
+from logs.models import Order
+
+logger = logging.getLogger(__name__)
+slog = structlog.get_logger()
+
+def handle(order: Order) -> None:
+    extra = {}
+    extra["order_status"] = order.status
+    logger.info("subscript", extra=extra)
+
+    b = slog.bind(req_id="1")
+    b.info(json.dumps({"order_status": order.status}))
+""",
+        }
+    )
+    lws = data["log_writes"]
+    assert len(lws) == 2
+    assert lws[0]["fields"] == [{"name": "order_status", "from": "public.logs_order.status"}]
+    fmap1 = {f["name"]: f["from"] for f in lws[1]["fields"]}
+    assert fmap1 == {"req_id": "", "order_status": "public.logs_order.status"}

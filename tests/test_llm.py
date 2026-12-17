@@ -9,7 +9,7 @@ from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main
 from codefacts.llm import LlmStats, load_complete_fn_hook, load_prompt_blob, resolve_with_llm
 from codefacts.llm.snippets import SnippetCutter
-from codefacts.pipeline import _load_rules_blob, extract_repo
+from codefacts.pipeline import _load_llm_blob, _load_rules_blob, extract_repo
 from codefacts.schema import (
     CodeFactsReport,
     DbAccess,
@@ -37,7 +37,13 @@ def test_load_prompt_blob_normalized() -> None:
 def test_rules_blob_excludes_prompts() -> None:
     blob = _load_rules_blob()
     assert b"llm/prompts.py\x00" not in blob
-    assert b"cli.py\x00" not in blob
+    assert b"llm/resolver.py\x00" not in blob
+    assert b"cache.py\x00" not in blob
+
+    llm_blob = _load_llm_blob()
+    assert b"\r\n" not in llm_blob
+    assert b"prompts.py\x00" in llm_blob
+    assert b"resolver.py\x00" in llm_blob
 
 
 @pytest.mark.parametrize("spec", ["not_a_valid_spec", "tests.test_llm:__name__"])
