@@ -180,8 +180,10 @@ def call_args(call_node: Node) -> tuple[list[Node], dict[str, Node]]:
         if child.type == "keyword_argument":
             k = child.child_by_field_name("name")
             v = child.child_by_field_name("value")
-            if k is not None and v is not None:
-                kw[k.text.decode("utf-8", errors="ignore") if k.text else ""] = v
+            if k is not None and v is not None and k.text:
+                key = k.text.decode("utf-8", errors="ignore")
+                if key:
+                    kw[key] = v
         elif child.type != "comment":
             pos.append(child)
     return pos, kw
@@ -314,9 +316,11 @@ def eval_string_expr(
     if node is None:
         return None
     if node.type == "parenthesized_expression":
-        for ch in node.named_children:
-            return eval_string_expr(ch, src, consts)
-        return None
+        return (
+            eval_string_expr(node.named_children[0], src, consts)
+            if node.named_children
+            else None
+        )
     if node.type == "string":
         if is_fstring(node):
             return None
@@ -342,7 +346,7 @@ def eval_string_expr(
     return None
 
 
-@dataclass
+@dataclass(slots=True)
 class ImportMap:
     symbols: dict[str, tuple[str, str]] = field(
         default_factory=dict
@@ -547,7 +551,7 @@ def extract_from_queryset_arg(superclasses: Node | None, src: bytes) -> str:
     return ""
 
 
-@dataclass
+@dataclass(slots=True)
 class FunctionScope:
     """Per-function (or module) local variable, parameter type, and constant tracking."""
 

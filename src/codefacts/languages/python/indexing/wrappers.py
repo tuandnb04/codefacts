@@ -1,4 +1,4 @@
-"""Pass 1 indexing of Python wrapper functions, class attributes, and SDK parameter bindings."""
+"""Indexing of Python wrapper functions, class attributes, and SDK parameter bindings."""
 
 from collections import ChainMap
 from dataclasses import dataclass

@@ -105,7 +105,7 @@ def _dispatch_ref_target(
 def try_dispatch_wrapper(
     node: Node, file_ctx: OutboundFileCtx, site: CallSite
 ) -> OutboundCall | None:
-    """Resolve make_call(client, 'method', ...) style dynamic SDK wrappers."""
+    """Resolve dynamic dispatch wrappers like call_api(client, 'method', ...)."""
     fn_ref = callee_text(node, file_ctx.src)
     hit = file_ctx.index.resolve_from_map(
         file_ctx.rel_path, fn_ref, file_ctx.index.outbound.dispatch_wrappers_by_file, file_ctx.imap

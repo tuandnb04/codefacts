@@ -672,7 +672,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -726,7 +726,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -741,7 +741,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -985,7 +985,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -1039,7 +1039,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -1054,7 +1054,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -1107,7 +1107,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -1175,7 +1175,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -1190,7 +1190,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -1351,7 +1351,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -1438,8 +1438,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "filter_action = None",
-        "case_id = None"
+        "case_id = None",
+        "filter_action = None"
       ],
       "found_by": "rule"
     },
@@ -1455,7 +1455,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -2786,8 +2786,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "evergreen = True",
-        "overdue = True"
+        "evergreen = true",
+        "overdue = true"
       ],
       "found_by": "rule"
     },
@@ -2890,7 +2890,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4056,7 +4056,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -4110,7 +4110,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4125,7 +4125,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4352,7 +4352,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -4406,7 +4406,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4421,7 +4421,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4474,7 +4474,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -4542,7 +4542,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4557,7 +4557,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4718,7 +4718,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -4822,7 +4822,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -4956,7 +4956,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -5033,7 +5033,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -5050,8 +5050,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "evergreen = True",
-        "overdue = True"
+        "evergreen = true",
+        "overdue = true"
       ],
       "found_by": "rule"
     },
@@ -5114,7 +5114,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -5882,7 +5882,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -5911,7 +5911,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -5940,7 +5940,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -5969,7 +5969,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -6143,7 +6143,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -6285,7 +6285,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -6724,8 +6724,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "evergreen = True",
-        "overdue = True"
+        "evergreen = true",
+        "overdue = true"
       ],
       "found_by": "rule"
     },
@@ -7036,7 +7036,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "default = True"
+        "default = true"
       ],
       "found_by": "rule"
     },
@@ -7239,8 +7239,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "filter_action = None",
-        "case_id = None"
+        "case_id = None",
+        "filter_action = None"
       ],
       "found_by": "rule"
     },
@@ -7541,7 +7541,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "use_for_project_folder = True"
+        "use_for_project_folder = true"
       ],
       "found_by": "rule"
     },
@@ -7696,8 +7696,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "reminders = True",
-        "last_reminder_at = None"
+        "last_reminder_at = None",
+        "reminders = true"
       ],
       "found_by": "rule"
     },
@@ -7813,8 +7813,8 @@
       ],
       "join_columns": [],
       "conditions": [
-        "evergreen = True",
-        "overdue = True"
+        "evergreen = true",
+        "overdue = true"
       ],
       "found_by": "rule"
     },
@@ -8142,7 +8142,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },
@@ -8157,7 +8157,7 @@
       ],
       "join_columns": [],
       "conditions": [
-        "enabled = True"
+        "enabled = true"
       ],
       "found_by": "rule"
     },

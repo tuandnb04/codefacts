@@ -14,6 +14,7 @@ from codefacts.ts_utils import MOUNTED_CONFIG_PREFIXES
 
 HTTP_REQUEST_METHODS: tuple[str, ...] = ("request", "send_request")
 
+# Standard and hardened HTTP session/manager constructors
 _DIRECT_HTTP_CLIENT_CTORS = frozenset(
     {
         "requests.Session",
@@ -26,6 +27,7 @@ _DIRECT_HTTP_CLIENT_CTORS = frozenset(
         "urllib3.HTTPSConnectionPool",
     }
 )
+_FRAMEWORK_HTTP_CLIENT_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (("locust", ("client",)),)
 
 
 def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
@@ -50,9 +52,12 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
 
 
 def is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
-    return imap.has_package("locust") and (
-        root_text == "self.client" or root_text.endswith(".client")
-    )
+    for pkg, attrs in _FRAMEWORK_HTTP_CLIENT_ATTRS:
+        if imap.has_package(pkg) and any(
+            root_text == f"self.{a}" or root_text.endswith(f".{a}") for a in attrs
+        ):
+            return True
+    return False
 
 
 def is_os_environ(text: str, imap: ImportMap) -> bool:

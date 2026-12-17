@@ -1,4 +1,4 @@
-"""Pass 1 transitive indexing of Python HTTP wrapper functions and methods."""
+"""Transitive indexing of Python HTTP wrapper functions and methods."""
 
 from collections.abc import Callable
 from dataclasses import dataclass

@@ -111,3 +111,51 @@ def test_cli_score_invalid_json(
     truth.write_text("{}", encoding="utf-8")
     assert main(["score", str(bad_json), "--truth", str(truth)]) == 2
     assert expected_err in capsys.readouterr().err
+
+
+def test_scorer_filter_columns_aligned_with_fact_matching() -> None:
+    pred: dict[str, list[dict[str, object]]] = {
+        "db_accesses": [
+            {
+                "file": "a.py",
+                "line": 10,
+                "function": "f",
+                "table": "public.orders",
+                "op": "read",
+                "filter_columns": ["id"],
+            },
+            {
+                "file": "a.py",
+                "line": 10,
+                "function": "f",
+                "table": "public.orders",
+                "op": "read",
+                "filter_columns": [],
+            },
+        ]
+    }
+    gold: dict[str, list[dict[str, object]]] = {
+        "db_accesses": [
+            {
+                "file": "a.py",
+                "line": 10,
+                "function": "f",
+                "table": "public.orders",
+                "op": "read",
+                "filter_columns": [],
+            },
+            {
+                "file": "a.py",
+                "line": 10,
+                "function": "f",
+                "table": "public.orders",
+                "op": "read",
+                "filter_columns": ["id"],
+            },
+        ]
+    }
+    sc = score_reports(pred, gold)
+    assert sc["db_accesses"]["tp"] == 2
+    assert sc["filter_columns"]["tp"] == 1
+    assert sc["filter_columns"]["precision"] == 1.0
+    assert sc["filter_columns"]["recall"] == 1.0

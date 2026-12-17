@@ -30,9 +30,9 @@ def score_reports(
     facts_data: dict[str, Any], truth_data: dict[str, Any]
 ) -> dict[str, dict[str, float | int]]:
     """Score extracted facts against ground-truth JSON across precision, recall, and coverage."""
-    results, matched = _score_fact_kinds(facts_data, truth_data)
+    results, matched, matched_db_pairs = _score_fact_kinds(facts_data, truth_data)
     results["table_coverage"] = _score_table_coverage(facts_data, truth_data, matched)
-    results["filter_columns"] = _score_filter_columns(facts_data, truth_data)
+    results["filter_columns"] = _score_filter_columns(facts_data, truth_data, matched_db_pairs)
     results["silent_miss"] = _score_silent_miss(
         truth_data, facts_data.get("unresolved", []), matched
     )
@@ -55,9 +55,14 @@ def score_stability(
 
 def _score_fact_kinds(
     facts_data: dict[str, Any], truth_data: dict[str, Any]
-) -> tuple[dict[str, dict[str, float | int]], dict[str, set[int]]]:
+) -> tuple[
+    dict[str, dict[str, float | int]],
+    dict[str, set[int]],
+    list[tuple[dict[str, Any], dict[str, Any]]],
+]:
     results: dict[str, dict[str, float | int]] = {}
     matched_golds_by_kind: dict[str, set[int]] = {}
+    matched_db_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for out_key, data_key in _FACT_SPECS:
         preds: list[dict[str, Any]] = facts_data.get(data_key, [])
         golds: list[dict[str, Any]] = truth_data.get(data_key, [])
@@ -65,11 +70,26 @@ def _score_fact_kinds(
         matched_g: set[int] = set()
         tp = 0
         for p in preds:
-            for idx, g in enumerate(golds):
-                if idx not in matched_g and _match_fact(out_key, p, g):
-                    matched_g.add(idx)
+            if out_key == "db_accesses":
+                p_cols = set(p.get("filter_columns", []))
+                best_idx = -1
+                best_overlap = -1
+                for idx, g in enumerate(golds):
+                    if idx not in matched_g and _match_fact(out_key, p, g):
+                        overlap = len(p_cols & set(g.get("filter_columns", [])))
+                        if overlap > best_overlap:
+                            best_overlap = overlap
+                            best_idx = idx
+                if best_idx >= 0:
+                    matched_g.add(best_idx)
+                    matched_db_pairs.append((p, golds[best_idx]))
                     tp += 1
-                    break
+            else:
+                for idx, g in enumerate(golds):
+                    if idx not in matched_g and _match_fact(out_key, p, g):
+                        matched_g.add(idx)
+                        tp += 1
+                        break
         matched_golds_by_kind[out_key] = matched_g
         prec = tp / len(preds) if preds else (1.0 if not golds else 0.0)
         rec = tp / len(golds) if golds else 1.0
@@ -80,7 +100,7 @@ def _score_fact_kinds(
             "precision": round(prec, 4),
             "recall": round(rec, 4),
         }
-    return results, matched_golds_by_kind
+    return results, matched_golds_by_kind, matched_db_pairs
 
 
 def _score_table_coverage(
@@ -108,24 +128,18 @@ def _score_table_coverage(
 
 
 def _score_filter_columns(
-    facts_data: dict[str, Any], truth_data: dict[str, Any]
+    facts_data: dict[str, Any],
+    truth_data: dict[str, Any],
+    matched_db_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
 ) -> dict[str, float | int]:
     db_preds: list[dict[str, Any]] = facts_data.get("db_accesses", [])
     db_golds: list[dict[str, Any]] = truth_data.get("db_accesses", [])
-    filter_tp = 0
-    filter_pred = 0
+    filter_pred = sum(len(set(p.get("filter_columns", []))) for p in db_preds)
     filter_gold = sum(len(set(g.get("filter_columns", []))) for g in db_golds)
-    matched_gold: set[int] = set()
-    for p in db_preds:
-        pred_cols = set(p.get("filter_columns", []))
-        if not pred_cols:
-            continue
-        filter_pred += len(pred_cols)
-        for idx, g in enumerate(db_golds):
-            if idx not in matched_gold and _match_fact("db_accesses", p, g):
-                matched_gold.add(idx)
-                filter_tp += len(pred_cols & set(g.get("filter_columns", [])))
-                break
+    filter_tp = sum(
+        len(set(p.get("filter_columns", [])) & set(g.get("filter_columns", [])))
+        for p, g in matched_db_pairs
+    )
     return {
         "tp": filter_tp,
         "pred": filter_pred,

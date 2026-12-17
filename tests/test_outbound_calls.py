@@ -660,7 +660,7 @@ def send():
         ),
     ],
 )
-def test_builtin_general_sdks(extract: ExtractFn, code: str, expected_path: str) -> None:
+def test_chained_sdk_clients(extract: ExtractFn, code: str, expected_path: str) -> None:
     data = extract({"sdk.py": code})
     assert [c["path"] for c in data["outbound_calls"]] == [expected_path]
 

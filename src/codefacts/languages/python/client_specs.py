@@ -36,7 +36,30 @@ class PythonSdkSpec(SdkSpec):
     subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
     dispatch_methods: frozenset[str] = field(default_factory=frozenset)
     infer_untyped_dispatch: bool = False
-    url_constants: tuple[tuple[str, str], ...] = ()
+
+
+_URL_CONSTANTS: dict[str, tuple[tuple[str, ...], str]] = {}
+
+
+def register_url_constants(
+    imports: tuple[str, ...],
+    constants: Mapping[str, str],
+    *,
+    replace: bool = False,
+) -> None:
+    """Register package-scoped URL constant names (e.g. SANDBOX/PRODUCTION) for outbound calls."""
+    for name, url in constants.items():
+        if replace or name not in _URL_CONSTANTS:
+            _URL_CONSTANTS[name] = (imports, url)
+
+
+def active_url_constants(imap: ImportMap) -> dict[str, tuple[tuple[str, ...], str]]:
+    """Return URL constants whose owning package is imported in imap."""
+    return {
+        name: (pkgs, url)
+        for name, (pkgs, url) in _URL_CONSTANTS.items()
+        if imap.has_any_package(pkgs)
+    }
 
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
@@ -62,10 +85,6 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         name="authorizenet",
         imports=("authorizenet",),
         class_suffixes=("Controller",),
-        url_constants=(
-            ("SANDBOX", "https://apitest.authorize.net/xml/v1/request.api"),
-            ("PRODUCTION", "https://api2.authorize.net/xml/v1/request.api"),
-        ),
         allow_methods=frozenset({"execute"}),
     ),
     SdkSpec(
@@ -233,6 +252,14 @@ def register_builtin_sdks() -> None:
     """Register built-in Python outbound client SDK specifications."""
     for spec in _BUILTIN_SPECS:
         register_sdk_spec(spec, replace=False)
+    register_url_constants(
+        ("authorizenet",),
+        {
+            "SANDBOX": "https://apitest.authorize.net/xml/v1/request.api",
+            "PRODUCTION": "https://api2.authorize.net/xml/v1/request.api",
+        },
+        replace=False,
+    )
 
 
 def active_sdk_specs(specs: Mapping[str, SdkSpec], imap: ImportMap) -> dict[str, SdkSpec]:

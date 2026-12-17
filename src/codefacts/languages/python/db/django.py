@@ -69,7 +69,7 @@ _DJANGO_LOOKUPS = frozenset(
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class _DjangoChainState:
     filter_cols: list[str] = field(default_factory=list)
     join_cols: list[str] = field(default_factory=list)

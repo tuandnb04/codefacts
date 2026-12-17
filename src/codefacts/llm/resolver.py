@@ -139,7 +139,7 @@ def load_complete_fn_hook(hook_spec: str | None = None) -> CompleteFn | None:
 
 
 def estimate_tokens(text: str) -> int:
-    return len(text) // 4
+    return (len(text) + 2) // 3
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,7 @@ def run(checkout: CartSession, dyn_model) -> None:
     ae_update = [d for d in dbs if d["table"] == "public.shop_accountevent"][0]
     assert ae_update["op"] == "write"
     assert "user_id" in ae_update["filter_columns"]
-    assert "is_active = True" in ae_update["conditions"]
+    assert "is_active = true" in ae_update["conditions"]
 
     cs_read = [d for d in dbs if d["table"] == "public.shop_cartsession" and d["op"] == "read"][0]
     assert cs_read["filter_columns"] == ["token"]
@@ -1040,25 +1040,30 @@ def run(order: Order) -> None:
     ]
 
 
-def test_method_local_string_not_indexed_as_class_enum(tmp_path: Path) -> None:
-    from codefacts.languages.python import PythonAnalyzer
+def test_method_local_string_not_indexed_as_class_enum(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """from slack_sdk import WebClient
 
-    models_py = tmp_path / "models.py"
-    models_py.write_text(
-        """class Order:
+class Order:
     DEFAULT_STATUS = "OPEN"
 
     def create_context(self) -> dict:
         local_val = "SHOULD_NOT_BE_ENUM"
         return {"v": local_val}
-""",
-        encoding="utf-8",
+
+def make_call(client: WebClient, endpoint: str):
+    return client.api_call(endpoint)
+
+def run(client: WebClient) -> None:
+    make_call(client, Order.DEFAULT_STATUS)
+    make_call(client, Order.local_val)
+"""
+        }
     )
-    analyzer = PythonAnalyzer()
-    analyzer.index_repo([("models.py", models_py, "sha256:dummy")], AnalyzerContext(root=tmp_path))
-    enums = analyzer._index.enum_values_by_file
-    assert enums[("models.py", "Order", "DEFAULT_STATUS")] == "OPEN"
-    assert ("models.py", "Order", "local_val") not in enums
+    paths = [c["path"] for c in data["outbound_calls"]]
+    assert "slack_sdk/OPEN" in paths
+    assert "slack_sdk/SHOULD_NOT_BE_ENUM" not in paths
 
 
 def test_django_decorated_write_method(extract: ExtractFn) -> None:
@@ -1068,19 +1073,95 @@ def test_django_decorated_write_method(extract: ExtractFn) -> None:
 
 class Order(models.Model):
     status = models.CharField(max_length=20)
+    metadata = models.JSONField(default=dict)
 
     @transaction.atomic
     def mark_paid(self) -> None:
         self.save()
+
+    def store_metadata(self) -> None:
+        self.metadata.update({"k": "v"})
 """,
             "app/views.py": """from app.models import Order
 
 def run(order: Order) -> None:
     order.mark_paid()
+    order.store_metadata()
 """,
         }
     )
-    assert any(
-        d["file"] == "app/models.py" and d["table"] == "public.app_order" and d["op"] == "write"
+    view_writes = [
+        d
         for d in data["db_accesses"]
+        if d["file"] == "app/views.py" and d["table"] == "public.app_order" and d["op"] == "write"
+    ]
+    assert len(view_writes) == 1
+    assert view_writes[0]["line"] == 4
+
+
+def test_django_manager_substring_field_and_custom_pk_column(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class SecretManagerField(models.CharField):
+    pass
+
+class User(models.Model):
+    email = models.EmailField()
+
+class Profile(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True)
+    secret_ref = SecretManagerField(max_length=64)
+
+class CustomItem(models.Model):
+    code = models.CharField(max_length=32, primary_key=True, db_column="custom_pk")
+""",
+            "app/views.py": """from app.models import CustomItem, Profile
+
+def run() -> None:
+    Profile.objects.filter(pk=1).first()
+    CustomItem.objects.filter(pk="x").first()
+""",
+        }
     )
+    by_tbl = {d["table"]: d for d in data["db_accesses"] if d["file"] == "app/views.py"}
+    assert by_tbl["public.app_profile"]["filter_columns"] == ["user_id"]
+    assert by_tbl["public.app_customitem"]["filter_columns"] == ["custom_pk"]
+
+
+def test_raw_sql_boolean_condition_normalized(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """def run(cursor) -> None:
+    cursor.execute("SELECT id FROM users WHERE active = TRUE AND deleted = FALSE")
+"""
+        }
+    )
+    assert data["db_accesses"][0]["conditions"] == ["active = true", "deleted = false"]
+
+
+def test_django_meta_classes_do_not_collide_in_model_bindings(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Alpha(models.Model):
+    name = models.CharField(max_length=20)
+
+class Beta(models.Model):
+    name = models.CharField(max_length=20)
+""",
+            "app/types.py": """from app.models import Alpha, Beta
+
+class AlphaType:
+    class Meta:
+        model = Alpha
+
+class BetaType:
+    class Meta:
+        model = Beta
+""",
+        }
+    )
+    assert data["db_accesses"] == []

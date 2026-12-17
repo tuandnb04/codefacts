@@ -1,7 +1,11 @@
 from pathlib import Path
 
 from codefacts.llm.resolver import LlmStats, load_complete_fn_hook, resolve_with_llm
-from codefacts.llm.snippets import SnippetLanguageSpec, register_snippet_language
+from codefacts.llm.snippets import (
+    SnippetLanguageSpec,
+    register_snippet_language,
+    unregister_snippet_language,
+)
 
 
 def load_llm_blob() -> bytes:
@@ -22,4 +26,5 @@ __all__ = [
     "load_llm_blob",
     "register_snippet_language",
     "resolve_with_llm",
+    "unregister_snippet_language",
 ]

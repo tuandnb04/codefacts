@@ -176,7 +176,7 @@ def _is_logger_receiver(
         return True
     if not ctx.has_log_ctx:
         return False
-    # Check split identifier parts instead of substrings ("catalog" != "log").
+    # Match split identifier tokens rather than raw substrings to avoid false positives.
     tokens = ident_tokens(obj_text)
     return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 

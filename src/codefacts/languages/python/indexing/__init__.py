@@ -1,4 +1,4 @@
-"""Pass 1 repository index for Python: ORM models, schemas, wrappers, and helpers."""
+"""Repository-wide Python index for ORM models, schemas, wrappers, and helpers."""
 
 from collections import ChainMap
 from collections.abc import Callable, Collection, Sequence

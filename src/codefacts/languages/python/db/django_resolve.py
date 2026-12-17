@@ -82,6 +82,7 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
+_MAX_INHERITED_MODEL_BINDINGS = 20
 
 
 def iter_q_calls(node: Node, src: bytes) -> list[tuple[Node, bool]]:
@@ -592,11 +593,18 @@ def _resolve_manager_target(
     if root_obj_text == "self.model" and root_attr == "objects":
         cls_name = enclosing_class_name(node, src)
         self_models: list[DjangoModelInfo] = []
-        for cls_key in index.iter_class_mro(rel_path, cls_name):
+        direct_keys = index.orm.class_model_bindings_by_file.get((rel_path, cls_name), [])
+        cls_keys = (
+            [(rel_path, cls_name)] if direct_keys else index.iter_class_mro(rel_path, cls_name)
+        )
+        for cls_key in cls_keys:
             for model_key in index.orm.class_model_bindings_by_file.get(cls_key, []):
                 m_info = index.orm.django_models_by_file.get(model_key)
                 if m_info is not None and m_info not in self_models:
                     self_models.append(m_info)
+        if len(self_models) > _MAX_INHERITED_MODEL_BINDINGS:
+            call.add_unresolved("self.model.objects resolves to too many inherited models")
+            return [], True
         if self_models:
             return self_models, False
 
@@ -634,9 +642,7 @@ def _extract_instance_write(
         return False
     first_step = step_names[0]
     model_writes = call.index.resolve_django_write_methods(instance_model)
-    if first_step in ("save", "delete", "refresh_from_db") or (
-        first_step in model_writes and first_step.startswith(("save_", "delete_"))
-    ):
+    if first_step in ("save", "delete", "refresh_from_db") or first_step in model_writes:
         op = "read" if first_step == "refresh_from_db" else "write"
         call.emit_table(instance_model.table, op)
         return True

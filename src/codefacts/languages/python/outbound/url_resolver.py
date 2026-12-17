@@ -370,7 +370,6 @@ def _resolve_url(
         obj_text, attr = attr_parts(unwrapped, src)
         if attr in ctx.file_ctx.sdk_url_consts:
             sdk_pkgs, sdk_url = ctx.file_ctx.sdk_url_consts[attr]
-            # Verify the receiver originates from the SDK package.
             if _is_from_sdk_packages(obj_text, sdk_pkgs, ctx.file_ctx.imap):
                 return [("", sdk_url)]
         cfg_base, self_val = _lookup_config_or_self_attr(ctx, obj_text, attr)

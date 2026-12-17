@@ -19,7 +19,10 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.client_specs import PythonSdkSpec, active_sdk_specs
+from codefacts.languages.python.client_specs import (
+    active_sdk_specs,
+    active_url_constants,
+)
 from codefacts.languages.python.constants import (
     AMQP_PACKAGES,
     HTTP_LIBS,
@@ -392,12 +395,7 @@ def extract_outbound_calls(
 
     specs = get_sdk_specs("python")
     active_specs = active_sdk_specs(specs, imap)
-    sdk_url_consts: dict[str, tuple[tuple[str, ...], str]] = {
-        k: (sdk_spec.imports, v)
-        for sdk_spec in active_specs.values()
-        if isinstance(sdk_spec, PythonSdkSpec)
-        for k, v in sdk_spec.url_constants
-    }
+    sdk_url_consts = active_url_constants(imap)
 
     config_names, config_objects = index.resolve_config_scope(rel_path, imap, local_config_names)
     if imap.has_package("django.conf"):

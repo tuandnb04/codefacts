@@ -1,4 +1,4 @@
-"""Language-agnostic SQL query parser (sqlglot) emitting DbAccess and UnresolvedItem."""
+"""SQL query parser (sqlglot) emitting DbAccess and UnresolvedItem."""
 
 import re
 
@@ -138,9 +138,12 @@ def _extract_where_clauses(
             ):
                 col_exp, lit_exp = eq.right, eq.left
             if col_exp is not None and lit_exp is not None:
-                lit_sql = lit_exp.sql()
-                if "__param__" in lit_sql:
-                    continue
+                if isinstance(lit_exp, sql_exp.Boolean):
+                    lit_sql = "true" if lit_exp.this else "false"
+                else:
+                    lit_sql = lit_exp.sql()
+                    if "__param__" in lit_sql:
+                        continue
                 target_t = (
                     alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
                 )

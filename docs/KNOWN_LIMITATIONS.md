@@ -37,6 +37,22 @@ Manual test scripts (such as `email_client.py` or `client.py` in `microservices-
 
 `--llm` only resolves `unresolved` items with `kind` `"db_access"` or `"log_write"`, plus missing `from` lineage on `log_writes`. Any table or column not in `--tables` or indexed ORM schemas is dropped.
 
+## Django `Meta.proxy` and multi-table inheritance
+
+Proxy models and concrete multi-table model inheritance are not modeled; only `abstract = True` base fields and relations are propagated to subclasses.
+
+## Composed SQL builders and ORM escape hatches
+
+Queries assembled via `psycopg2.sql.SQL(...)`, Django `RawSQL(...)`, or `.extra(...)` are not evaluated into static SQL strings and fall back to `unresolved` (`kind: "db_access"`).
+
+## Dynamic dispatch and reflection
+
+Calls routed through `importlib.import_module(...)` or dynamic `getattr(...)` with non-literal attribute names cannot be resolved statically.
+
+## Multi-file interprocedural assembly
+
+URLs or SQL strings passed across multiple intermediate helper files (beyond direct HTTP wrapper functions and indexed SQL builders) may not be reconstructed statically.
+
 ## Pending languages
 
 Go and Java analyzers are not implemented yet.

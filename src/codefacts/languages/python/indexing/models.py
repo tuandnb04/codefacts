@@ -1,4 +1,4 @@
-"""Data models and cross-file symbol resolution for the Python Pass 1 index."""
+"""Data models and cross-file symbol resolution for the Python index."""
 
 from collections import ChainMap, deque
 from collections.abc import Callable, Container, Mapping, Sequence
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from codefacts.languages.python.ast_utils import ImportMap
 
 
-@dataclass
+@dataclass(slots=True)
 class DjangoModelInfo:
     name: str
     app_label: str
@@ -25,7 +25,7 @@ class DjangoModelInfo:
     manager_classes: set[str] = field(default_factory=set)
 
 
-@dataclass
+@dataclass(slots=True)
 class SqlAlchemyModelInfo:
     name: str
     table: str
@@ -117,7 +117,7 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
     return count
 
 
-@dataclass
+@dataclass(slots=True)
 class OrmIndex:
     django_models_by_file: dict[tuple[str, str], DjangoModelInfo] = field(default_factory=dict)
     django_models_by_name: dict[str, list[DjangoModelInfo]] = field(default_factory=dict)
@@ -138,7 +138,7 @@ class OrmIndex:
     sa_default_schema: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class ConfigIndex:
     vars_by_file: dict[str, set[str]] = field(default_factory=dict)
     classes_by_file: dict[tuple[str, str], set[str]] = field(default_factory=dict)
@@ -148,7 +148,7 @@ class ConfigIndex:
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class OutboundIndex:
     http_client_symbols_by_file: dict[str, set[str]] = field(default_factory=dict)
     sdk_factories_by_file: dict[tuple[str, str], SdkFactorySpec] = field(default_factory=dict)
@@ -165,7 +165,7 @@ class OutboundIndex:
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class LogIndex:
     helpers_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(default_factory=dict)
     class_extra_fields_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(

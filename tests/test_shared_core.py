@@ -5,10 +5,10 @@ import pytest
 from codefacts.analyzer import AnalyzerContext, FileEntry, FileFacts
 from codefacts.languages.python.ast_utils import PY_LANGUAGE
 from codefacts.llm.snippets import (
-    _SNIPPET_SPECS,
     SnippetCutter,
     SnippetLanguageSpec,
     register_snippet_language,
+    unregister_snippet_language,
 )
 from codefacts.pipeline import extract_repo
 from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregister_sdk_spec
@@ -92,7 +92,7 @@ def test_snippet_custom_enclosing_name_fn(tmp_path: Path) -> None:
         assert fn_name == "Server.handle"
         assert "2:     return 1" in snippet
     finally:
-        _SNIPPET_SPECS.pop(".custom", None)
+        unregister_snippet_language((".custom",))
 
 
 def test_ts_utils_text_url_and_tree_cache(tmp_path: Path) -> None:

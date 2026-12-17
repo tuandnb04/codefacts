@@ -50,7 +50,10 @@ If `--llm` should cut function-level snippets for the new language, also call `r
 
 ## Shared core utilities for new languages
 
-- `codefacts.ts_utils`: `TreeCache` (shared Pass 1/Pass 2 tree-sitter parse cache), `node_text`, `field_text`, `walk`, `walk_scope`, `contains_identifier`, `enclosing_name`, `camel_to_snake`, `ident_tokens`, `split_url_base_path`, `join_url_paths`, `HTTP_METHODS`, `MOUNTED_CONFIG_PREFIXES`.
+- `codefacts.ts_utils`:
+  - Parse caching: `TreeCache` (shared Pass 1/Pass 2 tree-sitter parse cache).
+  - AST traversal & naming: `node_text`, `field_text`, `walk`, `walk_scope`, `contains_identifier`, `enclosing_name`, `camel_to_snake`, `ident_tokens`.
+  - URL & config helpers: `split_url_base_path`, `join_url_paths`, `HTTP_METHODS`, `MOUNTED_CONFIG_PREFIXES`.
 - `codefacts.sql_extract`: `SQL_KEYWORDS` and `extract_sql_facts(...)` for sqlglot-based SQL parsing and `--tables` whitelist resolution.
 - `AnalyzerContext` (`src/codefacts/analyzer.py`): `resolve_table(...)` and `register_table_schema(...)`.
 
@@ -70,7 +73,7 @@ CODEFACTS_LLM_HOOK=my_pkg.llm:complete codefacts extract ./repo --out facts.json
 
 ## Adding a client SDK
 
-Define an `SdkSpec` (`src/codefacts/registry.py`), or `PythonSdkSpec` (`src/codefacts/languages/python/client_specs.py`) for Python-specific `class_suffixes`, `subresource_attrs`, `dispatch_methods`, or `url_constants`, and register it with `register_sdk_spec`:
+Define an `SdkSpec` (`src/codefacts/registry.py`), or `PythonSdkSpec` (`src/codefacts/languages/python/client_specs.py`) for Python-specific `class_suffixes`, `subresource_attrs`, or `dispatch_methods`, and register it with `register_sdk_spec`. If an SDK exposes package-scoped URL constants (e.g., `SANDBOX` / `PRODUCTION`), register them separately with `register_url_constants(...)`.
 
 ```python
 from codefacts.registry import SdkSpec, register_sdk_spec

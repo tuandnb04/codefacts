@@ -1,4 +1,4 @@
-"""Language-agnostic tree-sitter snippet cutter for LLM resolution."""
+"""Tree-sitter snippet cutter for LLM resolution."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +29,12 @@ def register_snippet_language(suffixes: tuple[str, ...], spec: SnippetLanguageSp
     """Register tree-sitter node types for cutting snippets of a file suffix."""
     for suffix in suffixes:
         _SNIPPET_SPECS[suffix] = spec
+
+
+def unregister_snippet_language(suffixes: tuple[str, ...]) -> None:
+    """Remove snippet language registrations for the given suffixes."""
+    for suffix in suffixes:
+        _SNIPPET_SPECS.pop(suffix, None)
 
 
 def _clamp_window(target: int, lo: int, hi: int, width: int) -> tuple[int, int]:

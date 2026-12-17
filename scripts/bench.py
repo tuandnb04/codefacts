@@ -161,7 +161,7 @@ def _bench_microservices(
         _filter_report(truth, _is_python_fact),
     )
     edges = build_service_graph(facts, ms_dir / "kubernetes-manifests", languages="python")
-    edge_ok = PYTHON_EXPECTED_EDGES.issubset(edges)
+    edge_ok = edges == PYTHON_EXPECTED_EDGES
     return (
         _RepoBench(elapsed=elapsed, det=det, truth=truth, full=py_scores, scoped=py_scores),
         edges,
@@ -229,10 +229,12 @@ def _print_summary(
     _print_repo_scores(ms.scoped, outbound_label="outbound_calls", show_thresholds=False)
     print(f"  log_formats           : P={ms_lf['precision']:.1%} R={ms_lf['recall']:.1%}")
     print(f"  silent_miss           : {ms.scoped['silent_miss']['rate']:.1%} (<=5%)")
+    extra_edges = len(ms_edges - PYTHON_EXPECTED_EDGES)
+    extra_suf = f" extra={extra_edges}" if extra_edges else ""
     print(
         f"  service graph edges   : "
-        f"{len(ms_edges & PYTHON_EXPECTED_EDGES)}/{len(PYTHON_EXPECTED_EDGES)} "
-        f"(100%={ms_edge_ok})"
+        f"{len(ms_edges & PYTHON_EXPECTED_EDGES)}/{len(PYTHON_EXPECTED_EDGES)}"
+        f"{extra_suf} (100%={ms_edge_ok})"
     )
 
 

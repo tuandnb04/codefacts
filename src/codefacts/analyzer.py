@@ -121,7 +121,7 @@ class AnalyzerContext:
             cols.add(pk_column)
 
 
-@dataclass
+@dataclass(slots=True)
 class FileFacts:
     db_accesses: list[DbAccess] = field(default_factory=list)
     log_writes: list[LogWrite] = field(default_factory=list)

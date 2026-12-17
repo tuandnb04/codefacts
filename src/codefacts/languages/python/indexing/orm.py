@@ -1,4 +1,4 @@
-"""Pass 1 ORM model, relation, manager, and queryset indexing for Django and SQLAlchemy."""
+"""ORM model, relation, manager, and queryset indexing for Django and SQLAlchemy."""
 
 from pathlib import Path
 
@@ -57,7 +57,7 @@ def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
     return False
 
 
-def _method_body_has_django_write(mbody: Node, src: bytes) -> bool:
+def _method_body_has_django_write(mbody: Node, src: bytes, *, is_queryset: bool) -> bool:
     for sub in walk(mbody):
         if sub.type != "call":
             continue
@@ -65,11 +65,22 @@ def _method_body_has_django_write(mbody: Node, src: bytes) -> bool:
         if fn_node is None or fn_node.type != "attribute":
             continue
         attr = field_text(fn_node, "attribute", src)
-        if attr in _DJANGO_WRITE_ATTR_CALLS:
-            return True
-        if attr == "save":
-            obj_text = field_text(fn_node, "object", src)
-            if obj_text == "self" or obj_text.startswith("super("):
+        obj_text = field_text(fn_node, "object", src)
+        if is_queryset:
+            if attr in _DJANGO_WRITE_ATTR_CALLS and (
+                obj_text == "self" or obj_text.startswith("super(") or obj_text.endswith(".objects")
+            ):
+                return True
+            if attr == "save" and (obj_text == "self" or obj_text.startswith("super(")):
+                return True
+        else:
+            if attr in ("save", "delete", "_raw_delete") and (
+                obj_text == "self" or obj_text.startswith("super(")
+            ):
+                return True
+            if attr in _DJANGO_WRITE_ATTR_CALLS and (
+                obj_text.endswith(".objects") or obj_text.startswith("super(")
+            ):
                 return True
     return False
 
@@ -184,16 +195,23 @@ def _parse_django_fields(
         short_fn = callee_text(right, src).split(".")[-1]
         pos, kw = call_args(right)
 
+        fn_target = right.child_by_field_name("function")
+        is_from_queryset = (
+            short_fn == "from_queryset"
+            or (
+                fn_target is not None
+                and fn_target.type == "call"
+                and callee_text(fn_target, src).split(".")[-1] == "from_queryset"
+            )
+        )
         if (
             fname == "objects"
-            or "Manager" in short_fn
-            or "Queryset" in short_fn
-            or "QuerySet" in short_fn
+            or short_fn.endswith(("Manager", "QuerySet", "Queryset"))
+            or is_from_queryset
         ):
             info.custom_managers.add(fname)
             if short_fn and short_fn not in ("Manager",):
                 mgr_cls = short_fn
-                fn_target = right.child_by_field_name("function")
                 if short_fn == "from_queryset" and pos:
                     qs_cls = node_text(pos[0], src).split(".")[-1]
                     if qs_cls:
@@ -208,19 +226,23 @@ def _parse_django_fields(
                 if mgr_cls:
                     info.manager_classes.add(mgr_cls)
             continue
-        if "primary_key" in kw and node_text(kw["primary_key"], src) == "True":
-            info.pk_column = fname
+        is_pk = "primary_key" in kw and node_text(kw["primary_key"], src) == "True"
 
         if short_fn in ("ForeignKey", "OneToOneField"):
             db_col = quoted_text(kw["db_column"], src) if "db_column" in kw else f"{fname}_id"
             info.fk_columns[fname] = db_col
             info.fields.update((fname, db_col))
+            if is_pk:
+                info.pk_column = db_col
             _register_relation_raw(pos, kw, src, info, raw_fk, fname, raw_reverse_specs)
         elif short_fn == "ManyToManyField":
             info.fields.add(fname)
             _register_relation_raw(pos, kw, src, info, raw_m2m, fname, raw_reverse_specs)
         else:
-            info.fields.add(fname)
+            db_col = quoted_text(kw["db_column"], src) if "db_column" in kw else fname
+            info.fields.update((fname, db_col))
+            if is_pk:
+                info.pk_column = db_col
             for kw_name, kw_val in kw.items():
                 if (
                     kw_name.endswith("_field")
@@ -583,26 +605,33 @@ def _index_querysets_and_bindings(
             ):
                 mname = field_text(target, "name", src)
                 mbody = target.child_by_field_name("body")
-                if mbody is not None and _method_body_has_django_write(mbody, src):
+                is_qs_cls = key in index.orm.queryset_models_by_file
+                if mbody is not None and _method_body_has_django_write(
+                    mbody, src, is_queryset=is_qs_cls
+                ):
                     index.orm.django_write_methods_by_file.setdefault(key, set()).add(mname)
                     owner_key = index.orm.queryset_models_by_file.get(key)
                     if owner_key is not None:
                         index.orm.django_write_methods_by_file.setdefault(owner_key, set()).add(
                             mname
                         )
-            elif (expr := unwrap_assignment(stmt)) is not None and field_text(
-                expr, "left", src
-            ) == "model":
+            elif (
+                cname != "Meta"
+                and (expr := unwrap_assignment(stmt)) is not None
+                and field_text(expr, "left", src) == "model"
+            ):
                 m_ref = field_text(expr, "right", src).strip()
                 model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
                 if model_info is not None and not model_info.abstract:
                     m_key = (model_info.rel_path, model_info.name)
-                    index.orm.class_model_bindings_by_file.setdefault(key, []).append(m_key)
+                    direct = index.orm.class_model_bindings_by_file.setdefault(key, [])
+                    if m_key not in direct:
+                        direct.append(m_key)
                     # Propagate model = X onto base classes for self.model.objects.
                     for base_key in index.iter_class_mro(rel_path, cname)[1:]:
-                        index.orm.class_model_bindings_by_file.setdefault(base_key, []).append(
-                            m_key
-                        )
+                        inherited = index.orm.class_model_bindings_by_file.setdefault(base_key, [])
+                        if m_key not in inherited:
+                            inherited.append(m_key)
 
 
 def index_orm_models(

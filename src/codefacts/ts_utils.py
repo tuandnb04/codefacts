@@ -1,4 +1,4 @@
-"""Language-agnostic tree-sitter, text, and URL helpers shared across analyzers."""
+"""Shared tree-sitter, text, and URL helpers across analyzers."""
 
 import re
 from collections.abc import Collection, Container, Iterable

@@ -90,7 +90,11 @@ def literal_str(node: Node | None, src: bytes) -> str | None:
     """Format a literal AST node for DbAccess.conditions, or None if non-literal."""
     if node is None:
         return None
-    if node.type in ("true", "false", "none", "integer", "float"):
+    if node.type == "true":
+        return "true"
+    if node.type == "false":
+        return "false"
+    if node.type in ("none", "integer", "float"):
         return node_text(node, src)
     if node.type == "string" and not is_fstring(node):
         return f"'{quoted_text(node, src)}'"
