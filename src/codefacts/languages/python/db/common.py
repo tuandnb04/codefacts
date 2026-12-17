@@ -1,5 +1,3 @@
-"""Shared context and helpers for Python DB extractors."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 

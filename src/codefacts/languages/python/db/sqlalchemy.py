@@ -124,8 +124,14 @@ def _resolve_sa_arg_model(arg: Node, call: DbCallContext) -> SqlAlchemyModelInfo
     if unwrapped is None:
         return None
     if unwrapped.type in ("identifier", "attribute"):
-        ref = _normalize_model_ref(node_text(unwrapped, call.src).strip(), call.imap)
-        return call.index.resolve_sa_model(ref, call.rel_path, call.imap)
+        raw_ref = node_text(unwrapped, call.src).strip()
+        ref = _normalize_model_ref(raw_ref, call.imap)
+        resolved = call.index.resolve_sa_model(ref, call.rel_path, call.imap)
+        if resolved is None and "." in ref:
+            resolved = call.index.resolve_sa_model(
+                ref.rsplit(".", 1)[0], call.rel_path, call.imap
+            )
+        return resolved
     if unwrapped.type == "call":
         direct = call.index.resolve_sa_model(
             callee_text(unwrapped, call.src), call.rel_path, call.imap
@@ -200,13 +206,20 @@ def _resolve_sa_collection_model(
     return None
 
 
+def _matches_sa_model_obj(obj_name: str, model_name: str) -> bool:
+    return (
+        obj_name == model_name
+        or obj_name == f"{model_name}.c"
+        or obj_name.endswith((f".{model_name}", f".{model_name}.c"))
+    )
+
+
 def _extract_sa_join_cols(
     node: Node, src: bytes, model: SqlAlchemyModelInfo, join_cols: list[str]
 ) -> None:
-    valid_objs = (model.name, f"{model.name}.c")
     for cur in walk(node):
         if cur.type == "attribute":
-            if field_text(cur, "object", src) in valid_objs:
+            if _matches_sa_model_obj(field_text(cur, "object", src), model.name):
                 join_cols.append(field_text(cur, "attribute", src))
 
 
@@ -217,8 +230,13 @@ def _extract_sa_filter(
     filter_cols: list[str],
     conditions: list[str],
 ) -> None:
-    valid_objs = (primary.name, f"{primary.name}.c")
-    for cur in walk(node):
+    stack: list[tuple[Node, bool]] = [(node, False)]
+    while stack:
+        cur, negated = stack.pop()
+        if cur.type == "unary_operator" and field_text(cur, "operator", src) == "~":
+            for child in reversed(cur.named_children):
+                stack.append((child, not negated))
+            continue
         if cur.type == "comparison_operator":
             children = cur.named_children
             is_eq = any(not ch.is_named and ch.type == "==" for ch in cur.children)
@@ -226,17 +244,22 @@ def _extract_sa_filter(
                 if ch.type != "attribute":
                     continue
                 obj_name = field_text(ch, "object", src)
-                if obj_name not in valid_objs:
+                if not _matches_sa_model_obj(obj_name, primary.name):
                     continue
                 col = field_text(ch, "attribute", src)
                 filter_cols.append(col)
-                if is_eq and len(children) == 2:
+                if is_eq and not negated and len(children) == 2:
                     other = children[1 - idx]
                     lit = literal_str(other, src)
                     if lit is not None:
                         conditions.append(f"{col} = {lit}")
         elif cur.type == "call":
             fn = cur.child_by_field_name("function")
+            fn_short = callee_text(cur, src).split(".")[-1]
+            if fn_short in ("not_", "not"):
+                for child in reversed(cur.named_children):
+                    stack.append((child, not negated))
+                continue
             if fn is not None and fn.type == "attribute":
                 attr = field_text(fn, "attribute", src)
                 obj = fn.child_by_field_name("object")
@@ -246,10 +269,11 @@ def _extract_sa_filter(
                     and obj.type == "attribute"
                 ):
                     obj_name = field_text(obj, "object", src)
-                    if obj_name not in valid_objs:
-                        continue
-                    col = field_text(obj, "attribute", src)
-                    filter_cols.append(col)
+                    if _matches_sa_model_obj(obj_name, primary.name):
+                        col = field_text(obj, "attribute", src)
+                        filter_cols.append(col)
+        for child in reversed(cur.named_children):
+            stack.append((child, negated))
 
 
 def _resolve_joined_model(
@@ -430,8 +454,7 @@ def _resolve_sa2_target(
         models: list[SqlAlchemyModelInfo] = []
         seen_keys: set[tuple[str, str]] = set()
         for arg in targets:
-            model_ref = _normalize_model_ref(node_text(arg, call.src).strip(), call.imap)
-            resolved = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
+            resolved = _resolve_sa_arg_model(arg, call)
             if resolved is not None and (resolved.rel_path, resolved.name) not in seen_keys:
                 seen_keys.add((resolved.rel_path, resolved.name))
                 models.append(resolved)

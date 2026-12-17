@@ -99,12 +99,16 @@ def guess_model_by_var_name[M](
     var_name: str,
     scoped_models: Mapping[str, M],
     models_by_name: Mapping[str, Sequence[M]],
+    *,
+    allow_global_fallback: bool = True,
 ) -> M | None:
     """Guess an ORM model from a variable name, preferring scoped models."""
     if scoped_models:
         guessed = _snake_to_model(var_name, scoped_models)
         if guessed:
             return scoped_models[guessed]
+    if not allow_global_fallback:
+        return None
     unique_models = {name: cands[0] for name, cands in models_by_name.items() if len(cands) == 1}
     guessed = _snake_to_model(var_name, unique_models)
     return unique_models[guessed] if guessed else None
@@ -147,6 +151,7 @@ class ConfigIndex:
     var_classes_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     django_settings_vars: set[str] = field(default_factory=set)
     pydantic_settings_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
+    pydantic_env_prefixes_by_file: dict[tuple[str, str], str] = field(default_factory=dict)
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
 
 
@@ -423,6 +428,7 @@ class RepoIndex:
         result: list[tuple[str, str]] = []
         queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
+        # Cap BFS depth to guard against pathological or cyclic class hierarchies.
         while queue and len(seen) < 24:
             cur = queue.popleft()
             if cur in seen:
@@ -521,12 +527,20 @@ class RepoIndex:
         return None
 
     def guess_django_model(
-        self, var_name: str, rel_path: str, imap: ImportMap | None = None
+        self,
+        var_name: str,
+        rel_path: str,
+        imap: ImportMap | None = None,
+        *,
+        allow_global_fallback: bool = True,
     ) -> DjangoModelInfo | None:
         if not self.orm.django_models_by_file:
             return None
         return guess_model_by_var_name(
-            var_name, self.get_scoped_django_models(rel_path, imap), self.orm.django_models_by_name
+            var_name,
+            self.get_scoped_django_models(rel_path, imap),
+            self.orm.django_models_by_name,
+            allow_global_fallback=allow_global_fallback,
         )
 
     def guess_sa_model(

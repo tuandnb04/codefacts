@@ -532,6 +532,7 @@ def save_cyclic(session: Session) -> None:
     assert data["db_accesses"] == []
 
 
+
 @pytest.mark.parametrize(
     ("tables", "raw_table", "strict_whitelist", "expected"),
     [
@@ -568,6 +569,7 @@ def run(session: Session) -> None:
         }
     )
     assert data["db_accesses"] == []
+
     assert len([u for u in data["unresolved"] if u["kind"] == "db_access"]) == 1
 
 
@@ -676,6 +678,7 @@ def fetch(db):
         }
     )
     assert data["db_accesses"] == []
+
     assert not any(u["kind"] == "db_access" for u in data["unresolved"])
 
 
@@ -725,6 +728,7 @@ def test_raw_sql_ignores_non_db_receivers(extract: ExtractFn, receiver: str) -> 
         }
     )
     assert data["db_accesses"] == []
+
     assert data["unresolved"] == []
 
 
@@ -739,6 +743,7 @@ def fetch_unknown():
         }
     )
     assert data["db_accesses"] == []
+
     assert any(u["file"] == "empty_dj.py" and u["kind"] == "db_access" for u in data["unresolved"])
 
 
@@ -1117,6 +1122,7 @@ class BetaType:
     assert data["db_accesses"] == []
 
 
+
 def test_django_fk_instance_methods_and_multihop_joins(extract: ExtractFn) -> None:
     data = extract(
         {
@@ -1203,3 +1209,164 @@ class Item(AuditMixin, Base):
         }
     )
     assert with_sa["db_accesses"] == []
+
+
+def test_raw_sql_subquery_does_not_leak_columns(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """def run(cursor) -> None:
+    cursor.execute(
+        "SELECT * FROM orders WHERE user_id IN (SELECT id FROM users WHERE active = true)"
+    )
+    cursor.execute(
+        "SELECT * FROM invoices WHERE EXISTS ("
+        "SELECT 1 FROM payments WHERE payments.invoice_id = invoices.id AND paid = true)"
+    )
+"""
+        },
+        tables=["public.orders", "public.users", "public.invoices", "public.payments"],
+    )
+    by_tbl = {d["table"]: d for d in data["db_accesses"]}
+    assert by_tbl["public.orders"]["filter_columns"] == ["user_id"]
+    assert by_tbl["public.orders"]["conditions"] == []
+    assert by_tbl["public.users"]["filter_columns"] == ["active"]
+    assert by_tbl["public.invoices"]["filter_columns"] == ["id"]
+    assert by_tbl["public.invoices"]["conditions"] == []
+    assert by_tbl["public.payments"]["conditions"] == ["paid = true"]
+
+
+def test_django_non_orm_cache_delete_not_guessed(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Cache(models.Model):
+    key = models.CharField(max_length=50)
+""",
+            "other/util.py": """def clear_it(cache) -> None:
+    cache.delete("k")
+""",
+        }
+    )
+    assert data["db_accesses"] == []
+
+
+def test_sql_cte_delete_uppercase_dynamic_table_and_format(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """def run(cursor, tbl: str, oid: int) -> None:
+    cursor.execute(
+        "WITH moved AS (DELETE FROM ORDERS WHERE status = 'old' RETURNING *) "
+        "INSERT INTO archive SELECT * FROM moved"
+    )
+    cursor.execute(f"SELECT * FROM {tbl} WHERE id = {oid}")
+    cursor.execute("SELECT * FROM orders WHERE id = {}".format(oid))
+    cursor.execute("SELECT * FROM orders WHERE id = %s" % oid)
+    cursor.execute("SELECT * FROM orders " + f"WHERE status = 'open' AND id = {oid}")
+"""
+        },
+        tables=["public.orders", "public.archive"],
+    )
+    writes = {(d["line"], d["table"], d["op"]) for d in data["db_accesses"]}
+    assert (2, "public.orders", "write") in writes
+    assert (2, "public.archive", "write") in writes
+    assert not any(d["table"] == "__param__" for d in data["db_accesses"])
+    assert any(
+        u["line"] == 6 and "dynamic table" in u["reason"].lower() for u in data["unresolved"]
+    )
+    assert any(d["line"] == 7 and d["table"] == "public.orders" for d in data["db_accesses"])
+    assert any(d["line"] == 8 and d["table"] == "public.orders" for d in data["db_accesses"])
+    assert any(
+        d["line"] == 9
+        and d["table"] == "public.orders"
+        and "status = 'open'" in d["conditions"]
+        for d in data["db_accesses"]
+    )
+
+
+def test_django_chained_lookups_jsonfield_and_super_queryset(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class OrderQuerySet(models.QuerySet["Order"]):
+    def active(self):
+        return super().get_queryset().filter(status="open")
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
+    created_at = models.DateTimeField()
+    metadata = models.JSONField()
+    objects = OrderQuerySet.as_manager()
+""",
+            "app/views.py": """from app.models import Order
+
+def f() -> None:
+    Order.objects.filter(created_at__date__gte="2025-01-01", metadata__source="web").all()
+""",
+        }
+    )
+    assert any(
+        d["file"] == "app/models.py"
+        and d["function"] == "OrderQuerySet.active"
+        and d["table"] == "public.app_order"
+        and d["filter_columns"] == ["status"]
+        for d in data["db_accesses"]
+    )
+    view_reads = [d for d in data["db_accesses"] if d["file"] == "app/views.py"]
+    assert len(view_reads) == 1
+    assert sorted(view_reads[0]["filter_columns"]) == ["created_at", "metadata"]
+    assert view_reads[0]["conditions"] == []
+
+
+def test_sqlalchemy_mapped_base_skipped_qualified_and_negated(
+    extract: ExtractFn, tmp_path: Path
+) -> None:
+    from codefacts.languages.python import PythonAnalyzer
+    from codefacts.languages.python.ast_utils import clean_type_annotation
+
+    assert clean_type_annotation("Union[None, Order]") == "Order"
+    assert clean_type_annotation("Optional[list[Order]]") == "Order"
+    assert clean_type_annotation("list[Order] | None") == "Order"
+
+    m = tmp_path / "models.py"
+    m.write_text(
+        """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+class Base(DeclarativeBase):
+    pass
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str]
+""",
+        encoding="utf-8",
+    )
+    ctx = AnalyzerContext(root=tmp_path)
+    PythonAnalyzer().index_repo([("models.py", m, "sha256:1")], ctx)
+    assert "base" not in ctx.table_schemas
+    assert ctx.table_schemas["orders"] == {"id", "status"}
+
+    data = extract(
+        {
+            "models.py": m.read_text(encoding="utf-8"),
+            "svc.py": """from sqlalchemy import select, func, not_
+from sqlalchemy.orm import Session
+import models
+
+def run(db: Session) -> None:
+    db.query(models.Order).filter(models.Order.status == "open").all()
+    db.query(models.Order).filter(~(models.Order.status == "cancelled")).all()
+    db.query(models.Order).filter(not_(models.Order.status == "deleted")).all()
+    db.execute(select(func.count(models.Order.id)).where(models.Order.status == "paid"))
+""",
+        }
+    )
+    by_line = {d["line"]: d for d in data["db_accesses"]}
+    assert by_line[6]["filter_columns"] == ["status"]
+    assert by_line[6]["conditions"] == ["status = 'open'"]
+    assert by_line[7]["filter_columns"] == ["status"]
+    assert by_line[7]["conditions"] == []
+    assert by_line[8]["filter_columns"] == ["status"]
+    assert by_line[8]["conditions"] == []
+    assert by_line[9]["table"] == "orders"
+    assert by_line[9]["conditions"] == ["status = 'paid'"]

@@ -154,13 +154,30 @@ def _map_django_field(
     if raw_key in ("defaults", "create_defaults"):
         return
     segments = raw_key.split("__")
-    lookup = segments.pop() if len(segments) > 1 and segments[-1] in _DJANGO_LOOKUPS else ""
+    popped_lookups: list[str] = []
+    while len(segments) > 1 and segments[-1] in _DJANGO_LOOKUPS:
+        popped_lookups.append(segments.pop())
+    lookup = popped_lookups[0] if popped_lookups else ""
+    allow_exact_cond = len(popped_lookups) == 0 or popped_lookups == ["exact"]
 
     if len(segments) > 1:
+        first_seg = segments[0]
+        is_local_non_rel = (
+            first_seg in model.fields
+            and first_seg not in model.fk_targets
+            and first_seg not in model.m2m_targets
+            and not (
+                model.rel_path
+                and (model.rel_path, model.name, first_seg) in call.index.orm.reverse_relation_keys
+            )
+        )
+        if is_local_non_rel:
+            state.filter_cols.append(first_seg)
+            return
         _map_django_relation_field(
             model,
             segments,
-            lookup,
+            lookup if allow_exact_cond else "__non_exact__",
             rhs_node,
             call,
             state,

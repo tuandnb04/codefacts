@@ -17,6 +17,7 @@ from codefacts.languages.python.client_specs import (
     sdk_subresource_allow_methods,
 )
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
+from codefacts.languages.python.patterns import resolve_imported_module
 from codefacts.schema import OutboundCall
 
 
@@ -210,8 +211,12 @@ def try_module_sdk_call(
     """Handle module-style SDK calls like stripe.Customer.create(...)."""
     root_parts = root_text.split(".")
     root_base, root_attrs = root_parts[0], root_parts[1:]
+    resolved_base = resolve_imported_module(root_base, file_ctx.imap)
     for sdk_name, spec in file_ctx.active_specs.items():
-        if not (spec.module_call_style and root_base in spec.imports):
+        if not (
+            spec.module_call_style
+            and (root_base in spec.imports or resolved_base in spec.imports)
+        ):
             continue
         deny = spec.deny_methods or (
             DEFAULT_PYTHON_DENY_METHODS if not spec.allow_methods else frozenset()

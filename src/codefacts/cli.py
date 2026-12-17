@@ -109,7 +109,11 @@ def _cmd_score(args: argparse.Namespace) -> int:
     if not isinstance(facts_data, dict) or not isinstance(truth_data, dict):
         print("Error: facts and truth files must contain JSON objects.", file=sys.stderr)
         return 2
-    scores = score_reports(facts_data, truth_data)
+    try:
+        scores = score_reports(facts_data, truth_data)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        print(f"Error: invalid score input structure: {exc}", file=sys.stderr)
+        return 2
     for kind in _SCORE_KINDS:
         s = scores[kind]
         print(

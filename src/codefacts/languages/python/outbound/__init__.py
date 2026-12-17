@@ -11,6 +11,7 @@ from codefacts.languages.python.ast_utils import (
     ScopeCache,
     call_args,
     callee_text,
+    describe_dynamic_expr,
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
@@ -33,7 +34,10 @@ from codefacts.languages.python.constants import (
 )
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import HttpWrapperSpec
-from codefacts.languages.python.outbound.bindings import bind_scope_vars
+from codefacts.languages.python.outbound.bindings import (
+    _extract_grpc_channel_base,
+    bind_scope_vars,
+)
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.sdk_calls import (
     try_dispatch_wrapper,
@@ -43,8 +47,12 @@ from codefacts.languages.python.outbound.sdk_calls import (
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
 from codefacts.languages.python.patterns import (
     HTTP_REQUEST_METHODS,
+    direct_http_func_method,
     extract_http_method_and_url,
+    has_grpc_context,
     is_framework_http_client,
+    is_http_lib_module,
+    resolve_imported_module,
 )
 from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
@@ -103,18 +111,23 @@ def _describe_unresolved_url(
 ) -> str:
     if url_node is None:
         base_msg = "Missing URL argument"
-    elif url_node.type == "identifier":
-        ident = node_text(url_node, file_ctx.src)
-        if ident in site.scope.var_exprs:
-            base_msg = f"URL built from dynamic variable '{ident}'"
-        else:
-            base_msg = f"URL comes from parameter '{ident}' with no in-scope value"
-    elif url_node.type == "attribute":
-        base_msg = f"URL read from runtime attribute '{node_text(url_node, file_ctx.src)}'"
-    elif url_node.type == "call":
-        base_msg = f"URL returned by call '{callee_text(url_node, file_ctx.src)}(...)'"
+    elif (
+        url_node.type == "identifier"
+        and node_text(url_node, file_ctx.src) in site.scope.var_exprs
+    ):
+        base_msg = f"URL built from dynamic variable '{node_text(url_node, file_ctx.src)}'"
     else:
-        base_msg = "URL built from dynamic expression"
+        base_msg = describe_dynamic_expr(
+            url_node,
+            file_ctx.src,
+            subject="URL",
+            var_prefix="comes from parameter",
+            attr_prefix="read from runtime attribute",
+            call_prefix="returned by call",
+            fallback="URL built from dynamic expression",
+        )
+        if url_node.type == "identifier":
+            base_msg += " with no in-scope value"
     return f"{base_msg} ({context_label})" if context_label else base_msg
 
 
@@ -141,10 +154,11 @@ def _emit_resolved_http_calls(
             resolved_base, resolved_path = cand_base, cand_path
             if not resolved_base:
                 if require_relative_path:
-                    if fallback_base and resolved_path.startswith("/"):
-                        resolved_base = fallback_base
-                    elif base_prefix and resolved_path.startswith("/"):
-                        resolved_path = base_prefix.rstrip("/") + resolved_path
+                    if resolved_path.startswith("/"):
+                        if base_prefix:
+                            resolved_path = base_prefix.rstrip("/") + resolved_path
+                        if fallback_base:
+                            resolved_base = fallback_base
                 elif fallback_base and not resolved_path.startswith(("http://", "https://")):
                     resolved_base = fallback_base
             file_ctx.add_call(site, "http", method, resolved_base, resolved_path)
@@ -212,7 +226,23 @@ def _handle_standalone_call(
             context_label="HTTP wrapper",
         )
         return
-    if fn_text in ("urlopen", "urllib.request.urlopen") and file_ctx.imap.has_package("urllib"):
+    direct_method = direct_http_func_method(fn_text, file_ctx.imap)
+    if direct_method is not None:
+        pos_args, kw_args = call_args(node)
+        url_node, method, _ = extract_http_method_and_url(
+            direct_method, pos_args, kw_args, file_ctx.src, request_attrs=HTTP_REQUEST_METHODS
+        )
+        _emit_resolved_http_calls(url_node, method, file_ctx, site)
+        return
+    is_urlopen = (
+        (fn_text in ("urlopen", "urllib.request.urlopen") and file_ctx.imap.has_package("urllib"))
+        or file_ctx.imap.symbols.get(fn_text) == ("urllib.request", "urlopen")
+        or (
+            "." in fn_text
+            and resolve_imported_module(fn_text, file_ctx.imap) == "urllib.request.urlopen"
+        )
+    )
+    if is_urlopen:
         pos_args, kw_args = call_args(node)
         url_node = pos_args[0] if pos_args else kw_args.get("url")
         _emit_resolved_http_calls(url_node, "GET", file_ctx, site)
@@ -265,7 +295,7 @@ def _handle_http_client_call(
     )
     is_self_http_client = self_client_pair is not None
     is_http_receiver = (
-        root_text in HTTP_LIBS
+        is_http_lib_module(root_text, file_ctx.imap, libs=HTTP_LIBS)
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
@@ -356,7 +386,18 @@ def _handle_messaging_call(
         )
     elif file_ctx.imap.has_any_package(AMQP_PACKAGES) and (
         last_attr == "basic_publish"
-        or (last_attr == "publish" and file_ctx.imap.has_package("aio_pika"))
+        or (
+            last_attr == "publish"
+            and file_ctx.imap.has_package("aio_pika")
+            and (
+                root_text in site.bindings.amqp_vars
+                or root_text.split(".", 1)[0] in site.bindings.amqp_vars
+                or _has_ident_token(
+                    root_text,
+                    ("amqp", "pika", "exchange", "channel", "broker", "rabbit", "rabbitmq"),
+                )
+            )
+        )
     ):
         routing_key = (
             _resolve_static_str(last_kw["routing_key"], file_ctx, site)
@@ -367,9 +408,11 @@ def _handle_messaging_call(
                 else ""
             )
         )
-        file_ctx.add_call(
-            site, "amqp", "PUBLISH", site.bindings.amqp_vars.get(root_text, ""), routing_key
+        root_head = root_text.split(".", 1)[0]
+        amqp_base = site.bindings.amqp_vars.get(root_text) or site.bindings.amqp_vars.get(
+            root_head, ""
         )
+        file_ctx.add_call(site, "amqp", "PUBLISH", amqp_base, routing_key)
 
 
 def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex) -> set[str]:
@@ -423,6 +466,39 @@ def _dispatch_chain_call(
                 stub_obj.split(".", 1)[1],
                 file_ctx.index.outbound.class_grpc_stubs_by_file,
             )
+    if grpc_stub is None and has_grpc_context(file_ctx.imap):
+        stub_call = root if root.type == "call" else None
+        if (
+            stub_call is None
+            and len(steps) == 1
+            and steps[0][0] in ("with_call", "future")
+            and root.type == "attribute"
+        ):
+            inner = root.child_by_field_name("object")
+            if inner is not None and inner.type == "call":
+                stub_call = inner
+                attr_n = root.child_by_field_name("attribute")
+                if attr_n is not None:
+                    grpc_method = node_text(attr_n, file_ctx.src) or grpc_method
+        if stub_call is not None:
+            stub_short = callee_text(stub_call, file_ctx.src).split(".")[-1]
+            if stub_short.endswith("Stub") and len(stub_short) > 4:
+                stub_pos, _ = call_args(stub_call)
+                base_addr = ""
+                if stub_pos:
+                    ch_arg = stub_pos[0]
+                    if ch_arg.type == "call":
+                        merged_cfg = {
+                            **file_ctx.config_objects,
+                            **site.bindings.local_config_objects,
+                        }
+                        base_addr = _extract_grpc_channel_base(ch_arg, file_ctx, merged_cfg)
+                    elif ch_arg.type == "identifier":
+                        ch_var = node_text(ch_arg, file_ctx.src)
+                        base_addr = site.bindings.grpc_channels.get(
+                            ch_var, ch_var if ch_var in file_ctx.config_names else ""
+                        )
+                grpc_stub = (stub_short[:-4], base_addr)
     if grpc_stub is not None and (
         len(steps) == 1 or (len(steps) == 2 and steps[1][0] in ("with_call", "future"))
     ):
@@ -437,6 +513,16 @@ def _dispatch_chain_call(
     if _handle_class_http_wrapper(root_text, steps, file_ctx, site):
         return
     if _handle_http_client_call(root_text, steps, file_ctx, site):
+        return
+    if (
+        len(steps) == 1
+        and steps[0][0] == "urlopen"
+        and file_ctx.imap.has_package("urllib")
+        and resolve_imported_module(root_text, file_ctx.imap) == "urllib.request"
+    ):
+        pos_args, kw_args = steps[0][2], steps[0][3]
+        url_node = pos_args[0] if pos_args else kw_args.get("url")
+        _emit_resolved_http_calls(url_node, "GET", file_ctx, site)
         return
     _handle_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
 

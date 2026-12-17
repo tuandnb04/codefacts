@@ -115,6 +115,22 @@ def test_cache_invalidates_stale_or_incomplete(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded.files == {"a.py": "sha256:111"}
 
+    bad_types = tmp_path / "bad_types.json"
+    bad_types.write_text(
+        json.dumps(
+            {
+                "analyzer_version": ver,
+                "complete": True,
+                "files": {},
+                "db_accesses": [
+                    {"file": "a.py", "line": "bad", "function": "f", "op": "read", "table": "t"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_previous_cache(bad_types, ver) is None
+
 
 def test_partition_files_by_digest(tmp_path: Path) -> None:
     keep_path = tmp_path / "keep.py"

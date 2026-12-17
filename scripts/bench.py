@@ -266,6 +266,8 @@ def _build_checks(
     agg_out_pred = int(saleor_out["pred"]) + int(dispatch_out["pred"]) + int(ms_out["pred"])
     agg_out_prec = agg_out_tp / agg_out_pred if agg_out_pred else 0.0
 
+    # Note: Saleor's >= 72/75 DB precision criterion (spec 6.3) is a manual random-sample check
+    # rather than automated against partial truth/saleor.json.
     checks: list[tuple[str, bool]] = [
         ("saleor.deterministic", sa.det),
         ("saleor.time<=600s", sa.elapsed <= 600.0),

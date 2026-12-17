@@ -3,7 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from codefacts.languages.python.ast_utils import ImportMap
+from tree_sitter import Node
+
+from codefacts.languages.python.ast_utils import ImportMap, quoted_text
 from codefacts.registry import SdkSpec, register_sdk_spec
 
 DEFAULT_PYTHON_DENY_METHODS: frozenset[str] = frozenset(
@@ -300,6 +302,29 @@ def match_sdk_ctor_with_hint(
         ):
             return sdk_name, callee_short
     return None
+
+
+def resolve_sdk_ctor_pair(
+    callee_name: str,
+    pos_args: list[Node],
+    active_specs: Mapping[str, SdkSpec],
+    src: bytes,
+) -> tuple[str, str] | None:
+    """Match an SDK constructor call to (sdk_name, service_hint)."""
+    matched_sdk = match_sdk_ctor(callee_name, active_specs)
+    if matched_sdk is not None:
+        svc_idx = active_specs[matched_sdk].service_arg_idx
+        svc_hint = (
+            quoted_text(pos_args[svc_idx], src)
+            if (
+                svc_idx is not None
+                and svc_idx < len(pos_args)
+                and pos_args[svc_idx].type == "string"
+            )
+            else ""
+        )
+        return matched_sdk, svc_hint
+    return match_sdk_ctor_with_hint(callee_name, active_specs)
 
 
 def sdk_is_subresource(spec: SdkSpec, attr: str) -> bool:

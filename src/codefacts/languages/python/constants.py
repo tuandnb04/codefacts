@@ -1,5 +1,3 @@
-"""Shared Python package and library constants."""
-
 REDIS_PACKAGES = ("redis",)
 KAFKA_PACKAGES = ("kafka", "confluent_kafka", "aiokafka")
 AMQP_PACKAGES = ("pika", "aio_pika")

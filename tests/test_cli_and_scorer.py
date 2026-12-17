@@ -159,3 +159,67 @@ def test_scorer_filter_columns_aligned_with_fact_matching() -> None:
     assert sc["filter_columns"]["tp"] == 1
     assert sc["filter_columns"]["precision"] == 1.0
     assert sc["filter_columns"]["recall"] == 1.0
+
+
+def test_scorer_closest_line_tie_breaking() -> None:
+    pred: dict[str, list[dict[str, object]]] = {
+        "config_reads": [
+            {"file": "a.py", "line": 10, "variable": "X"},
+            {"file": "a.py", "line": 11, "variable": "X"},
+        ]
+    }
+    gold: dict[str, list[dict[str, object]]] = {
+        "config_reads": [
+            {"file": "a.py", "line": 10, "variable": "X"},
+            {"file": "a.py", "line": 13, "variable": "X"},
+        ]
+    }
+    sc = score_reports(pred, gold)
+    assert sc["config_reads"]["tp"] == 2
+
+
+def test_scanner_skips_unreadable_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from codefacts.scanner import collect_files
+
+    good = tmp_path / "good.py"
+    bad = tmp_path / "bad.py"
+    good.write_text("x = 1\n", encoding="utf-8")
+    bad.write_text("y = 2\n", encoding="utf-8")
+
+    orig_read_bytes = Path.read_bytes
+
+    def flaky_read_bytes(self: Path) -> bytes:
+        if self == bad:
+            raise OSError("broken symlink")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
+    files = collect_files(tmp_path)
+    assert [rel for rel, _, _ in files] == ["good.py"]
+
+
+def test_scorer_order_independent_and_cli_score_bad_types(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sc = score_reports(
+        {
+            "config_reads": [
+                {"file": "a.py", "line": 11, "variable": "X"},
+                {"file": "a.py", "line": 10, "variable": "X"},
+            ]
+        },
+        {
+            "config_reads": [
+                {"file": "a.py", "line": 10, "variable": "X"},
+                {"file": "a.py", "line": 13, "variable": "X"},
+            ]
+        },
+    )
+    assert sc["config_reads"]["tp"] == 2
+
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"db_accesses": "not-a-list"}', encoding="utf-8")
+    truth = tmp_path / "truth.json"
+    truth.write_text("{}", encoding="utf-8")
+    assert main(["score", str(bad), "--truth", str(truth)]) == 2
+    assert "invalid score input" in capsys.readouterr().err

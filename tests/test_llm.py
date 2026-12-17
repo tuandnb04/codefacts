@@ -583,3 +583,11 @@ def test_llm_bare_table_prefers_public_schema(tmp_path: Path) -> None:
     stats = resolve_with_llm(report, ctx, lambda _s, _u: '[{"op": "read", "table": "orders"}]')
     assert stats.resolved_db == 1
     assert report.db_accesses[0].table == "public.orders"
+
+
+def test_valid_conditions_rejects_non_equality_text() -> None:
+    from codefacts.llm.resolver import _valid_conditions
+
+    assert _valid_conditions(
+        ["not a condition", "status =", "status = 'open'"], {"status"}
+    ) == ["status = 'open'"]

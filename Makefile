@@ -9,7 +9,7 @@ lint:
 	$(PYTHON) -m ruff check .
 
 typecheck:
-	$(PYTHON) -m mypy src tests
+	$(PYTHON) -m mypy src tests scripts
 
 bench:
 	$(PYTHON) scripts/bench.py --repos-dir ../demorepos

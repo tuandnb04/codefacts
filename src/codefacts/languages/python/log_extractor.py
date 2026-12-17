@@ -11,6 +11,7 @@ from codefacts.languages.python.ast_utils import (
     ScopeCache,
     call_args,
     callee_text,
+    describe_dynamic_expr,
     enclosing_function,
     enclosing_scope_node,
     eval_string_expr,
@@ -30,6 +31,7 @@ from codefacts.languages.python.indexing.models import (
     LogFieldTemplate,
     SqlAlchemyModelInfo,
 )
+from codefacts.languages.python.patterns import resolve_imported_module
 from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem
 
 _LOG_LEVELS = frozenset(
@@ -148,8 +150,9 @@ def _is_logger_receiver(
 ) -> bool:
     if is_bound_logger:
         return True
-    if obj_text == "logging":
-        return ctx.imap.has_package("logging")
+    resolved_obj = resolve_imported_module(obj_text, ctx.imap)
+    if resolved_obj in LOGGER_IMPORT_MODULES:
+        return ctx.imap.has_package(resolved_obj)
     if obj_text in ctx.index.logs.logger_vars_by_file.get(ctx.rel_path, ()):
         return True
     base_ident = obj_text.split(".")[0]
@@ -176,7 +179,7 @@ def _is_logger_receiver(
         return True
     if not ctx.has_log_ctx:
         return False
-    # Split camel/snake tokens so names like "catalog" do not match "log".
+    # Word-token matching prevents false positives such as "catalog" matching "log".
     tokens = ident_tokens(obj_text)
     return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 
@@ -295,17 +298,17 @@ def _is_logging_dict_config(pair_node: Node, src: bytes) -> bool:
 
 
 def _extract_dict_config_formats(
-    log_ctx: _LogFileCtx,
+    ctx: _LogFileCtx,
     log_formats: list[LogFormat],
 ) -> None:
-    for node in walk(log_ctx.tree.root_node):
+    for node in walk(ctx.tree.root_node):
         if node.type != "pair":
             continue
-        key = quoted_field_text(node, "key", log_ctx.src)
+        key = quoted_field_text(node, "key", ctx.src)
         value_node = node.child_by_field_name("value")
         if key != "formatters" or value_node is None or value_node.type != "dictionary":
             continue
-        if not _is_logging_dict_config(node, log_ctx.src):
+        if not _is_logging_dict_config(node, ctx.src):
             continue
         for formatter_pair in value_node.named_children:
             if formatter_pair.type != "pair":
@@ -316,14 +319,14 @@ def _extract_dict_config_formats(
             for sub_pair in formatter_dict.named_children:
                 if sub_pair.type != "pair":
                     continue
-                sub_key = quoted_field_text(sub_pair, "key", log_ctx.src)
+                sub_key = quoted_field_text(sub_pair, "key", ctx.src)
                 sub_value = sub_pair.child_by_field_name("value")
                 if sub_key == "format" and sub_value is not None:
-                    fmt_str = eval_string_expr(sub_value, log_ctx.src, log_ctx.consts)
+                    fmt_str = eval_string_expr(sub_value, ctx.src, ctx.consts)
                     if fmt_str:
                         log_formats.append(
                             LogFormat(
-                                file=log_ctx.rel_path,
+                                file=ctx.rel_path,
                                 line=sub_pair.start_point[0] + 1,
                                 format=fmt_str,
                             )
@@ -374,7 +377,9 @@ def _extract_extra_var_fields(
 
 
 def _is_log_formatter_call(func_text: str, ctx: _LogFileCtx) -> bool:
-    if func_text == "logging.Formatter" and ctx.imap.has_package("logging"):
+    if resolve_imported_module(func_text, ctx.imap) == "logging.Formatter" and ctx.imap.has_package(
+        "logging"
+    ):
         return True
     if func_text == "Formatter" and ctx.imap.symbols.get("Formatter", ("", ""))[0] == "logging":
         return True
@@ -456,7 +461,10 @@ def _handle_formatter_call(
     if _is_log_formatter_call(func_text, ctx):
         pos_args, kw_args = call_args(node)
         fmt_node = pos_args[0] if pos_args else kw_args.get("fmt")
-    elif func_text == "logging.basicConfig" and ctx.imap.has_package("logging"):
+    elif (
+        resolve_imported_module(func_text, ctx.imap) == "logging.basicConfig"
+        and ctx.imap.has_package("logging")
+    ):
         _, kw_args = call_args(node)
         fmt_node = kw_args.get("format")
     else:
@@ -471,40 +479,41 @@ def _handle_formatter_call(
 
 
 def _describe_dynamic_extra(extra_node: Node, src: bytes) -> str:
-    if extra_node.type == "identifier":
-        return f"Log extra dict comes from dynamic variable '{node_text(extra_node, src)}'"
-    if extra_node.type == "call":
-        return f"Log extra dict returned by '{callee_text(extra_node, src)}(...)'"
-    if extra_node.type == "attribute":
-        return f"Log extra dict read from attribute '{node_text(extra_node, src)}'"
-    return "Log extra dict is dynamic"
+    return describe_dynamic_expr(
+        extra_node,
+        src,
+        subject="Log extra dict",
+        var_prefix="comes from dynamic variable",
+        attr_prefix="read from attribute",
+        fallback="Log extra dict is dynamic",
+    )
 
 
 def _handle_log_call(
     node: Node,
     line: int,
     func_node: Node,
-    log_ctx: _LogFileCtx,
+    ctx: _LogFileCtx,
     log_writes: list[LogWrite],
     unresolved: list[UnresolvedItem],
 ) -> None:
-    attr = field_text(func_node, "attribute", log_ctx.src)
+    attr = field_text(func_node, "attribute", ctx.src)
     if attr not in _LOG_LEVELS:
         return
     obj_node = func_node.child_by_field_name("object")
-    obj_text = node_text(obj_node, log_ctx.src)
-    scope = log_ctx.scopes.get(node)
+    obj_text = node_text(obj_node, ctx.src)
+    scope = ctx.scopes.get(node)
     pos_args, kw_args = call_args(node)
     if obj_node is not None and obj_node.type == "call":
-        is_bound_logger, bound_fields = _extract_inline_bind_fields(obj_node, log_ctx, scope)
+        is_bound_logger, bound_fields = _extract_inline_bind_fields(obj_node, ctx, scope)
     else:
-        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, log_ctx, scope)
-    if not _is_logger_receiver(obj_text, is_bound_logger, log_ctx, scope):
+        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, ctx, scope)
+    if not _is_logger_receiver(obj_text, is_bound_logger, ctx, scope):
         return
 
     fields: list[LogField] = list(bound_fields)
     has_dynamic_extra = (
-        _collect_extra_fields(kw_args["extra"], node, log_ctx, scope, fields)
+        _collect_extra_fields(kw_args["extra"], node, ctx, scope, fields)
         if "extra" in kw_args
         else False
     )
@@ -512,13 +521,13 @@ def _handle_log_call(
     json_payload_node: Node | None = None
     if pos_args:
         first_arg = pos_args[0]
-        if first_arg.type == "call" and callee_text(first_arg, log_ctx.src).endswith("dumps"):
+        if first_arg.type == "call" and callee_text(first_arg, ctx.src).endswith("dumps"):
             json_pos_args, _ = call_args(first_arg)
             if json_pos_args:
                 json_payload_node = json_pos_args[0]
                 json_fields: list[LogField] = []
                 has_dynamic_json = _collect_dict_or_var_fields(
-                    json_payload_node, node, log_ctx, scope, json_fields
+                    json_payload_node, node, ctx, scope, json_fields
                 )
                 seen_names = {f.name for f in fields}
                 fields.extend(f for f in json_fields if f.name not in seen_names)
@@ -526,28 +535,36 @@ def _handle_log_call(
     # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs
     for kw_name, kw_val in kw_args.items():
         if kw_name not in _STDLIB_LOG_KWARGS:
-            lineage = _resolve_value_lineage(kw_val, log_ctx, scope)
+            lineage = _resolve_value_lineage(kw_val, ctx, scope)
             fields.append(LogField(name=kw_name, from_=lineage))
 
     if fields:
-        func_name = enclosing_function(node, log_ctx.src)
+        deduped: list[LogField] = []
+        idx_by_name: dict[str, int] = {}
+        for f in fields:
+            if f.name not in idx_by_name:
+                idx_by_name[f.name] = len(deduped)
+                deduped.append(f)
+            elif not deduped[idx_by_name[f.name]].from_ and f.from_:
+                deduped[idx_by_name[f.name]] = f
+        func_name = enclosing_function(node, ctx.src)
         log_writes.append(
-            LogWrite(file=log_ctx.rel_path, line=line, function=func_name, fields=fields)
+            LogWrite(file=ctx.rel_path, line=line, function=func_name, fields=deduped)
         )
     elif has_dynamic_extra:
         unresolved.append(
             UnresolvedItem(
-                file=log_ctx.rel_path,
+                file=ctx.rel_path,
                 line=line,
                 kind="log_write",
-                reason=_describe_dynamic_extra(kw_args["extra"], log_ctx.src),
+                reason=_describe_dynamic_extra(kw_args["extra"], ctx.src),
             )
         )
     elif has_dynamic_json:
-        payload_expr = node_text(json_payload_node, log_ctx.src) if json_payload_node else ""
+        payload_expr = node_text(json_payload_node, ctx.src) if json_payload_node else ""
         unresolved.append(
             UnresolvedItem(
-                file=log_ctx.rel_path,
+                file=ctx.rel_path,
                 line=line,
                 kind="log_write",
                 reason=f"JSON log payload comes from dynamic expression '{payload_expr}'",
@@ -567,7 +584,7 @@ def extract_logs(
     resolved_imap: ImportMap = imap or index.imports_by_file.get(rel_path) or ImportMap()
     consts: ChainMap[str, str] = index.resolve_consts_for_file(rel_path, resolved_imap)
     resolved_scopes = scopes if scopes is not None else ScopeCache(tree, src, consts)
-    log_ctx = _LogFileCtx(
+    ctx = _LogFileCtx(
         rel_path=rel_path,
         tree=tree,
         src=src,
@@ -582,7 +599,7 @@ def extract_logs(
     log_formats: list[LogFormat] = []
     unresolved: list[UnresolvedItem] = []
 
-    _extract_dict_config_formats(log_ctx, log_formats)
+    _extract_dict_config_formats(ctx, log_formats)
 
     for node in walk(tree.root_node):
         if node.type != "call":
@@ -590,9 +607,9 @@ def extract_logs(
         line = node.start_point[0] + 1
         func_node = node.child_by_field_name("function")
         func_text = node_text(func_node, src)
-        if _handle_formatter_call(node, line, func_text, log_ctx, log_formats):
+        if _handle_formatter_call(node, line, func_text, ctx, log_formats):
             continue
         if func_node is not None and func_node.type == "attribute":
-            _handle_log_call(node, line, func_node, log_ctx, log_writes, unresolved)
+            _handle_log_call(node, line, func_node, ctx, log_writes, unresolved)
 
     return log_writes, log_formats, unresolved

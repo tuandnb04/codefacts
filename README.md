@@ -58,5 +58,5 @@ codefacts extract ../demorepos/saleor --tables tables.txt --out saleor.facts.jso
 ```bash
 uv run pytest -v
 uv run ruff check .
-uv run mypy src tests
+uv run mypy src tests scripts
 ```

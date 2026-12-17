@@ -2,7 +2,7 @@
 
 import hashlib
 import importlib.metadata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -32,6 +32,24 @@ def _get_pkg_version() -> str:
 PKG_VERSION = _get_pkg_version()
 
 
+def hash_python_tree(
+    root_dir: Path,
+    *,
+    exclude_names: Collection[str] = (),
+    exclude_dirs: Collection[str] = (),
+) -> bytes:
+    """Return normalized bytes of *.py files under root_dir for deterministic version hashing."""
+    parts: list[bytes] = []
+    for py_file in sorted(root_dir.rglob("*.py"), key=lambda p: p.relative_to(root_dir).as_posix()):
+        rel_path = py_file.relative_to(root_dir)
+        if py_file.name in exclude_names or any(d in rel_path.parts for d in exclude_dirs):
+            continue
+        rel = rel_path.as_posix().encode("utf-8")
+        content = py_file.read_bytes().replace(b"\r\n", b"\n")
+        parts.append(rel + b"\0" + content + b"\0")
+    return b"".join(parts) if parts else b"empty"
+
+
 def compute_analyzer_version(
     rules_blob: bytes = b"empty",
     prompt_blob: bytes | None = None,
@@ -58,25 +76,38 @@ class AnalyzerContext:
     def __post_init__(self) -> None:
         self._wl_key: tuple[str, ...] | None = None
         self._wl_exact: set[str] = set()
+        self._wl_exact_lower: dict[str, str] = {}
         self._wl_by_bare: dict[str, list[str]] = {}
+        self._wl_by_bare_lower: dict[str, list[str]] = {}
         self._wl_by_norm: dict[str, list[str]] = {}
+        self._wl_by_norm_lower: dict[str, list[str]] = {}
 
     def _ensure_table_cache(self) -> None:
         key = tuple(self.tables)
         if self._wl_key == key:
             return
         exact: set[str] = set()
+        exact_lower: dict[str, str] = {}
         by_bare: dict[str, list[str]] = {}
+        by_bare_lower: dict[str, list[str]] = {}
         by_norm: dict[str, list[str]] = {}
+        by_norm_lower: dict[str, list[str]] = {}
         for tbl in dict.fromkeys(self.tables):
             exact.add(tbl)
+            exact_lower.setdefault(tbl.lower(), tbl)
             bare = tbl.split(".")[-1]
+            bare_low = bare.lower()
             by_bare.setdefault(bare, []).append(tbl)
+            by_bare_lower.setdefault(bare_low, []).append(tbl)
             by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
+            by_norm_lower.setdefault(bare_low.replace("_", ""), []).append(tbl)
         self._wl_key = key
         self._wl_exact = exact
+        self._wl_exact_lower = exact_lower
         self._wl_by_bare = by_bare
+        self._wl_by_bare_lower = by_bare_lower
         self._wl_by_norm = by_norm
+        self._wl_by_norm_lower = by_norm_lower
 
     def resolve_table(self, raw_table: str, *, strict_whitelist: bool = True) -> str | None:
         """Resolve a table name against the --tables whitelist when provided.
@@ -107,6 +138,25 @@ class AnalyzerContext:
         norm_matches = self._wl_by_norm.get(raw_norm, [])
         if len(norm_matches) == 1:
             return norm_matches[0]
+        raw_low = raw_table.lower()
+        if raw_low in self._wl_exact_lower:
+            return self._wl_exact_lower[raw_low]
+        bare_low = raw_bare.lower()
+        low_matches = self._wl_by_bare_lower.get(bare_low, [])
+        if len(low_matches) == 1:
+            return low_matches[0]
+        if len(low_matches) > 1:
+            raw_schema_low = raw_table.split(".", maxsplit=1)[0].lower() if "." in raw_table else ""
+            if raw_schema_low:
+                for m in low_matches:
+                    if m.lower().startswith(raw_schema_low + "."):
+                        return m
+            if f"public.{bare_low}" in self._wl_exact_lower:
+                return self._wl_exact_lower[f"public.{bare_low}"]
+            return None if strict_whitelist else raw_table
+        norm_low_matches = self._wl_by_norm_lower.get(raw_norm.lower(), [])
+        if len(norm_low_matches) == 1:
+            return norm_low_matches[0]
         return None if strict_whitelist else raw_table
 
     def register_table_schema(

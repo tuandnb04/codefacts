@@ -408,3 +408,53 @@ dictConfig({"version": 1, "formatters": {"json": {"format": "%(asctime)s %(messa
     assert "$0.00" not in fmts
     assert "%(levelname)s %(message)s" in fmts
     assert "%(asctime)s %(message)s" in fmts
+
+
+def test_aliased_logging_module_and_formatter(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc.py": """import logging as lg
+
+fmt = lg.Formatter("%(levelname)s %(message)s")
+
+def run(order_id: int) -> None:
+    lg.info("ok", extra={"order_id": order_id})
+"""
+        }
+    )
+    assert len(data["log_formats"]) == 1
+    assert len(data["log_writes"]) == 1
+    assert data["log_writes"][0]["fields"] == [{"name": "order_id", "from": ""}]
+
+
+def test_multidoc_yaml_xml_doctype_and_dedup_log_fields(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": _ORDER_MODEL,
+            "application.yml": (
+                "server:\n  port: 8080\n---\n"
+                "logging:\n  formatters:\n    simple:\n"
+                "      format: '%(levelname)s %(message)s'\n"
+            ),
+            "logback.xml": (
+                '<!DOCTYPE configuration [ <!ENTITY x "y"> ]>\n'
+                "<configuration><encoder><pattern>%d %msg%n</pattern></encoder></configuration>\n"
+            ),
+            "svc.py": """import structlog as sl
+from app.models import Order
+
+slog = sl.get_logger()
+
+def f(order: Order) -> None:
+    b = slog.bind(order_id=1)
+    b.info("evt", order_id=order.status)
+""",
+        }
+    )
+    fmts = {f["format"] for f in data["log_formats"]}
+    assert "%(levelname)s %(message)s" in fmts
+    assert "%d %msg%n" in fmts
+    assert len(data["log_writes"]) == 1
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "order_id", "from": "public.app_order.status"}
+    ]

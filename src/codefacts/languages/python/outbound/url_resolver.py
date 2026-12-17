@@ -14,6 +14,7 @@ from codefacts.languages.python.ast_utils import (
     contains_identifier,
     field_text,
     is_fstring,
+    iter_dict_literal_entries,
     node_text,
     quoted_text,
     unwrap_parens,
@@ -131,6 +132,7 @@ def _append_url_segments(
     states: list[tuple[str, str]],
     additions: list[tuple[str, str]],
     *,
+    # Cap Cartesian branch expansion across concatenated/f-string expressions.
     cap: int = 16,
 ) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
@@ -348,11 +350,34 @@ def _resolve_binary(
         if left_node is None or left_node.type != "string" or right_node is None:
             return []
         template = quoted_text(left_node, src)
+        if right_node.type == "dictionary":
+            resolved_kw = {
+                k: _resolve_template_args(ctx, [v], depth, var_limits, default_name=k)[0]
+                for k, v in iter_dict_literal_entries(right_node, src)
+            }
+            base_out = ""
+
+            def _replace_pct_kw(match: re.Match[str]) -> str:
+                nonlocal base_out
+                key = match.group(1)
+                if key not in resolved_kw:
+                    return match.group(0)
+                arg_base, arg_path = resolved_kw[key]
+                if arg_base and match.start() == 0 and not base_out:
+                    base_out = arg_base
+                return arg_path
+
+            built = re.sub(r"%\(([^)]+)\)[sdfr]", _replace_pct_kw, template).split("?", 1)[0]
+            return (
+                [(base_out, built)]
+                if base_out
+                else [split_url_base_path(built, ctx.file_ctx.config_names)]
+            )
         right_items = (
             list(right_node.named_children) if right_node.type == "tuple" else [right_node]
         )
         right_values = _resolve_template_args(ctx, right_items, depth, var_limits)
-        return _substitute_template(r"%[sd]", template, right_values, ctx.file_ctx.config_names)
+        return _substitute_template(r"%[sdfr]", template, right_values, ctx.file_ctx.config_names)
 
     if operator_text == "+":
         left = _resolve_url(ctx, left_node, depth + 1, var_limits)
@@ -425,6 +450,7 @@ def _resolve_url(
     var_limits: Mapping[str, int] | None = None,
 ) -> list[tuple[str, str]]:
     unwrapped = unwrap_parens(cur)
+    # Bound recursive expression/variable resolution depth.
     if unwrapped is None or depth > 5:
         return []
     src = ctx.file_ctx.src

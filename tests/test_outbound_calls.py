@@ -930,3 +930,173 @@ class Gateway:
     calls = {(c["protocol"], c["base"], c["path"]) for c in data["outbound_calls"]}
     assert ("http", "", "openai/chat.completions.create") in calls
     assert ("grpc", "GRPC_ADDR", "OrderService/GetOrder") in calls
+
+
+def test_aliased_http_imports_and_dict_percent_url(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import requests as req
+from requests import post
+from urllib import request as url_req
+
+API = os.getenv("API", "http://localhost:8000")
+HOST = os.environ["HOST"]
+
+def run() -> None:
+    req.get(f"{API}/a")
+    post(f"{API}/b")
+    url_req.urlopen(f"{API}/c")
+    req.get("%(host)s/v2/items" % {"host": HOST})
+"""
+        }
+    )
+    calls = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("GET", "API", "/a") in calls
+    assert ("POST", "API", "/b") in calls
+    assert ("GET", "API", "/c") in calls
+    assert ("GET", "HOST", "/v2/items") in calls
+
+
+def test_grpc_inline_stub_and_non_grpc_stub_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "grpc_svc.py": """import os
+import grpc
+
+HOST = os.getenv("HOST", "localhost:50051")
+
+def f() -> None:
+    ch = grpc.insecure_channel(HOST)
+    BillingServiceStub(ch).Charge(None)
+    BillingServiceStub(grpc.insecure_channel(HOST)).Refund(None)
+""",
+            "plain_stub.py": """class EmailStub:
+    def send(self) -> None:
+        pass
+
+def g() -> None:
+    s = EmailStub()
+    s.send()
+""",
+        }
+    )
+    calls = [(c["file"], c["protocol"], c["base"], c["path"]) for c in data["outbound_calls"]]
+    assert ("grpc_svc.py", "grpc", "HOST", "BillingService/Charge") in calls
+    assert ("grpc_svc.py", "grpc", "HOST", "BillingService/Refund") in calls
+    assert not any(c[0] == "plain_stub.py" for c in calls)
+
+
+def test_aio_pika_async_base_and_unrelated_publish_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "amqp_svc.py": """import os
+import aio_pika
+
+AMQP_URL = os.getenv("AMQP_URL", "amqp://localhost")
+
+async def send_msg() -> None:
+    conn = await aio_pika.connect_robust(AMQP_URL)
+    await conn.default_exchange.publish(b"msg", routing_key="orders.created")
+""",
+            "bus.py": """import aio_pika
+
+def emit(bus) -> None:
+    bus.publish("evt")
+""",
+        }
+    )
+    calls = [(c["file"], c["protocol"], c["base"], c["path"]) for c in data["outbound_calls"]]
+    assert ("amqp_svc.py", "amqp", "AMQP_URL", "orders.created") in calls
+    assert not any(c[0] == "bus.py" for c in calls)
+
+
+def test_init_httpx_and_grpc_fstring_preserve_base(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+
+class Settings:
+    API_URL = os.getenv("API_URL")
+
+settings = Settings()
+""",
+            "svc.py": """import os
+import grpc
+import httpx
+from cfg import settings
+
+GRPC_HOST = os.getenv("GRPC_HOST")
+
+class Client:
+    def __init__(self) -> None:
+        self.http = httpx.Client(base_url=settings.API_URL)
+        self.stub = OrderServiceStub(grpc.insecure_channel(f"{GRPC_HOST}:50051"))
+
+    def fetch(self) -> None:
+        self.http.get("/v1/items")
+        self.stub.GetOrder(None)
+""",
+        }
+    )
+    calls = {(c["protocol"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "API_URL", "/v1/items") in calls
+    assert ("grpc", "GRPC_HOST", "OrderService/GetOrder") in calls
+
+
+def test_aliased_ctors_sdk_messaging_and_httpx_prefix(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+from requests import Session as ReqSession
+from httpx import Client as HxClient
+from grpc import insecure_channel as mk_ch
+import aiohttp
+import stripe as st
+import redis as rlib
+from kafka import KafkaProducer as KP
+import pika as pk
+
+API = os.getenv("API")
+GRPC = os.getenv("GRPC")
+REDIS_URL = os.getenv("REDIS_URL")
+KAFKA_URL = os.getenv("KAFKA_URL")
+AMQP_URL = os.getenv("AMQP_URL")
+
+class ApiClient:
+    def __init__(self) -> None:
+        self.hc = HxClient(base_url=f"{API}/v2")
+
+    def call(self) -> None:
+        self.hc.get("/orders")
+
+async def run() -> None:
+    s = ReqSession()
+    s.get(f"{API}/a")
+    hc = HxClient(base_url=f"{API}/v1")
+    hc.post("/items")
+    async with aiohttp.ClientSession(API) as ac:
+        await ac.get("/ping")
+    stub = OrderServiceStub(mk_ch(GRPC))
+    stub.GetOrder(None)
+    st.Customer.create(name="x")
+    r = rlib.from_url(REDIS_URL)
+    r.set("k", "v")
+    p = KP(bootstrap_servers=KAFKA_URL)
+    p.send("topic-1", b"1")
+    conn = pk.BlockingConnection(AMQP_URL)
+    ch = conn.channel()
+    ch.basic_publish(exchange="", routing_key="rk", body=b"1")
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "GET", "API", "/a") in calls
+    assert ("http", "POST", "API", "/v1/items") in calls
+    assert ("http", "GET", "API", "/v2/orders") in calls
+    assert ("http", "GET", "API", "/ping") in calls
+    assert ("grpc", "CALL", "GRPC", "OrderService/GetOrder") in calls
+    assert ("http", "CALL", "", "stripe/Customer.create") in calls
+    assert ("redis", "SET", "REDIS_URL", "k") in calls
+    assert ("kafka", "PRODUCE", "KAFKA_URL", "topic-1") in calls
+    assert ("amqp", "PUBLISH", "AMQP_URL", "rk") in calls

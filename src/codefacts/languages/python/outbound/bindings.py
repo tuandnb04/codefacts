@@ -12,12 +12,11 @@ from codefacts.languages.python.ast_utils import (
     field_text,
     iter_params,
     node_text,
-    quoted_text,
+    unwrap_await,
     walk_scope,
 )
 from codefacts.languages.python.client_specs import (
-    match_sdk_ctor,
-    match_sdk_ctor_with_hint,
+    resolve_sdk_ctor_pair,
     sdk_is_subresource,
 )
 from codefacts.languages.python.constants import AMQP_PACKAGES, KAFKA_PACKAGES, REDIS_PACKAGES
@@ -27,7 +26,12 @@ from codefacts.languages.python.indexing.wrappers import (
 )
 from codefacts.languages.python.outbound.context import OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
-from codefacts.languages.python.patterns import is_grpc_channel_ctor, is_http_client_ctor
+from codefacts.languages.python.patterns import (
+    has_grpc_context,
+    is_grpc_channel_ctor,
+    is_http_client_ctor,
+    resolve_imported_module,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +121,12 @@ def _bind_http_or_grpc_ctor(
     grpc_channels: dict[str, str],
 ) -> bool:
     if is_http_client_ctor(callee_name, file_ctx.imap):
-        _, call_kwargs = call_args(call_node)
+        call_pos, call_kwargs = call_args(call_node)
         base_node = call_kwargs.get("base_url")
+        if base_node is None and call_pos:
+            callee_short = callee_name.split(".")[-1]
+            if callee_short in ("ClientSession", "HTTPConnectionPool", "HTTPSConnectionPool"):
+                base_node = call_pos[0]
         base_pair = ("", "")
         if base_node is not None:
             merged_cfg = {**file_ctx.config_objects, **bindings.local_config_objects}
@@ -191,9 +199,14 @@ def _bind_messaging_client(
     bindings: ScopeBindings,
     merged_cfg_objs: dict[str, set[str]],
 ) -> bool:
+    resolved_callee = resolve_imported_module(callee_name, file_ctx.imap)
+    resolved_short = resolved_callee.split(".")[-1]
     for spec in _MESSAGING_BIND_SPECS:
         if file_ctx.imap.has_any_package(spec.packages) and (
-            callee_name in spec.full_ctors or callee_short in spec.short_ctors
+            callee_name in spec.full_ctors
+            or resolved_callee in spec.full_ctors
+            or callee_short in spec.short_ctors
+            or resolved_short in spec.short_ctors
         ):
             kw_node = next((right_kwargs[k] for k in spec.kw_keys if k in right_kwargs), None)
             pos_node = pos_args[0] if pos_args else None
@@ -227,23 +240,9 @@ def _bind_sdk_client(
         bindings.sdk_vars[target_name] = direct_factory
         return
 
-    matched_sdk = match_sdk_ctor(callee_name, file_ctx.active_specs)
-    if matched_sdk is not None:
-        svc_idx = file_ctx.active_specs[matched_sdk].service_arg_idx
-        svc_hint = (
-            quoted_text(pos_args[svc_idx], file_ctx.src)
-            if (
-                svc_idx is not None
-                and svc_idx < len(pos_args)
-                and pos_args[svc_idx].type == "string"
-            )
-            else ""
-        )
-        bindings.sdk_vars[target_name] = (matched_sdk, svc_hint)
-    else:
-        suffix_match = match_sdk_ctor_with_hint(callee_name, file_ctx.active_specs)
-        if suffix_match is not None:
-            bindings.sdk_vars[target_name] = suffix_match
+    sdk_pair = resolve_sdk_ctor_pair(callee_name, pos_args, file_ctx.active_specs, file_ctx.src)
+    if sdk_pair is not None:
+        bindings.sdk_vars[target_name] = sdk_pair
 
     fn_call = right.child_by_field_name("function")
     if fn_call is not None and fn_call.type == "attribute":
@@ -272,16 +271,24 @@ def _bind_assignment_client(
     right = node.child_by_field_name("right")
     if left is None or right is None:
         return
+    right = unwrap_await(right)
+    if right is None:
+        return
     if left.type == "pattern_list" and left.named_children:
         target_name = node_text(left.named_children[0], file_ctx.src)
     else:
         target_name = node_text(left, file_ctx.src)
 
     if right.type == "attribute":
+        obj_text = field_text(right, "object", file_ctx.src)
+        attr_text = field_text(right, "attribute", file_ctx.src)
+        if attr_text in ("channel", "default_exchange") and obj_text in bindings.amqp_vars:
+            bindings.amqp_vars[target_name] = bindings.amqp_vars[obj_text]
+            return
         _bind_sdk_subresource(
             target_name,
-            field_text(right, "object", file_ctx.src),
-            field_text(right, "attribute", file_ctx.src),
+            obj_text,
+            attr_text,
             file_ctx,
             bindings,
         )
@@ -303,7 +310,7 @@ def _bind_assignment_client(
     if _bind_http_or_grpc_ctor(target_name, right, callee_name, file_ctx, bindings, grpc_channels):
         return
 
-    if callee_short.endswith("Stub") and len(callee_short) > 4:
+    if has_grpc_context(file_ctx.imap) and callee_short.endswith("Stub") and len(callee_short) > 4:
         svc = callee_short[:-4]
         base_addr = ""
         if pos_args:
@@ -335,23 +342,35 @@ def _bind_assignment_client(
 def bind_scope_vars(scope_node: Node, fn_name: str, file_ctx: OutboundFileCtx) -> ScopeBindings:
     """Bind outbound client variables and config objects within scope_node."""
     bindings = ScopeBindings()
-    grpc_channels: dict[str, str] = {}
     _bind_param_clients(scope_node, fn_name, file_ctx, bindings)
 
     for node in walk_scope(scope_node):
         if node.type == "as_pattern" and node.named_children:
-            expr_node = node.named_children[0]
+            expr_node = unwrap_await(node.named_children[0])
             target_name = alias_target_name(node.child_by_field_name("alias"), file_ctx.src)
-            if target_name and expr_node.type == "call":
-                _bind_http_or_grpc_ctor(
+            if target_name and expr_node is not None and expr_node.type == "call":
+                callee_name = callee_text(expr_node, file_ctx.src)
+                if not _bind_http_or_grpc_ctor(
                     target_name,
                     expr_node,
-                    callee_text(expr_node, file_ctx.src),
+                    callee_name,
                     file_ctx,
                     bindings,
-                    grpc_channels,
-                )
+                    bindings.grpc_channels,
+                ):
+                    pos_args, kw_args = call_args(expr_node)
+                    merged_cfg_objs = {**file_ctx.config_objects, **bindings.local_config_objects}
+                    _bind_messaging_client(
+                        target_name,
+                        callee_name,
+                        callee_name.split(".")[-1],
+                        pos_args,
+                        kw_args,
+                        file_ctx,
+                        bindings,
+                        merged_cfg_objs,
+                    )
         elif node.type == "assignment":
-            _bind_assignment_client(node, file_ctx, bindings, grpc_channels)
+            _bind_assignment_client(node, file_ctx, bindings, bindings.grpc_channels)
 
     return bindings

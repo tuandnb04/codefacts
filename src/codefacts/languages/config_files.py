@@ -10,7 +10,10 @@ from codefacts.analyzer import AnalyzerContext, FileEntry, FileFacts
 from codefacts.schema import LogFormat
 
 _XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_XML_DOCTYPE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_XML_DOCTYPE_RE = re.compile(
+    r"<!DOCTYPE\b[^[>]*(?:\[[^\]]*\])?\s*>|<!ENTITY\b[^>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _JSON_LAYOUT_RE = re.compile(
     r"<(?:\w+:)?JsonLayout\b[^>]*?(?:/>|>.*?</(?:\w+:)?JsonLayout>)",
     re.DOTALL,
@@ -45,24 +48,25 @@ class ConfigFileAnalyzer:
         if "formatters" not in text:
             return
         try:
-            data = yaml.safe_load(text)
+            docs = list(yaml.safe_load_all(text))
         except yaml.YAMLError:
             return
-        if not isinstance(data, dict):
-            return
-        formatters = data.get("formatters")
-        if not isinstance(formatters, dict) and isinstance(data.get("logging"), dict):
-            formatters = data["logging"].get("formatters")
-        if not isinstance(formatters, dict):
-            return
         lines = text.splitlines()
-        for fmt_cfg in formatters.values():
-            if not isinstance(fmt_cfg, dict):
+        for data in docs:
+            if not isinstance(data, dict):
                 continue
-            fmt = fmt_cfg.get("format")
-            if isinstance(fmt, str) and fmt.strip():
-                line_no = self._find_line(lines, fmt)
-                facts.log_formats.append(LogFormat(file=rel_path, line=line_no, format=fmt))
+            formatters = data.get("formatters")
+            if not isinstance(formatters, dict) and isinstance(data.get("logging"), dict):
+                formatters = data["logging"].get("formatters")
+            if not isinstance(formatters, dict):
+                continue
+            for fmt_cfg in formatters.values():
+                if not isinstance(fmt_cfg, dict):
+                    continue
+                fmt = fmt_cfg.get("format")
+                if isinstance(fmt, str) and fmt.strip():
+                    line_no = self._find_line(lines, fmt, skip_hash_comments=True)
+                    facts.log_formats.append(LogFormat(file=rel_path, line=line_no, format=fmt))
 
     def _extract_xml(self, rel_path: str, text: str, facts: FileFacts) -> None:
         if not any(hint in text for hint in _XML_LOG_HINTS):
@@ -108,9 +112,11 @@ class ConfigFileAnalyzer:
                 )
 
     @staticmethod
-    def _find_line(lines: list[str], needle: str) -> int:
+    def _find_line(lines: list[str], needle: str, *, skip_hash_comments: bool = False) -> int:
         first_line = needle.splitlines()[0].strip() if needle else ""
         for idx, line in enumerate(lines, start=1):
+            if skip_hash_comments and line.lstrip().startswith("#"):
+                continue
             if needle in line or (first_line and first_line in line):
                 return idx
         return 1

@@ -401,3 +401,73 @@ def read_dynamic(keys: list[str], idx: int) -> None:
     assert [c["variable"] for c in data["config_reads"]] == ["STATIC_OK"]
     cfg_unres = [u for u in data["unresolved"] if u["kind"] == "config_read"]
     assert [u["line"] for u in cfg_unres] == [7, 8]
+
+
+def test_aliased_os_mounted_secrets_and_pydantic_classvar_inheritance(
+    extract: ExtractFn,
+) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os as _os
+from typing import ClassVar
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ALIASED_A = _os.getenv("ALIASED_A")
+ALIASED_B = _os.environ["ALIASED_B"]
+SECRET_PATH = "/run/secrets/db_password"
+STATIC_SECRET = open(SECRET_PATH).read()
+
+def load_dyn(name: str) -> str:
+    return open(f"/run/secrets/{name}").read()
+
+class BaseCfg(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_")
+    VERSION: ClassVar[str] = "1"
+
+class ChildCfg(BaseCfg):
+    port: int = 8080
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert "ALIASED_A" in by_var
+    assert by_var["ALIASED_B"]["required"] is True
+    assert "/run/secrets/db_password" in by_var
+    assert "VERSION" not in by_var
+    assert "APP_PORT" in by_var
+    assert any(u["kind"] == "config_read" and u["line"] == 11 for u in data["unresolved"])
+
+
+def test_aliased_config_libs_aliaschoices_and_multiarg_name(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+import decouple as dec
+from decouple import AutoConfig
+import environs as ev
+import dj_database_url as ddu
+from pydantic_settings import BaseSettings as BS
+from pydantic import Field, AliasChoices
+
+ac = AutoConfig()
+T1 = ac("AUTO_VAR")
+T2 = dec.config("DEC_ALIASED")
+e = ev.Env()
+T3 = e.str("EV_ALIASED")
+DB = ddu.config(env="DDU_ALIASED")
+client = HttpClient(os.getenv("URL_1"), os.getenv("URL_2"))
+
+class Cfg(BS):
+    secret: str = Field(validation_alias=AliasChoices("SEC_1", "SEC_2"))
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert "AUTO_VAR" in by_var
+    assert "DEC_ALIASED" in by_var
+    assert "EV_ALIASED" in by_var
+    assert "DDU_ALIASED" in by_var
+    assert by_var["URL_1"]["name"] == "URL_1"
+    assert by_var["URL_2"]["name"] == "URL_2"
+    assert "SEC_1" in by_var
+    assert "SEC_2" in by_var

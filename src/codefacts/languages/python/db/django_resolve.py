@@ -82,7 +82,28 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
+# Cap inherited bindings to avoid exploding on broad base-view mixins.
 _MAX_INHERITED_MODEL_BINDINGS = 20
+_NON_ORM_GUESS_VARS = frozenset(
+    {
+        "cache",
+        "caches",
+        "storage",
+        "default_storage",
+        "session",
+        "cookies",
+        "headers",
+        "form",
+        "serializer",
+        "redis",
+    }
+)
+
+
+def _can_global_guess_django(call: DbCallContext) -> bool:
+    return bool(
+        call.index.get_scoped_django_models(call.rel_path, call.imap)
+    ) or call.imap.has_package("django")
 
 
 def iter_q_calls(node: Node, src: bytes) -> list[tuple[Node, bool]]:
@@ -290,7 +311,12 @@ def _resolve_call_expr(
     pos_args, _ = call_args(expr_node)
     if fn_short == "super":
         cls_name = enclosing_class_name(expr_node, src)
-        return index.orm.django_models_by_file.get((rel_path, cls_name))
+        if (rel_path, cls_name) in index.orm.django_models_by_file:
+            return index.orm.django_models_by_file[(rel_path, cls_name)]
+        if (rel_path, cls_name) in index.orm.queryset_models_by_file:
+            model_key = index.orm.queryset_models_by_file[(rel_path, cls_name)]
+            return index.orm.django_models_by_file.get(model_key)
+        return None
 
     if (
         not for_queryset
@@ -389,7 +415,14 @@ def _resolve_identifier_expr(
                     if resolved is not None:
                         return resolved
     if allow_guess:
-        return index.guess_django_model(var_name, rel_path, imap)
+        return index.guess_django_model(
+            var_name,
+            rel_path,
+            imap,
+            allow_global_fallback=(
+                var_name not in _NON_ORM_GUESS_VARS and _can_global_guess_django(call)
+            ),
+        )
     return None
 
 
@@ -442,7 +475,14 @@ def _resolve_attribute_expr(
                     if resolved is not None:
                         return resolved
     if allow_guess and not for_queryset:
-        return index.guess_django_model(attr, rel_path, imap)
+        return index.guess_django_model(
+            attr,
+            rel_path,
+            imap,
+            allow_global_fallback=(
+                attr not in _NON_ORM_GUESS_VARS and _can_global_guess_django(call)
+            ),
+        )
     return None
 
 
@@ -457,6 +497,7 @@ def resolve_expr_model(
 ) -> DjangoModelInfo | None:
     """Resolve an AST expression to its DjangoModelInfo if statically known."""
     unwrapped = unwrap_parens(expr_node)
+    # Bound recursion depth for chained attribute/variable lookups.
     if unwrapped is None or _depth > 5:
         return None
     if unwrapped.type == "call":
@@ -636,9 +677,14 @@ def _resolve_manager_target(
 def _extract_instance_write(
     root: Node,
     step_names: list[str],
+    step0_pos: list[Node],
     call: DbCallContext,
 ) -> bool:
-    instance_model = resolve_expr_model(root, call)
+    first_step = step_names[0]
+    if first_step == "delete" and step0_pos:
+        instance_model = resolve_expr_model(root, call, allow_guess=False)
+    else:
+        instance_model = resolve_expr_model(root, call)
     if instance_model is None or instance_model.abstract:
         return False
     first_step = step_names[0]
@@ -667,12 +713,16 @@ def resolve_django_target(
         if dj_models:
             return dj_models, False
 
-    if len(steps) == 1 and _extract_instance_write(root, step_names, call):
+    if len(steps) == 1 and _extract_instance_write(root, step_names, steps[0][2], call):
         return [], True
 
     if root.type == "call":
         root_fn_node = root.child_by_field_name("function")
         root_fn = node_text(root_fn_node, src).split(".")[-1]
+        if root_fn == "super":
+            super_model = resolve_expr_model(root, call, allow_guess=False)
+            if super_model is not None:
+                return [super_model], False
         found = _resolve_qs_factory(root_fn_node, root_fn, node, call, 0, resolve_receiver=False)
         if found is not None:
             return [found], False

@@ -50,6 +50,9 @@ def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
             and node_text(left, src) == "__tablename__"
         ):
             return True
+        type_node = expr.child_by_field_name("type")
+        if type_node is not None and "Mapped" in node_text(type_node, src):
+            return True
         if right is not None and right.type == "call":
             fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
@@ -474,15 +477,18 @@ def _extract_sa_foreign_keys(col_pos_args: list[Node], src: bytes) -> list[str]:
 
 def _parse_sa_model_body(
     body: Node, src: bytes
-) -> tuple[str, str, str, dict[str, str], dict[str, str]]:
+) -> tuple[str, str, str, dict[str, str], dict[str, str], bool]:
     explicit_tbl = ""
     explicit_schema = ""
     pk_col = "id"
     rels: dict[str, str] = {}
     fk_cols: dict[str, str] = {}
+    is_abstract = False
     for field_name, right in iter_named_assignments(body, src):
         if field_name == "__tablename__":
             explicit_tbl = quoted_text(right, src)
+        elif field_name == "__abstract__" and node_text(right, src) == "True":
+            is_abstract = True
         elif field_name == "__table_args__":
             explicit_schema = _parse_sa_table_args_schema(right, src)
         elif right.type == "call":
@@ -502,7 +508,7 @@ def _parse_sa_model_body(
                     target = quoted_text(rel_pos_args[0], src).split(".")[-1]
                     if target:
                         rels[field_name] = target
-    return explicit_tbl, explicit_schema, pk_col, rels, fk_cols
+    return explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract
 
 
 def _build_sqlalchemy_models(
@@ -512,15 +518,30 @@ def _build_sqlalchemy_models(
     ctx: AnalyzerContext,
 ) -> None:
     raw_sa_rels: dict[tuple[str, str], dict[str, str]] = {}
-    for (rel_path, cname), (cls_node, src, _bases) in sa_candidates.items():
+    for (rel_path, cname), (cls_node, src, bases) in sa_candidates.items():
         body = cls_node.child_by_field_name("body")
         cols = set(sa_mixin_cols.get((rel_path, cname), ()))
         for base_rel, base_name in index.iter_class_mro(rel_path, cname)[1:]:
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
         if body is not None:
-            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = _parse_sa_model_body(body, src)
+            explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract = (
+                _parse_sa_model_body(body, src)
+            )
         else:
-            explicit_tbl, explicit_schema, pk_col, rels, fk_cols = "", "", "id", {}, {}
+            explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract = (
+                "",
+                "",
+                "id",
+                {},
+                {},
+                False,
+            )
+        if is_abstract or (
+            not explicit_tbl
+            and not cols
+            and any(b in ("DeclarativeBase", "DeclarativeBaseNoMeta") for b in bases)
+        ):
+            continue
         tbl_name = explicit_tbl or camel_to_snake(cname)
         schema = explicit_schema or index.orm.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name

@@ -41,7 +41,11 @@ def _collect_sql_tables(
     raw_tables: list[str] = []
     tables_in_query: list[tuple[str, str]] = []
     alias_to_table: dict[str, str] = {}
+    has_dynamic_table = False
     for tbl in parsed.find_all(sql_exp.Table):
+        if isinstance(tbl.this, sql_exp.Placeholder) or "__param__" in tbl.name:
+            has_dynamic_table = True
+            continue
         if not tbl.name or tbl.name in cte_names:
             continue
         raw = f"{tbl.db}.{tbl.name}" if tbl.db else tbl.name
@@ -53,7 +57,16 @@ def _collect_sql_tables(
             if tbl.alias:
                 alias_to_table[tbl.alias] = t_name
 
-    if not tables_in_query and raw_tables:
+    if has_dynamic_table:
+        unresolved.append(
+            UnresolvedItem(
+                file=file,
+                line=line,
+                kind="db_access",
+                reason="SQL query references a dynamic table name",
+            )
+        )
+    elif not tables_in_query and raw_tables:
         unresolved.append(
             UnresolvedItem(
                 file=file,
@@ -121,6 +134,11 @@ def _is_negated_in_where(node: sql_exp.Expr, where: sql_exp.Where) -> bool:
     return neg_count % 2 == 1
 
 
+def _walk_local_exprs(root: sql_exp.Expr) -> list[sql_exp.Expr]:
+    # Stop at nested subqueries/SELECTs so inner WHERE/JOIN columns stay in their own scope.
+    return list(root.walk(prune=lambda n: isinstance(n, (sql_exp.Subquery, sql_exp.Query))))
+
+
 def _extract_where_clauses(
     parsed: sql_exp.Expr,
     cte_names: set[str],
@@ -131,12 +149,15 @@ def _extract_where_clauses(
 ) -> None:
     for where in parsed.find_all(sql_exp.Where):
         scope_single_tbl = _resolve_where_scope_table(where, cte_names, alias_to_table, single_tbl)
-        for col in where.find_all(sql_exp.Column):
-            if col.name:
+        local_exprs = _walk_local_exprs(where)
+        for col in local_exprs:
+            if isinstance(col, sql_exp.Column) and col.name:
                 target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
                 if target_t in filters_by_table:
                     filters_by_table[target_t].append(col.name)
-        for eq in where.find_all(sql_exp.EQ):
+        for eq in local_exprs:
+            if not isinstance(eq, sql_exp.EQ):
+                continue
             col_exp: sql_exp.Column | None = None
             lit_exp: sql_exp.Literal | sql_exp.Boolean | None = None
             if isinstance(eq.left, sql_exp.Column) and isinstance(
@@ -173,8 +194,8 @@ def _extract_join_clauses(
     for join in parsed.find_all(sql_exp.Join):
         on_expr = join.args.get("on")
         if on_expr is not None:
-            for col in on_expr.find_all(sql_exp.Column):
-                if col.name:
+            for col in _walk_local_exprs(on_expr):
+                if isinstance(col, sql_exp.Column) and col.name:
                     target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
                     if target_t in joins_by_table:
                         joins_by_table[target_t].append(col.name)
@@ -199,17 +220,17 @@ def _extract_join_clauses(
 def _collect_write_tables(
     parsed: sql_exp.Expr, cte_names: set[str], ctx: AnalyzerContext
 ) -> set[str]:
-    if not isinstance(parsed, (sql_exp.Insert, sql_exp.Update, sql_exp.Delete, sql_exp.Merge)):
-        return set()
-    target = parsed.this
-    if isinstance(target, sql_exp.Schema):
-        target = target.this
-    if isinstance(target, sql_exp.Table) and target.name and target.name not in cte_names:
-        raw = f"{target.db}.{target.name}" if target.db else target.name
-        resolved = ctx.resolve_table(raw)
-        if resolved:
-            return {resolved}
-    return set()
+    write_tables: set[str] = set()
+    for stmt in parsed.find_all(sql_exp.Insert, sql_exp.Update, sql_exp.Delete, sql_exp.Merge):
+        target = stmt.this
+        if isinstance(target, sql_exp.Schema):
+            target = target.this
+        if isinstance(target, sql_exp.Table) and target.name and target.name not in cte_names:
+            raw = f"{target.db}.{target.name}" if target.db else target.name
+            resolved = ctx.resolve_table(raw)
+            if resolved:
+                write_tables.add(resolved)
+    return write_tables
 
 
 def extract_sql_facts(
@@ -238,25 +259,22 @@ def extract_sql_facts(
     )
     if not tables_in_query:
         return accesses, unresolved
-    write_tables = _collect_write_tables(parsed, cte_names, ctx) if is_write_stmt else set()
+    write_tables = _collect_write_tables(parsed, cte_names, ctx)
 
-    single_tbl = tables_in_query[0][1] if len(tables_in_query) == 1 else ""
-    filters_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    joins_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    conds_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
+    unique_tables = list(dict.fromkeys(t for _, t in tables_in_query))
+    single_tbl = unique_tables[0] if len(unique_tables) == 1 else ""
+    filters_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
+    joins_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
+    conds_by_table: dict[str, list[str]] = {t: [] for t in unique_tables}
 
     _extract_where_clauses(
         parsed, cte_names, alias_to_table, single_tbl, filters_by_table, conds_by_table
     )
     _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, joins_by_table)
 
-    seen_tbls: set[str] = set()
-    for _, t_name in tables_in_query:
-        if t_name in seen_tbls:
-            continue
-        seen_tbls.add(t_name)
+    for t_name in unique_tables:
         table_op = (
-            "write" if (is_write_stmt and (not write_tables or t_name in write_tables)) else "read"
+            "write" if (t_name in write_tables or (is_write_stmt and not write_tables)) else "read"
         )
         accesses.append(
             DbAccess(

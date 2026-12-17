@@ -11,11 +11,11 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
+    describe_dynamic_expr,
     enclosing_function,
     eval_string_expr,
+    extract_literal_default,
     field_text,
-    iter_assignments,
-    iter_dict_literal_entries,
     node_text,
     quoted_text,
     unwrap_assignment,
@@ -23,35 +23,26 @@ from codefacts.languages.python.ast_utils import (
 )
 from codefacts.languages.python.constants import (
     DJANGO_ENVIRON_URL_METHODS,
-    DJANGO_URL_CONFIG_FUNCS,
     ENVIRONS_METHODS,
 )
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import EnvWrapperSpec
 from codefacts.languages.python.patterns import (
     collect_config_clients,
+    django_url_config_var,
+    extract_pydantic_env_prefix,
+    is_dynamic_mounted_config_open,
     is_mounted_config_open,
     is_os_env_call,
     is_os_environ,
+    is_pydantic_base_settings,
+    resolve_imported_module,
 )
 from codefacts.schema import ConfigRead, UnresolvedItem
 
-
-def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str]) -> str:
-    if node is None:
-        return ""
-    static_val = eval_string_expr(node, src, consts)
-    if static_val is not None:
-        return static_val
-    if node.type in ("integer", "float", "true", "false", "none"):
-        return node_text(node, src)
-    if (
-        node.type == "unary_operator"
-        and node.named_children
-        and node.named_children[0].type in ("integer", "float")
-    ):
-        return node_text(node, src)
-    return ""
+_SCALAR_CONFIG_COERCIONS = frozenset(
+    {"Path", "Decimal", "UUID", "URL", "Secret", "CommaSeparatedStrings", "PositiveInt"}
+)
 
 
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
@@ -85,8 +76,20 @@ def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = No
                         return f"{node_text(dict_left, src)}.{key_text}"
             if key_text:
                 return key_text
+        if parent.type == "argument_list":
+            arg_calls = sum(
+                1 for ch in parent.named_children if ch.type in ("call", "subscript")
+            )
+            if arg_calls >= 2:
+                break
+            gp = parent.parent
+            if gp is not None and gp.type == "call":
+                fn_short = callee_text(gp, src).split(".")[-1]
+                if fn_short and fn_short[0].isupper() and fn_short not in _SCALAR_CONFIG_COERCIONS:
+                    break
+            cur = parent
+            continue
         if parent.type in (
-            "argument_list",
             "call",
             "attribute",
             "parenthesized_expression",
@@ -152,111 +155,100 @@ def _if_body_reads_var(
     return False
 
 
-def _extract_model_config_env_prefix(
-    rhs: Node | None, src: bytes, consts: Mapping[str, str]
-) -> str | None:
-    if rhs is None:
-        return None
-    if rhs.type == "call":
-        _, mc_kwargs = call_args(rhs)
-        if "env_prefix" in mc_kwargs:
-            return eval_string_expr(mc_kwargs["env_prefix"], src, consts)
-    elif rhs.type == "dictionary":
-        for k, v in iter_dict_literal_entries(rhs, src):
-            if k == "env_prefix":
-                return eval_string_expr(v, src, consts)
-    return None
-
-
-def _extract_pydantic_env_prefix(body: Node, src: bytes, consts: Mapping[str, str]) -> str:
-    for stmt in body.named_children:
-        if stmt.type == "class_definition" and field_text(stmt, "name", src) == "Config":
-            config_body = stmt.child_by_field_name("body")
-            if config_body is None:
-                continue
-            for config_expr in iter_assignments(config_body):
-                if field_text(config_expr, "left", src) == "env_prefix":
-                    val = eval_string_expr(config_expr.child_by_field_name("right"), src, consts)
-                    return val if val is not None else ""
-        else:
-            expr = unwrap_assignment(stmt)
-            if expr is not None and field_text(expr, "left", src) == "model_config":
-                val = _extract_model_config_env_prefix(
-                    expr.child_by_field_name("right"), src, consts
-                )
-                if val is not None:
-                    return val
-    return ""
-
-
 def _parse_pydantic_field(
     stmt: Node,
     env_prefix: str,
     rel_path: str,
     src: bytes,
     consts: Mapping[str, str],
-) -> ConfigRead | None:
+) -> list[ConfigRead]:
     expr = unwrap_assignment(stmt)
     if expr is None:
-        return None
+        return []
     left = expr.child_by_field_name("left")
     if left is None or left.type != "identifier":
-        return None
+        return []
+    type_node = expr.child_by_field_name("type")
+    if type_node is not None and "ClassVar" in node_text(type_node, src):
+        return []
     field_name = node_text(left, src)
     if field_name == "model_config" or field_name.startswith("_"):
-        return None
+        return []
 
     right = expr.child_by_field_name("right")
     var_name = f"{env_prefix}{field_name.upper()}"
     if right is None:
-        return ConfigRead(
-            file=rel_path,
-            line=stmt.start_point[0] + 1,
-            name=field_name,
-            variable=var_name,
-            required=True,
-            default="",
-        )
+        return [
+            ConfigRead(
+                file=rel_path,
+                line=stmt.start_point[0] + 1,
+                name=field_name,
+                variable=var_name,
+                required=True,
+                default="",
+            )
+        ]
 
     is_field_call = right.type == "call" and callee_text(right, src).split(".")[-1] == "Field"
     if not is_field_call:
-        return ConfigRead(
-            file=rel_path,
-            line=stmt.start_point[0] + 1,
-            name=field_name,
-            variable=var_name,
-            required=False,
-            default=_extract_default_str(right, src, consts),
-        )
+        return [
+            ConfigRead(
+                file=rel_path,
+                line=stmt.start_point[0] + 1,
+                name=field_name,
+                variable=var_name,
+                required=False,
+                default=extract_literal_default(right, src, consts),
+            )
+        ]
 
     field_pos_args, field_kwargs = call_args(right)
+    var_names: list[str] = []
     for alias_key in ("env", "validation_alias", "alias"):
-        if alias_key in field_kwargs:
-            alias_val = eval_string_expr(field_kwargs[alias_key], src, consts)
-            if alias_val:
-                var_name = alias_val
+        if alias_key not in field_kwargs:
+            continue
+        alias_node = field_kwargs[alias_key]
+        alias_val = eval_string_expr(alias_node, src, consts)
+        if alias_val:
+            var_names = [alias_val]
+            break
+        if (
+            alias_node.type == "call"
+            and callee_text(alias_node, src).split(".")[-1] == "AliasChoices"
+        ):
+            choice_pos, _ = call_args(alias_node)
+            choices = [
+                v for a in choice_pos if (v := eval_string_expr(a, src, consts))
+            ]
+            if choices:
+                var_names = choices
                 break
+    if not var_names:
+        var_names = [var_name]
 
     default_val = ""
     if "default" in field_kwargs:
-        default_val = _extract_default_str(field_kwargs["default"], src, consts)
+        default_val = extract_literal_default(field_kwargs["default"], src, consts)
         required = False
     elif "default_factory" in field_kwargs:
         required = False
     elif field_pos_args and node_text(field_pos_args[0], src) != "...":
-        default_val = _extract_default_str(field_pos_args[0], src, consts)
+        default_val = extract_literal_default(field_pos_args[0], src, consts)
         required = False
     else:
         required = True
 
-    return ConfigRead(
-        file=rel_path,
-        line=stmt.start_point[0] + 1,
-        name=field_name,
-        variable=var_name,
-        required=required,
-        default=default_val,
-    )
+    return [
+        ConfigRead(
+            file=rel_path,
+            line=stmt.start_point[0] + 1,
+            name=field_name,
+            variable=v,
+            required=required,
+            default=default_val,
+        )
+        for v in var_names
+    ]
 
 
 @dataclass(slots=True)
@@ -278,18 +270,25 @@ def _handle_pydantic_class(node: Node, state: _ConfigCtx) -> None:
         state.rel_path, set()
     )
     cls_name = field_text(node, "name", state.src)
-    is_settings = cls_name in indexed_settings or "BaseSettings" in field_text(
-        node, "superclasses", state.src
+    is_settings = cls_name in indexed_settings or is_pydantic_base_settings(
+        (), field_text(node, "superclasses", state.src), state.imap
     )
     if not is_settings:
         return
     body = node.child_by_field_name("body")
     if body is None:
         return
-    env_prefix = _extract_pydantic_env_prefix(body, state.src, state.consts)
+    env_prefix = extract_pydantic_env_prefix(body, state.src, state.consts)
+    if not env_prefix:
+        for base_key in state.index.iter_class_mro(state.rel_path, cls_name)[1:]:
+            inherited_prefix = state.index.config.pydantic_env_prefixes_by_file.get(base_key, "")
+            if inherited_prefix:
+                env_prefix = inherited_prefix
+                break
     for stmt in body.named_children:
-        parsed = _parse_pydantic_field(stmt, env_prefix, state.rel_path, state.src, state.consts)
-        if parsed is not None:
+        for parsed in _parse_pydantic_field(
+            stmt, env_prefix, state.rel_path, state.src, state.consts
+        ):
             state.out.append(parsed)
             state.local_config_names.add(parsed.name)
 
@@ -326,7 +325,7 @@ def _record_env(
     default_required: bool,
 ) -> None:
     default = (
-        _extract_default_str(default_node, state.src, state.consts)
+        extract_literal_default(default_node, state.src, state.consts)
         if default_node is not None
         else ""
     )
@@ -345,14 +344,7 @@ def _record_unresolved_config(
 ) -> None:
     if var_node is None or _in_env_wrapper(node, state):
         return
-    if var_node.type == "identifier":
-        reason = f"Dynamic config key from variable '{node_text(var_node, state.src)}'"
-    elif var_node.type == "attribute":
-        reason = f"Dynamic config key from attribute '{node_text(var_node, state.src)}'"
-    elif var_node.type == "call":
-        reason = f"Dynamic config key returned by '{callee_text(var_node, state.src)}(...)'"
-    else:
-        reason = "Dynamic config key expression"
+    reason = describe_dynamic_expr(var_node, state.src, subject="Dynamic config key")
     state.unresolved.append(
         UnresolvedItem(file=state.rel_path, line=line, kind="config_read", reason=reason)
     )
@@ -472,7 +464,8 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
     is_os_getenv = is_os_env_call(func_node, func_text, state.imap, state.src)
     is_environs_call = func_text in state.environs_vars
     is_config_callable = func_text in state.starlette_vars or (
-        func_text == "decouple.config" and state.imap.has_package("decouple")
+        resolve_imported_module(func_text, state.imap) == "decouple.config"
+        and state.imap.has_package("decouple")
     )
     if is_os_getenv or is_config_callable or is_environs_call:
         var_node: Node | None
@@ -500,8 +493,9 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
     if _handle_env_wrapper_call(node, line, func_text, pos_args, kw_args, state):
         return
 
-    if func_text in DJANGO_URL_CONFIG_FUNCS:
-        var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
+    dj_url_var = django_url_config_var(func_text, state.imap)
+    if dj_url_var is not None:
+        var = dj_url_var
         if "env" in kw_args:
             env_var = eval_string_expr(kw_args["env"], state.src, state.consts)
             if env_var:
@@ -513,10 +507,18 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
         if _handle_environs_attr_call(node, line, func_node, pos_args, kw_args, state):
             return
 
-    mounted_path = is_mounted_config_open(node, func_text, state.imap, state.src)
+    mounted_path = is_mounted_config_open(
+        node, func_text, state.imap, state.src, consts=state.consts
+    )
     if mounted_path is not None:
         name = _assigned_name(node, state.src, state.consts) or mounted_path.rsplit("/", 1)[-1]
         _record(state, line, name, mounted_path, required=True)
+        return
+    dyn_mounted = is_dynamic_mounted_config_open(
+        node, func_text, state.imap, state.src, consts=state.consts
+    )
+    if dyn_mounted is not None:
+        _record_unresolved_config(state, node, line, dyn_mounted)
 
 
 def extract_config_reads(

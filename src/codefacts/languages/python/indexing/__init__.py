@@ -2,6 +2,7 @@
 
 from collections import ChainMap
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tree_sitter import Node, Tree
@@ -31,7 +32,6 @@ from codefacts.languages.python.ast_utils import (
 )
 from codefacts.languages.python.constants import (
     DJANGO_ENVIRON_URL_METHODS,
-    DJANGO_URL_CONFIG_FUNCS,
     ENVIRONS_METHODS,
     LOGGER_FACTORY_NAMES,
 )
@@ -53,10 +53,13 @@ from codefacts.languages.python.indexing.wrappers import (
 )
 from codefacts.languages.python.patterns import (
     collect_config_clients,
+    django_url_config_var,
+    extract_pydantic_env_prefix,
     is_http_client_ctor,
     is_mounted_config_open,
     is_os_env_call,
     is_os_environ,
+    is_pydantic_base_settings,
     is_starlette_or_decouple_ctor,
 )
 
@@ -88,7 +91,7 @@ def _expr_reads_config(
             fn_node = sub.child_by_field_name("function")
             if is_os_env_call(fn_node, callee, imap, src):
                 return True
-            if callee in DJANGO_URL_CONFIG_FUNCS:
+            if django_url_config_var(callee, imap) is not None:
                 return True
             if is_starlette_or_decouple_ctor(callee, imap, include_callable=True):
                 return True
@@ -332,13 +335,24 @@ def _record_config_var(rel_path: str, var_name: str, index: RepoIndex) -> None:
         index.config.django_settings_vars.add(var_name)
 
 
+@dataclass(slots=True)
+class _Pass1State:
+    raw_classes: list[tuple[str, Node, bytes, list[str]]] = field(default_factory=list)
+    raw_class_bases: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    pydantic_classes: dict[str, set[str]] = field(default_factory=dict)
+    enum_classes: dict[str, set[str]] = field(default_factory=dict)
+    raw_class_strings: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    sa_mixin_cols: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    raw_var_instantiations: list[tuple[str, str, str]] = field(default_factory=list)
+
+
 def _index_module_assignments(
     rel_path: str,
     tree: Tree,
     src: bytes,
     index: RepoIndex,
     ctx: AnalyzerContext,
-    raw_var_instantiations: list[tuple[str, str, str]],
+    state: _Pass1State,
     starlette_vars: Collection[str],
     environs_vars: Collection[str],
 ) -> None:
@@ -377,7 +391,7 @@ def _index_module_assignments(
             if callee_short in LOGGER_FACTORY_NAMES:
                 index.logs.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short and callee_short[0].isupper():
-                raw_var_instantiations.append((rel_path, var_name, callee_name))
+                state.raw_var_instantiations.append((rel_path, var_name, callee_name))
 
         if _expr_creates_http_client(right, src, imports):
             index.outbound.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
@@ -390,12 +404,7 @@ def _index_class_definitions(
     rel_path: str,
     tree: Tree,
     src: bytes,
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
-    raw_class_bases: dict[tuple[str, str], list[str]],
-    pydantic_classes: dict[str, set[str]],
-    enum_classes: dict[str, set[str]],
-    raw_class_strings: dict[tuple[str, str, str], str],
-    sa_mixin_cols: dict[tuple[str, str], set[str]],
+    state: _Pass1State,
     index: RepoIndex,
     starlette_vars: Collection[str],
     environs_vars: Collection[str],
@@ -409,22 +418,23 @@ def _index_class_definitions(
         class_name = field_text(node, "name", src)
         index.defined_classes_by_file.setdefault(rel_path, set()).add(class_name)
         bases = extract_bases(node, src)
-        raw_classes.append((rel_path, node, src, bases))
-        raw_class_bases[(rel_path, class_name)] = bases
+        state.raw_classes.append((rel_path, node, src, bases))
+        state.raw_class_bases[(rel_path, class_name)] = bases
 
         if has_logging_pkg and any(
             base == "Formatter" or base.endswith("Formatter") for base in bases
         ):
             index.logs.formatter_classes_by_file.setdefault(rel_path, set()).add(class_name)
         if any(base in PYDANTIC_BASES for base in bases):
-            pydantic_classes.setdefault(rel_path, set()).add(class_name)
+            state.pydantic_classes.setdefault(rel_path, set()).add(class_name)
         if any(base in _ENUM_BASES or base.endswith("Enum") for base in bases):
-            enum_classes.setdefault(rel_path, set()).add(class_name)
+            state.enum_classes.setdefault(rel_path, set()).add(class_name)
 
-        is_base_settings = "BaseSettings" in bases or "BaseSettings" in field_text(
-            node, "superclasses", src
+        is_base_settings = is_pydantic_base_settings(
+            bases, field_text(node, "superclasses", src), imap
         )
         if is_base_settings:
+            state.pydantic_classes.setdefault(rel_path, set()).add(class_name)
             index.config.pydantic_settings_classes_by_file.setdefault(rel_path, set()).add(
                 class_name
             )
@@ -432,7 +442,7 @@ def _index_class_definitions(
         body = node.child_by_field_name("body")
         if body is None:
             continue
-        cols = sa_mixin_cols.setdefault((rel_path, class_name), set())
+        cols = state.sa_mixin_cols.setdefault((rel_path, class_name), set())
         for class_stmt in walk_scope(body):
             if class_stmt.type != "assignment":
                 continue
@@ -442,13 +452,34 @@ def _index_class_definitions(
                 continue
             attr_name = node_text(attr_left, src)
             attr_rhs_text = node_text(attr_right, src) if attr_right is not None else ""
-            if attr_right is not None and attr_right.type == "call":
-                fn_short = callee_text(attr_right, src).split(".")[-1]
-                if fn_short in ("Column", "mapped_column"):
-                    cols.add(attr_name)
+            type_node = class_stmt.child_by_field_name("type")
+            type_text = node_text(type_node, src) if type_node is not None else ""
+            is_class_var = "ClassVar" in type_text
+            fn_short = (
+                callee_text(attr_right, src).split(".")[-1]
+                if (attr_right is not None and attr_right.type == "call")
+                else ""
+            )
+            if fn_short in ("Column", "mapped_column"):
+                col_pos, _ = call_args(attr_right) if attr_right is not None else ([], {})
+                col_name = (
+                    quoted_text(col_pos[0], src)
+                    if (col_pos and col_pos[0].type == "string" and not is_fstring(col_pos[0]))
+                    else attr_name
+                )
+                cols.add(col_name)
+            elif "Mapped" in type_text and not is_class_var and fn_short != "relationship":
+                cols.add(attr_name)
             elif attr_right is not None and attr_right.type == "string":
-                raw_class_strings[(rel_path, class_name, attr_name)] = strip_quotes(attr_rhs_text)
-            if is_base_settings and attr_name != "model_config" and not attr_name.startswith("_"):
+                state.raw_class_strings[(rel_path, class_name, attr_name)] = strip_quotes(
+                    attr_rhs_text
+                )
+            if (
+                is_base_settings
+                and attr_name != "model_config"
+                and not attr_name.startswith("_")
+                and not is_class_var
+            ):
                 index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
@@ -557,13 +588,7 @@ def build_repo_index(
     # -> class MRO & ORM models -> wrappers/factories that depend on resolved models.
     index = RepoIndex()
     app_dirs = _collect_django_app_dirs(files)
-    raw_classes: list[tuple[str, Node, bytes, list[str]]] = []
-    raw_class_bases: dict[tuple[str, str], list[str]] = {}
-    pydantic_classes: dict[str, set[str]] = {}
-    enum_classes: dict[str, set[str]] = {}
-    raw_class_strings: dict[tuple[str, str, str], str] = {}
-    sa_mixin_cols: dict[tuple[str, str], set[str]] = {}
-    raw_var_instantiations: list[tuple[str, str, str]] = []
+    state = _Pass1State()
 
     best_sa_schema: tuple[int, str] | None = None
     for rel_path, _abs_path, _ in files:
@@ -596,7 +621,7 @@ def build_repo_index(
             src,
             index,
             ctx,
-            raw_var_instantiations,
+            state,
             starlette_vars,
             environs_vars,
         )
@@ -604,12 +629,7 @@ def build_repo_index(
             rel_path,
             tree,
             src,
-            raw_classes,
-            raw_class_bases,
-            pydantic_classes,
-            enum_classes,
-            raw_class_strings,
-            sa_mixin_cols,
+            state,
             index,
             starlette_vars,
             environs_vars,
@@ -625,15 +645,28 @@ def build_repo_index(
                 if str_val is not None:
                     index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
-    _resolve_class_bases(raw_class_bases, index)
-    _propagate_class_hierarchies(pydantic_classes, enum_classes, index)
-    for (rel_path, class_name, attr_name), val in raw_class_strings.items():
-        if class_name in enum_classes.get(rel_path, ()) or (
+    _resolve_class_bases(state.raw_class_bases, index)
+    _propagate_class_hierarchies(state.pydantic_classes, state.enum_classes, index)
+    for rel_path, cls_node, src, _bases in state.raw_classes:
+        class_name = field_text(cls_node, "name", src)
+        if class_name not in index.config.pydantic_settings_classes_by_file.get(rel_path, ()):
+            continue
+        body = cls_node.child_by_field_name("body")
+        if body is None:
+            continue
+        consts = index.resolve_consts_for_file(rel_path, index.imports_by_file[rel_path])
+        env_prefix = extract_pydantic_env_prefix(body, src, consts)
+        if env_prefix:
+            index.config.pydantic_env_prefixes_by_file[(rel_path, class_name)] = env_prefix
+    for (rel_path, class_name, attr_name), val in state.raw_class_strings.items():
+        if class_name in state.enum_classes.get(rel_path, ()) or (
             attr_name.isupper() and not attr_name.startswith("_")
         ):
             index.enum_values_by_file[(rel_path, class_name, attr_name)] = val
-    _bind_module_config_instances(raw_var_instantiations, index)
-    index_orm_models(raw_classes, app_dirs, sa_mixin_cols, pydantic_classes, index, ctx)
+    _bind_module_config_instances(state.raw_var_instantiations, index)
+    index_orm_models(
+        state.raw_classes, app_dirs, state.sa_mixin_cols, state.pydantic_classes, index, ctx
+    )
     index_functions(trees, index)
     _index_call_assignments(
         trees,
@@ -641,8 +674,8 @@ def build_repo_index(
         index.logs.logger_factories_by_file,
         lambda rel, var: index.logs.logger_vars_by_file.setdefault(rel, set()).add(var),
     )
-    index_class_attributes(raw_classes, index)
-    index_http_wrappers(raw_classes, trees, index)
+    index_class_attributes(state.raw_classes, index)
+    index_http_wrappers(state.raw_classes, trees, index)
     index_fn_param_sdks(trees, index)
     _index_call_assignments(
         trees,

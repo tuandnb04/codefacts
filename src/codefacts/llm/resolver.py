@@ -14,6 +14,7 @@ from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, Unre
 from codefacts.ts_utils import ident_tokens
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
+# Limit per-prompt schema context to stay well within the 2.3M repo token budget.
 MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -321,7 +322,9 @@ def _valid_conditions(raw: object, known_cols: set[str]) -> list[str]:
         if not cond:
             continue
         m = _COND_COL_RE.match(cond)
-        if m and known_cols and m.group(1) not in known_cols:
+        if not m or not cond.split("=", 1)[1].strip():
+            continue
+        if known_cols and m.group(1) not in known_cols:
             continue
         out.append(cond)
     return out

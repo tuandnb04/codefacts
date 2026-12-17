@@ -66,30 +66,34 @@ def _score_fact_kinds(
     for out_key, data_key in _FACT_SPECS:
         preds: list[dict[str, Any]] = facts_data.get(data_key, [])
         golds: list[dict[str, Any]] = truth_data.get(data_key, [])
-        # 1-to-1 greedy match so duplicate predictions cannot count the same gold fact twice
+        # Build all valid (pred, gold) pairs and match globally by best score/closest line
+        # so greedy matching is independent of input array ordering.
+        matched_p: set[int] = set()
         matched_g: set[int] = set()
+        candidates: list[tuple[tuple[int, int, int, int], int, int]] = []
+        for p_idx, p in enumerate(preds):
+            p_line = int(p.get("line", 0))
+            pred_cols = set(p.get("filter_columns", [])) if out_key == "db_accesses" else set()
+            for g_idx, g in enumerate(golds):
+                if not _match_fact(out_key, p, g):
+                    continue
+                line_dist = abs(p_line - int(g.get("line", 0)))
+                overlap = (
+                    len(pred_cols & set(g.get("filter_columns", [])))
+                    if out_key == "db_accesses"
+                    else 0
+                )
+                candidates.append(((-overlap, line_dist, p_idx, g_idx), p_idx, g_idx))
+        candidates.sort(key=lambda item: item[0])
         tp = 0
-        for p in preds:
+        for _, p_idx, g_idx in candidates:
+            if p_idx in matched_p or g_idx in matched_g:
+                continue
+            matched_p.add(p_idx)
+            matched_g.add(g_idx)
             if out_key == "db_accesses":
-                pred_cols = set(p.get("filter_columns", []))
-                best_idx = -1
-                best_overlap = -1
-                for idx, g in enumerate(golds):
-                    if idx not in matched_g and _match_fact(out_key, p, g):
-                        overlap = len(pred_cols & set(g.get("filter_columns", [])))
-                        if overlap > best_overlap:
-                            best_overlap = overlap
-                            best_idx = idx
-                if best_idx >= 0:
-                    matched_g.add(best_idx)
-                    matched_db_pairs.append((p, golds[best_idx]))
-                    tp += 1
-            else:
-                for idx, g in enumerate(golds):
-                    if idx not in matched_g and _match_fact(out_key, p, g):
-                        matched_g.add(idx)
-                        tp += 1
-                        break
+                matched_db_pairs.append((preds[p_idx], golds[g_idx]))
+            tp += 1
         matched_golds_by_kind[out_key] = matched_g
         prec = tp / len(preds) if preds else (1.0 if not golds else 0.0)
         rec = tp / len(golds) if golds else 1.0

@@ -5,6 +5,54 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Self, cast
 
 
+def _as_dict(data: object, label: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise TypeError(f"{label} must be a mapping")
+    return cast(dict[str, Any], data)
+
+
+def _req_str(data: dict[str, Any], key: str) -> str:
+    val = data[key]
+    if not isinstance(val, str):
+        raise TypeError(f"{key} must be a string")
+    return val
+
+
+def _req_int(data: dict[str, Any], key: str) -> int:
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{key} must be an int")
+    return val
+
+
+def _req_bool(data: dict[str, Any], key: str) -> bool:
+    val = data[key]
+    if not isinstance(val, bool):
+        raise TypeError(f"{key} must be a boolean")
+    return val
+
+
+def _opt_str(data: dict[str, Any], key: str, default: str = "") -> str:
+    val = data.get(key, default)
+    if not isinstance(val, str):
+        raise TypeError(f"{key} must be a string")
+    return val
+
+
+def _opt_str_list(data: dict[str, Any], key: str) -> list[str]:
+    val = data.get(key, [])
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise TypeError(f"{key} must be a list of strings")
+    return list(val)
+
+
+def _req_list(data: dict[str, Any], key: str) -> list[Any]:
+    val = data.get(key, [])
+    if not isinstance(val, list):
+        raise TypeError(f"{key} must be a list")
+    return val
+
+
 @dataclass(slots=True)
 class DbAccess:
     file: str
@@ -24,16 +72,17 @@ class DbAccess:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "DbAccess")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            function=data["function"],
-            op=data["op"],
-            table=data["table"],
-            filter_columns=list(data.get("filter_columns", [])),
-            join_columns=list(data.get("join_columns", [])),
-            conditions=list(data.get("conditions", [])),
-            found_by=data.get("found_by", "rule"),
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            function=_req_str(raw, "function"),
+            op=_req_str(raw, "op"),
+            table=_req_str(raw, "table"),
+            filter_columns=_opt_str_list(raw, "filter_columns"),
+            join_columns=_opt_str_list(raw, "join_columns"),
+            conditions=_opt_str_list(raw, "conditions"),
+            found_by=_opt_str(raw, "found_by", "rule"),
         )
 
 
@@ -48,9 +97,13 @@ class LogField:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "LogField")
+        from_val = raw.get("from", raw.get("from_", ""))
+        if not isinstance(from_val, str):
+            raise TypeError("from must be a string")
         return cls(
-            name=data["name"],
-            from_=data.get("from", data.get("from_", "")),
+            name=_req_str(raw, "name"),
+            from_=from_val,
         )
 
 
@@ -73,12 +126,13 @@ class LogWrite:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "LogWrite")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            function=data["function"],
-            fields=[LogField.from_dict(f) for f in data.get("fields", [])],
-            found_by=data.get("found_by", "rule"),
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            function=_req_str(raw, "function"),
+            fields=[LogField.from_dict(f) for f in _req_list(raw, "fields")],
+            found_by=_opt_str(raw, "found_by", "rule"),
         )
 
 
@@ -90,10 +144,11 @@ class LogFormat:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "LogFormat")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            format=data["format"],
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            format=_req_str(raw, "format"),
         )
 
 
@@ -109,14 +164,15 @@ class ConfigRead:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "ConfigRead")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            name=data["name"],
-            variable=data["variable"],
-            required=data["required"],
-            default=data.get("default", ""),
-            found_by=data.get("found_by", "rule"),
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            name=_req_str(raw, "name"),
+            variable=_req_str(raw, "variable"),
+            required=_req_bool(raw, "required"),
+            default=_opt_str(raw, "default", ""),
+            found_by=_opt_str(raw, "found_by", "rule"),
         )
 
 
@@ -133,15 +189,16 @@ class OutboundCall:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "OutboundCall")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            function=data["function"],
-            protocol=data["protocol"],
-            method=data["method"],
-            base=data["base"],
-            path=data["path"],
-            found_by=data.get("found_by", "rule"),
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            function=_req_str(raw, "function"),
+            protocol=_req_str(raw, "protocol"),
+            method=_req_str(raw, "method"),
+            base=_req_str(raw, "base"),
+            path=_req_str(raw, "path"),
+            found_by=_opt_str(raw, "found_by", "rule"),
         )
 
 
@@ -154,11 +211,12 @@ class UnresolvedItem:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
+        raw = _as_dict(data, "UnresolvedItem")
         return cls(
-            file=data["file"],
-            line=data["line"],
-            kind=data["kind"],
-            reason=data["reason"],
+            file=_req_str(raw, "file"),
+            line=_req_int(raw, "line"),
+            kind=_req_str(raw, "kind"),
+            reason=_req_str(raw, "reason"),
         )
 
 
@@ -211,12 +269,12 @@ class CodeFactsReport:
             analyzer_version=analyzer_version,
             complete=complete,
             files=files,
-            db_accesses=[DbAccess.from_dict(x) for x in raw.get("db_accesses", [])],
-            log_writes=[LogWrite.from_dict(x) for x in raw.get("log_writes", [])],
-            log_formats=[LogFormat.from_dict(x) for x in raw.get("log_formats", [])],
-            config_reads=[ConfigRead.from_dict(x) for x in raw.get("config_reads", [])],
-            outbound_calls=[OutboundCall.from_dict(x) for x in raw.get("outbound_calls", [])],
-            unresolved=[UnresolvedItem.from_dict(x) for x in raw.get("unresolved", [])],
+            db_accesses=[DbAccess.from_dict(x) for x in _req_list(raw, "db_accesses")],
+            log_writes=[LogWrite.from_dict(x) for x in _req_list(raw, "log_writes")],
+            log_formats=[LogFormat.from_dict(x) for x in _req_list(raw, "log_formats")],
+            config_reads=[ConfigRead.from_dict(x) for x in _req_list(raw, "config_reads")],
+            outbound_calls=[OutboundCall.from_dict(x) for x in _req_list(raw, "outbound_calls")],
+            unresolved=[UnresolvedItem.from_dict(x) for x in _req_list(raw, "unresolved")],
         )
 
 

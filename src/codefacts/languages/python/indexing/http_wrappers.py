@@ -22,7 +22,11 @@ from codefacts.languages.python.ast_utils import (
 )
 from codefacts.languages.python.constants import HTTP_WRAPPER_LIBS
 from codefacts.languages.python.indexing.models import HttpWrapperSpec, RepoIndex
-from codefacts.languages.python.patterns import extract_http_method_and_url
+from codefacts.languages.python.patterns import (
+    direct_http_func_method,
+    extract_http_method_and_url,
+    is_http_lib_module,
+)
 from codefacts.ts_utils import HTTP_METHODS
 
 
@@ -120,27 +124,40 @@ def _index_http_wrappers[K](
             continue
         for call_node in entry.calls:
             callee_node = call_node.child_by_field_name("function")
-            if callee_node is None or callee_node.type != "attribute":
+            if callee_node is None:
                 continue
-            obj_text, attr_name = attr_parts(callee_node, entry.src)
-            if attr_name not in HTTP_METHODS:
-                continue
-            self_attr = (
-                obj_text.split(".", 1)[1]
-                if entry.class_name and obj_text.startswith("self.")
-                else ""
-            )
-            client_pair = (
-                index.resolve_class_member(
-                    entry.rel_path,
-                    entry.class_name,
-                    self_attr,
-                    index.outbound.class_http_clients_by_file,
+            client_pair: tuple[str, str] | None = None
+            if callee_node.type == "identifier":
+                attr_name = (
+                    direct_http_func_method(node_text(callee_node, entry.src), entry.imap) or ""
                 )
-                if self_attr
-                else None
-            )
-            if obj_text not in HTTP_WRAPPER_LIBS and client_pair is None:
+                if not attr_name:
+                    continue
+            elif callee_node.type == "attribute":
+                obj_text, attr_name = attr_parts(callee_node, entry.src)
+                if attr_name not in HTTP_METHODS:
+                    continue
+                self_attr = (
+                    obj_text.split(".", 1)[1]
+                    if entry.class_name and obj_text.startswith("self.")
+                    else ""
+                )
+                client_pair = (
+                    index.resolve_class_member(
+                        entry.rel_path,
+                        entry.class_name,
+                        self_attr,
+                        index.outbound.class_http_clients_by_file,
+                    )
+                    if self_attr
+                    else None
+                )
+                if (
+                    not is_http_lib_module(obj_text, entry.imap, libs=HTTP_WRAPPER_LIBS)
+                    and client_pair is None
+                ):
+                    continue
+            else:
                 continue
             pos_args, kw_args = call_args(call_node)
             url_node, method_str, method_param_idx = extract_http_method_and_url(

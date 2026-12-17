@@ -1,5 +1,3 @@
-"""Per-file and per-scope context objects for Python outbound_calls."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
@@ -13,6 +11,7 @@ from codefacts.schema import OutboundCall, UnresolvedItem
 @dataclass(slots=True)
 class ScopeBindings:
     sdk_vars: dict[str, tuple[str, str]] = field(default_factory=dict)
+    grpc_channels: dict[str, str] = field(default_factory=dict)
     grpc_stubs: dict[str, tuple[str, str]] = field(default_factory=dict)
     local_http_clients: dict[str, tuple[str, str]] = field(default_factory=dict)
     redis_vars: dict[str, str] = field(default_factory=dict)
@@ -23,6 +22,7 @@ class ScopeBindings:
     def merge(self, other: Self) -> Self:
         return type(self)(
             sdk_vars={**self.sdk_vars, **other.sdk_vars},
+            grpc_channels={**self.grpc_channels, **other.grpc_channels},
             grpc_stubs={**self.grpc_stubs, **other.grpc_stubs},
             local_http_clients={**self.local_http_clients, **other.local_http_clients},
             redis_vars={**self.redis_vars, **other.redis_vars},

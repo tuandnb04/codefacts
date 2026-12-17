@@ -36,12 +36,14 @@ __all__ = [
     "clean_type_annotation",
     "collect_scope",
     "contains_identifier",
+    "describe_dynamic_expr",
     "enclosing_class_name",
     "enclosing_function",
     "enclosing_scope_node",
     "eval_string_expr",
     "extract_from_queryset_arg",
     "extract_generic_type_arg",
+    "extract_literal_default",
     "field_text",
     "ident_tokens",
     "is_fstring",
@@ -60,6 +62,7 @@ __all__ = [
     "strip_quotes",
     "unwind_call_chain",
     "unwrap_assignment",
+    "unwrap_await",
     "unwrap_decorated",
     "unwrap_parens",
     "walk",
@@ -269,6 +272,56 @@ def unwrap_parens(node: Node | None) -> Node | None:
         else:
             return None
     return cur
+
+
+def unwrap_await(node: Node | None) -> Node | None:
+    """Unwrap enclosing parenthesized_expression and await nodes."""
+    cur = node
+    while cur is not None and cur.type in ("parenthesized_expression", "await"):
+        if cur.named_children:
+            cur = cur.named_children[0]
+        else:
+            return None
+    return cur
+
+
+def extract_literal_default(node: Node | None, src: bytes, consts: Mapping[str, str]) -> str:
+    """Extract a static string/numeric/boolean/None literal default, or empty string."""
+    if node is None:
+        return ""
+    static_val = eval_string_expr(node, src, consts)
+    if static_val is not None:
+        return static_val
+    if node.type in ("integer", "float", "true", "false", "none"):
+        return node_text(node, src)
+    if (
+        node.type == "unary_operator"
+        and node.named_children
+        and node.named_children[0].type in ("integer", "float")
+    ):
+        return node_text(node, src)
+    return ""
+
+
+def describe_dynamic_expr(
+    node: Node | None,
+    src: bytes,
+    *,
+    subject: str,
+    var_prefix: str = "from variable",
+    attr_prefix: str = "from attribute",
+    call_prefix: str = "returned by",
+    fallback: str = "",
+) -> str:
+    """Format a concise unresolved reason for an identifier, attribute, or call expression."""
+    if node is not None:
+        if node.type == "identifier":
+            return f"{subject} {var_prefix} '{node_text(node, src)}'"
+        if node.type == "attribute":
+            return f"{subject} {attr_prefix} '{node_text(node, src)}'"
+        if node.type == "call":
+            return f"{subject} {call_prefix} '{callee_text(node, src)}(...)'"
+    return fallback or f"{subject} expression"
 
 
 def is_outermost_chain_call(node: Node) -> bool:
@@ -495,16 +548,24 @@ def parse_imports(tree: Tree, src: bytes, rel_path: str) -> ImportMap:
 def clean_type_annotation(text: str) -> str:
     """Extract primary class name from type annotation like 'Optional[Order]' or 'Order | None'."""
     t = strip_quotes(text.strip())
-    if "|" in t:
-        parts = [strip_quotes(p.strip()) for p in t.split("|") if p.strip() != "None"]
-        t = parts[0] if parts else t
-    m = re.match(
-        r"^(?:Optional|Annotated|List|list|Sequence|Iterable|Set|set|QuerySet|Manager)\[(.+)\]$",
-        t,
-    )
-    if m:
-        inner = m.group(1).split(",")[0].strip()
-        t = strip_quotes(inner)
+    for _ in range(4):
+        prev = t
+        if "|" in t:
+            parts = [strip_quotes(p.strip()) for p in t.split("|") if p.strip() != "None"]
+            t = parts[0] if parts else t
+        m = re.match(
+            r"^(?:Optional|Union|Annotated|List|list|Sequence|Iterable|Set|set|QuerySet|Manager)\[(.+)\]$",
+            t,
+        )
+        if m:
+            inner = m.group(1)
+            if t.startswith("Union["):
+                args = [a.strip() for a in inner.split(",") if a.strip() != "None"]
+                t = strip_quotes(args[0]) if args else strip_quotes(inner)
+            else:
+                t = strip_quotes(inner.split(",")[0].strip())
+        if t == prev:
+            break
     return t.split(".")[-1].strip()
 
 

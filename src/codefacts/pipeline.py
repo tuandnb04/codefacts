@@ -9,6 +9,7 @@ from codefacts.analyzer import (
     FileEntry,
     LanguageAnalyzer,
     compute_analyzer_version,
+    hash_python_tree,
     merge_into_report,
 )
 from codefacts.cache import load_previous_cache, partition_files, reuse_cached_facts
@@ -110,14 +111,9 @@ def _run_llm(
 
 
 def _load_rules_blob() -> bytes:
-    pkg_dir = Path(__file__).parent
-    parts: list[bytes] = []
-    for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
-        rel_parts = py_file.relative_to(pkg_dir).parts
-        # Exclude non-extraction and LLM-only files so they do not invalidate deterministic caches.
-        if py_file.name in ("scorer.py", "cli.py", "cache.py") or "llm" in rel_parts:
-            continue
-        rel = py_file.relative_to(pkg_dir).as_posix().encode("utf-8")
-        content = py_file.read_bytes().replace(b"\r\n", b"\n")
-        parts.append(rel + b"\0" + content + b"\0")
-    return b"".join(parts) if parts else b"empty"
+    # Scorer, CLI, cache, and LLM modules do not affect deterministic extraction output.
+    return hash_python_tree(
+        Path(__file__).parent,
+        exclude_names=("scorer.py", "cli.py", "cache.py"),
+        exclude_dirs=("llm",),
+    )

@@ -45,10 +45,17 @@ def collect_files(root: Path, exts: frozenset[str] = SUPPORTED_EXTS) -> list[Fil
         base = Path(dirpath)
         for filename in filenames:
             path = base / filename
-            if path.suffix.lower() not in exts or _is_skipped_filename(filename):
+            if (
+                path.suffix.lower() not in exts
+                or _is_skipped_filename(filename)
+                or not path.is_file()
+            ):
                 continue
             rel = path.relative_to(root).as_posix()
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
             results.append((rel, path, f"sha256:{digest}"))
     results.sort(key=lambda x: x[0])
     return results
