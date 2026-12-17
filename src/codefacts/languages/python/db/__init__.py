@@ -104,14 +104,24 @@ def _handle_raw_sql_call(
 ) -> bool:
     if len(steps) != 1 or step_names[0] not in _RAW_SQL_METHODS:
         return False
-    pos_args = steps[0][2]
-    if pos_args and _is_sql_receiver(root_text, call.scope, call.imap, call.src):
-        sql_str = resolve_sql_expr(pos_args[0], call)
+    pos_args, kw_args = steps[0][2], steps[0][3]
+    sql_arg = (
+        pos_args[0]
+        if pos_args
+        else (
+            kw_args.get("query")
+            or kw_args.get("sql")
+            or kw_args.get("statement")
+            or kw_args.get("operation")
+        )
+    )
+    if sql_arg is not None and _is_sql_receiver(root_text, call.scope, call.imap, call.src):
+        sql_str = resolve_sql_expr(sql_arg, call)
         is_fetch = step_names[0].startswith("fetch")
         if sql_str and SQL_KEYWORDS.search(sql_str):
             extract_sql(sql_str, call)
         elif sql_str is None and (not is_fetch or call.imap.has_package("asyncpg")):
-            call.add_unresolved(describe_unresolved_sql(pos_args[0], call))
+            call.add_unresolved(describe_unresolved_sql(sql_arg, call))
     return True
 
 

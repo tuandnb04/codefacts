@@ -8,6 +8,7 @@ from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     ImportMap,
+    ScopeCache,
     attr_parts,
     call_args,
     callee_text,
@@ -37,6 +38,7 @@ from codefacts.languages.python.patterns import (
     is_os_environ,
     is_pydantic_base_settings,
     resolve_imported_module,
+    resolve_mounted_path_chain,
 )
 from codefacts.schema import ConfigRead, UnresolvedItem
 
@@ -258,11 +260,21 @@ class _ConfigCtx:
     imap: ImportMap
     index: RepoIndex
     consts: ChainMap[str, str]
+    scopes: ScopeCache
     starlette_vars: set[str]
     environs_vars: set[str]
     local_config_names: set[str]
     out: list[ConfigRead] = field(default_factory=list)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
+
+    def consts_for(self, node: Node) -> Mapping[str, str]:
+        scope = self.scopes.get(node)
+        local_strs = {
+            k: v
+            for k, v in scope.var_strings.items()
+            if len(scope.var_exprs.get(k, ())) <= 1
+        }
+        return ChainMap(local_strs, *self.consts.maps) if local_strs else self.consts
 
 
 def _handle_pydantic_class(node: Node, state: _ConfigCtx) -> None:
@@ -323,14 +335,16 @@ def _record_env(
     default_node: Node | None,
     *,
     default_required: bool,
+    consts: Mapping[str, str] | None = None,
 ) -> None:
+    active_consts = consts if consts is not None else state.consts
     default = (
-        extract_literal_default(default_node, state.src, state.consts)
+        extract_literal_default(default_node, state.src, active_consts)
         if default_node is not None
         else ""
     )
     required = False if default_node is not None else default_required
-    name = _assigned_name(node, state.src, state.consts) or var
+    name = _assigned_name(node, state.src, active_consts) or var
     _record(state, line, name, var, required=required, default=default)
 
 
@@ -354,11 +368,12 @@ def _handle_subscript(node: Node, line: int, state: _ConfigCtx) -> None:
     target_text = field_text(node, "value", state.src)
     if not is_os_environ(target_text, state.imap) or _is_env_write(node):
         return
+    consts = state.consts_for(node)
     subscript_node = node.child_by_field_name("subscript")
-    var = eval_string_expr(subscript_node, state.src, state.consts)
+    var = eval_string_expr(subscript_node, state.src, consts)
     if var:
         _record(
-            state, line, _assigned_name(node, state.src, state.consts) or var, var, required=True
+            state, line, _assigned_name(node, state.src, consts) or var, var, required=True
         )
     else:
         _record_unresolved_config(state, node, line, subscript_node)
@@ -372,10 +387,11 @@ def _handle_comparison(node: Node, line: int, state: _ConfigCtx) -> None:
     lhs, rhs = node.named_children[0], node.named_children[-1]
     if not is_os_environ(node_text(rhs, state.src), state.imap):
         return
-    var = eval_string_expr(lhs, state.src, state.consts)
-    if var and not _if_body_reads_var(node, var, state.src, state.imap, state.consts):
+    consts = state.consts_for(node)
+    var = eval_string_expr(lhs, state.src, consts)
+    if var and not _if_body_reads_var(node, var, state.src, state.imap, consts):
         _record(
-            state, line, _assigned_name(node, state.src, state.consts) or var, var, required=False
+            state, line, _assigned_name(node, state.src, consts) or var, var, required=False
         )
 
 
@@ -398,7 +414,8 @@ def _handle_env_wrapper_call(
         if spec.var_param_idx < len(pos_args)
         else kw_args.get(spec.var_param_name)
     )
-    var = eval_string_expr(var_node, state.src, state.consts)
+    consts = state.consts_for(node)
+    var = eval_string_expr(var_node, state.src, consts)
     if var:
         default_node = None
         if spec.default_param_idx is not None and spec.default_param_idx < len(pos_args):
@@ -413,12 +430,13 @@ def _handle_env_wrapper_call(
                 var,
                 default_node,
                 default_required=spec.required_when_omitted,
+                consts=consts,
             )
         elif spec.has_default_value:
-            name = _assigned_name(node, state.src, state.consts) or var
+            name = _assigned_name(node, state.src, consts) or var
             _record(state, line, name, var, required=False, default=spec.default_value)
         else:
-            name = _assigned_name(node, state.src, state.consts) or var
+            name = _assigned_name(node, state.src, consts) or var
             _record(state, line, name, var, required=spec.required_when_omitted)
     else:
         _record_unresolved_config(state, node, line, var_node)
@@ -436,22 +454,25 @@ def _handle_environs_attr_call(
     obj_text, attr_text = attr_parts(func_node, state.src)
     if obj_text not in state.environs_vars:
         return False
+    consts = state.consts_for(node)
     if attr_text in ENVIRONS_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
-        var = eval_string_expr(var_node, state.src, state.consts)
+        var = eval_string_expr(var_node, state.src, consts)
         if var:
             default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
-            _record_env(state, node, line, var, default_node, default_required=True)
+            _record_env(state, node, line, var, default_node, default_required=True, consts=consts)
         else:
             _record_unresolved_config(state, node, line, var_node)
         return True
     if attr_text in DJANGO_ENVIRON_URL_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
         var = (
-            eval_string_expr(var_node, state.src, state.consts)
+            eval_string_expr(var_node, state.src, consts)
             or DJANGO_ENVIRON_URL_METHODS[attr_text]
         )
-        _record_env(state, node, line, var, kw_args.get("default"), default_required=True)
+        _record_env(
+            state, node, line, var, kw_args.get("default"), default_required=True, consts=consts
+        )
         return True
     return False
 
@@ -467,6 +488,7 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
         resolve_imported_module(func_text, state.imap) == "decouple.config"
         and state.imap.has_package("decouple")
     )
+    consts = state.consts_for(node)
     if is_os_getenv or is_config_callable or is_environs_call:
         var_node: Node | None
         if pos_args:
@@ -475,7 +497,7 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
             var_node = kw_args.get("var") or kw_args.get("name") or kw_args.get("key")
         else:
             var_node = kw_args.get("key") or kw_args.get("option")
-        var = eval_string_expr(var_node, state.src, state.consts)
+        var = eval_string_expr(var_node, state.src, consts)
         if var:
             default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
             _record_env(
@@ -485,6 +507,7 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
                 var,
                 default_node,
                 default_required=is_config_callable or is_environs_call,
+                consts=consts,
             )
         else:
             _record_unresolved_config(state, node, line, var_node)
@@ -497,10 +520,12 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
     if dj_url_var is not None:
         var = dj_url_var
         if "env" in kw_args:
-            env_var = eval_string_expr(kw_args["env"], state.src, state.consts)
+            env_var = eval_string_expr(kw_args["env"], state.src, consts)
             if env_var:
                 var = env_var
-        _record_env(state, node, line, var, kw_args.get("default"), default_required=True)
+        _record_env(
+            state, node, line, var, kw_args.get("default"), default_required=True, consts=consts
+        )
         return
 
     if func_node is not None and func_node.type == "attribute":
@@ -508,14 +533,18 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
             return
 
     mounted_path = is_mounted_config_open(
-        node, func_text, state.imap, state.src, consts=state.consts
+        node, func_text, state.imap, state.src, consts=consts
     )
     if mounted_path is not None:
-        name = _assigned_name(node, state.src, state.consts) or mounted_path.rsplit("/", 1)[-1]
-        _record(state, line, name, mounted_path, required=True)
+        full_path, outer_node = resolve_mounted_path_chain(node, mounted_path, state.src, consts)
+        if full_path is None:
+            _record_unresolved_config(state, outer_node, line, outer_node)
+        else:
+            name = _assigned_name(outer_node, state.src, consts) or full_path.rsplit("/", 1)[-1]
+            _record(state, line, name, full_path, required=True)
         return
     dyn_mounted = is_dynamic_mounted_config_open(
-        node, func_text, state.imap, state.src, consts=state.consts
+        node, func_text, state.imap, state.src, consts=consts
     )
     if dyn_mounted is not None:
         _record_unresolved_config(state, node, line, dyn_mounted)
@@ -528,14 +557,21 @@ def extract_config_reads(
     imap: ImportMap,
     index: RepoIndex,
     local_config_names: set[str],
+    *,
+    scopes: ScopeCache | None = None,
 ) -> tuple[list[ConfigRead], list[UnresolvedItem]]:
     starlette_vars, environs_vars = collect_config_clients(tree, src, imap)
+    imp_s, imp_e = index.resolve_imported_config_clients(rel_path, imap)
+    starlette_vars |= imp_s
+    environs_vars |= imp_e
+    consts = index.resolve_consts_for_file(rel_path, imap)
     state = _ConfigCtx(
         rel_path=rel_path,
         src=src,
         imap=imap,
         index=index,
-        consts=index.resolve_consts_for_file(rel_path, imap),
+        consts=consts,
+        scopes=scopes if scopes is not None else ScopeCache(tree, src, consts),
         starlette_vars=starlette_vars,
         environs_vars=environs_vars,
         local_config_names=local_config_names,

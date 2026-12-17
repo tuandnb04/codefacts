@@ -16,7 +16,9 @@ from codefacts.languages.python.ast_utils import (
     walk_scope,
 )
 from codefacts.languages.python.client_specs import (
+    match_sdk_ctor,
     resolve_sdk_ctor_pair,
+    resolve_sdk_symbol_name,
     sdk_is_subresource,
 )
 from codefacts.languages.python.constants import AMQP_PACKAGES, KAFKA_PACKAGES, REDIS_PACKAGES
@@ -108,6 +110,16 @@ def _extract_config_base_from_node(
     if node.type == "identifier":
         ident = node_text(node, file_ctx.src)
         return ident if ident in file_ctx.config_names else ""
+    if node.type == "call":
+        callee_name = callee_text(node, file_ctx.src)
+        resolved = resolve_imported_module(callee_name, file_ctx.imap)
+        short = callee_name.split(".")[-1]
+        if resolved in ("pika.URLParameters", "pika.ConnectionParameters") or (
+            short in ("URLParameters", "ConnectionParameters") and file_ctx.imap.has_package("pika")
+        ):
+            pos_args, kw_args = call_args(node)
+            inner = pos_args[0] if pos_args else (kw_args.get("url") or kw_args.get("host"))
+            return _extract_config_base_from_node(inner, file_ctx, config_objects)
     candidates = resolve_url_candidates(node, file_ctx, config_objects=config_objects)
     return candidates[0][0] if candidates and candidates[0][0] else ""
 
@@ -149,12 +161,18 @@ def _bind_param_clients(
         return
     for param_name, type_name in iter_params(scope_node, file_ctx.src):
         if type_name:
-            matched_sdk = False
-            for sdk_name, spec in file_ctx.specs.items():
-                if type_name in spec.client_classes:
-                    bindings.sdk_vars[param_name] = (sdk_name, "")
-                    matched_sdk = True
-                    break
+            matched_sdk_name = match_sdk_ctor(type_name, file_ctx.active_specs, file_ctx.imap)
+            if matched_sdk_name is not None:
+                bindings.sdk_vars[param_name] = (matched_sdk_name, "")
+                matched_sdk = True
+            else:
+                resolved_type = resolve_sdk_symbol_name(type_name, file_ctx.imap).split(".")[-1]
+                matched_sdk = False
+                for sdk_name, spec in file_ctx.specs.items():
+                    if type_name in spec.client_classes or resolved_type in spec.client_classes:
+                        bindings.sdk_vars[param_name] = (sdk_name, "")
+                        matched_sdk = True
+                        break
             if not matched_sdk and is_http_client_ctor(type_name, file_ctx.imap):
                 bindings.local_http_clients[param_name] = ("", "")
             cfg_hit = file_ctx.index.resolve_from_map(
@@ -189,6 +207,60 @@ def _bind_sdk_subresource(
     return False
 
 
+def _resolve_amqp_expr_base(
+    expr_node: Node | None,
+    file_ctx: OutboundFileCtx,
+    bindings: ScopeBindings,
+    merged_cfg_objs: dict[str, set[str]],
+    depth: int = 0,
+) -> str | None:
+    if expr_node is None or depth > 4:
+        return None
+    cur = unwrap_await(expr_node)
+    if cur is None:
+        return None
+    if cur.type == "identifier":
+        ident = node_text(cur, file_ctx.src)
+        return bindings.amqp_vars.get(ident)
+    if cur.type == "attribute":
+        attr = field_text(cur, "attribute", file_ctx.src)
+        if attr in ("channel", "default_exchange"):
+            return _resolve_amqp_expr_base(
+                cur.child_by_field_name("object"), file_ctx, bindings, merged_cfg_objs, depth + 1
+            )
+        return None
+    if cur.type != "call":
+        return None
+    callee_name = callee_text(cur, file_ctx.src)
+    callee_short = callee_name.split(".")[-1]
+    resolved_callee = resolve_imported_module(callee_name, file_ctx.imap)
+    resolved_short = resolved_callee.split(".")[-1]
+    amqp_spec = _MESSAGING_BIND_SPECS[2]
+    if file_ctx.imap.has_any_package(amqp_spec.packages) and (
+        callee_name in amqp_spec.full_ctors
+        or resolved_callee in amqp_spec.full_ctors
+        or callee_short in amqp_spec.short_ctors
+        or resolved_short in amqp_spec.short_ctors
+    ):
+        pos_args, kw_args = call_args(cur)
+        kw_node = next((kw_args[k] for k in amqp_spec.kw_keys if k in kw_args), None)
+        pos_node = pos_args[0] if pos_args else None
+        base_node = (kw_node or pos_node) if amqp_spec.kw_first else (pos_node or kw_node)
+        return _extract_config_base_from_node(base_node, file_ctx, merged_cfg_objs)
+    fn_node = cur.child_by_field_name("function")
+    if fn_node is not None and fn_node.type == "attribute":
+        attr = field_text(fn_node, "attribute", file_ctx.src)
+        if attr in ("channel", "default_exchange"):
+            return _resolve_amqp_expr_base(
+                fn_node.child_by_field_name("object"),
+                file_ctx,
+                bindings,
+                merged_cfg_objs,
+                depth + 1,
+            )
+    return None
+
+
 def _bind_messaging_client(
     target_name: str,
     callee_name: str,
@@ -198,6 +270,7 @@ def _bind_messaging_client(
     file_ctx: OutboundFileCtx,
     bindings: ScopeBindings,
     merged_cfg_objs: dict[str, set[str]],
+    call_node: Node | None = None,
 ) -> bool:
     resolved_callee = resolve_imported_module(callee_name, file_ctx.imap)
     resolved_short = resolved_callee.split(".")[-1]
@@ -221,6 +294,15 @@ def _bind_messaging_client(
         if conn_obj in bindings.amqp_vars:
             bindings.amqp_vars[target_name] = bindings.amqp_vars[conn_obj]
             return True
+        if call_node is not None:
+            fn_node = call_node.child_by_field_name("function")
+            if fn_node is not None and fn_node.type == "attribute":
+                base = _resolve_amqp_expr_base(
+                    fn_node.child_by_field_name("object"), file_ctx, bindings, merged_cfg_objs
+                )
+                if base is not None:
+                    bindings.amqp_vars[target_name] = base
+                    return True
     return False
 
 
@@ -240,7 +322,9 @@ def _bind_sdk_client(
         bindings.sdk_vars[target_name] = direct_factory
         return
 
-    sdk_pair = resolve_sdk_ctor_pair(callee_name, pos_args, file_ctx.active_specs, file_ctx.src)
+    sdk_pair = resolve_sdk_ctor_pair(
+        callee_name, pos_args, file_ctx.active_specs, file_ctx.src, file_ctx.imap
+    )
     if sdk_pair is not None:
         bindings.sdk_vars[target_name] = sdk_pair
 
@@ -282,9 +366,17 @@ def _bind_assignment_client(
     if right.type == "attribute":
         obj_text = field_text(right, "object", file_ctx.src)
         attr_text = field_text(right, "attribute", file_ctx.src)
-        if attr_text in ("channel", "default_exchange") and obj_text in bindings.amqp_vars:
-            bindings.amqp_vars[target_name] = bindings.amqp_vars[obj_text]
-            return
+        if attr_text in ("channel", "default_exchange"):
+            if obj_text in bindings.amqp_vars:
+                bindings.amqp_vars[target_name] = bindings.amqp_vars[obj_text]
+                return
+            merged_cfg_objs = {**file_ctx.config_objects, **bindings.local_config_objects}
+            base = _resolve_amqp_expr_base(
+                right.child_by_field_name("object"), file_ctx, bindings, merged_cfg_objs
+            )
+            if base is not None:
+                bindings.amqp_vars[target_name] = base
+                return
         _bind_sdk_subresource(
             target_name,
             obj_text,
@@ -333,6 +425,7 @@ def _bind_assignment_client(
         file_ctx,
         bindings,
         merged_cfg_objs,
+        call_node=right,
     ):
         return
 
@@ -369,6 +462,7 @@ def bind_scope_vars(scope_node: Node, fn_name: str, file_ctx: OutboundFileCtx) -
                         file_ctx,
                         bindings,
                         merged_cfg_objs,
+                        call_node=expr_node,
                     )
         elif node.type == "assignment":
             _bind_assignment_client(node, file_ctx, bindings, bindings.grpc_channels)

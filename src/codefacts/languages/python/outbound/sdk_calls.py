@@ -14,6 +14,7 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.client_specs import (
     DEFAULT_PYTHON_DENY_METHODS,
     iter_untyped_dispatch_sdks,
+    resolve_sdk_symbol_name,
     sdk_subresource_allow_methods,
 )
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
@@ -95,8 +96,9 @@ def _dispatch_ref_target(
     )
     if not attr_type:
         return None
+    resolved_attr_type = resolve_sdk_symbol_name(attr_type, file_ctx.imap).split(".")[-1]
     for sdk_name, spec in file_ctx.specs.items():
-        if attr_type in spec.client_classes:
+        if attr_type in spec.client_classes or resolved_attr_type in spec.client_classes:
             return _make_sdk_call(file_ctx, site, sdk_name, method_name)
     return None
 
@@ -154,8 +156,14 @@ def try_sdk_var_call(
                 file_ctx.index.class_attr_types_by_file,
             )
             if attr_type:
+                resolved_attr_type = resolve_sdk_symbol_name(attr_type, file_ctx.imap).split(
+                    "."
+                )[-1]
                 for cand_sdk, cand_spec in file_ctx.specs.items():
-                    if attr_type in cand_spec.client_classes:
+                    if (
+                        attr_type in cand_spec.client_classes
+                        or resolved_attr_type in cand_spec.client_classes
+                    ):
                         matched = (cand_sdk, "")
                         break
         if matched is None:

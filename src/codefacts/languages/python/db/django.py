@@ -6,6 +6,7 @@ from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
     CallStep,
+    ImportMap,
     call_args,
     callee_text,
     eval_string_expr,
@@ -254,6 +255,28 @@ def _collect_f_expr_relations(
                     extra_accesses.append((rel_model.table, [], [], []))
 
 
+def _is_django_raw_sql_call(node: Node, src: bytes, imap: ImportMap) -> bool:
+    if node.type != "call":
+        return False
+    fn_text = callee_text(node, src)
+    if fn_text.split(".")[-1] == "RawSQL":
+        return True
+    mod, orig = imap.symbols.get(fn_text, ("", ""))
+    return mod.startswith("django.db.models") and orig == "RawSQL"
+
+
+def _step_has_raw_sql(arg_nodes: list[Node], call: DbCallContext) -> bool:
+    for arg_node in arg_nodes:
+        for sub in walk(arg_node):
+            if _is_django_raw_sql_call(sub, call.src, call.imap):
+                return True
+        if arg_node.type == "identifier":
+            for rhs in call.scope.var_exprs.get(node_text(arg_node, call.src), ()):
+                if _is_django_raw_sql_call(rhs, call.src, call.imap):
+                    return True
+    return False
+
+
 def extract_django_chain(
     dj_model: DjangoModelInfo,
     steps: list[CallStep],
@@ -277,7 +300,13 @@ def extract_django_chain(
         }
     )
 
+    has_extra = False
+    has_raw_sql = False
     for method_name, _, pos_args, kw_args in steps:
+        if method_name == "extra":
+            has_extra = True
+        if not has_raw_sql and _step_has_raw_sql(list(pos_args) + list(kw_args.values()), call):
+            has_raw_sql = True
         if method_name in ("filter", "exclude", "get", "get_or_create", "update_or_create"):
             is_exclude = method_name == "exclude"
             for key, value_node in kw_args.items():
@@ -354,3 +383,9 @@ def extract_django_chain(
             join_columns=jc_acc,
             conditions=cond_acc,
         )
+    if has_extra:
+        call.add_unresolved(
+            "Django QuerySet .extra(...) SQL fragment could not be statically resolved"
+        )
+    if has_raw_sql:
+        call.add_unresolved("Django RawSQL(...) expression could not be statically resolved")

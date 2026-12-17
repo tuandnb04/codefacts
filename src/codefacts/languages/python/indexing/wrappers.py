@@ -37,6 +37,7 @@ from codefacts.languages.python.client_specs import (
     active_sdk_specs,
     match_sdk_ctor,
     resolve_sdk_ctor_pair,
+    resolve_sdk_symbol_name,
     sdk_dispatch_methods,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
@@ -383,7 +384,7 @@ def _record_log_dict_helper(ctx: _WrapperCtx, dict_node: Node, fn_name: str) -> 
 def _record_sdk_var_factory(ctx: _WrapperCtx, rhs_node: Node, fn_name: str) -> bool:
     if rhs_node.type != "call" or not ctx.active_specs:
         return False
-    matched_sdk = match_sdk_ctor(callee_text(rhs_node, ctx.src), ctx.active_specs)
+    matched_sdk = match_sdk_ctor(callee_text(rhs_node, ctx.src), ctx.active_specs, ctx.imap)
     if not matched_sdk:
         return False
     ctx.index.outbound.sdk_factories_by_file[(ctx.rel_path, fn_name)] = SdkFactorySpec(
@@ -431,7 +432,7 @@ def _index_return_log_and_sdk(
     for ret_call in ret_calls:
         if not ctx.active_specs:
             break
-        matched_sdk = match_sdk_ctor(callee_text(ret_call, ctx.src), ctx.active_specs)
+        matched_sdk = match_sdk_ctor(callee_text(ret_call, ctx.src), ctx.active_specs, ctx.imap)
         if not matched_sdk:
             continue
         pos_args, _ = call_args(ret_call)
@@ -647,7 +648,9 @@ def _index_init_assignments(
                 sdk_pair = direct_factory or chained_factory
                 if sdk_pair is None and active_specs:
                     call_pos, _ = call_args(assign_right)
-                    sdk_pair = resolve_sdk_ctor_pair(callee_name, call_pos, active_specs, src)
+                    sdk_pair = resolve_sdk_ctor_pair(
+                        callee_name, call_pos, active_specs, src, imap
+                    )
                 if sdk_pair is not None:
                     index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = (
                         sdk_pair
@@ -658,8 +661,9 @@ def _index_init_assignments(
             ident = node_text(assign_right, src)
             if ident in param_types:
                 p_type = param_types[ident]
+                resolved_p_type = resolve_sdk_symbol_name(p_type, imap).split(".")[-1]
                 for sdk_name, spec in all_specs.items():
-                    if p_type in spec.client_classes:
+                    if p_type in spec.client_classes or resolved_p_type in spec.client_classes:
                         index.outbound.class_sdk_clients_by_file[
                             (rel_path, class_name, attr_name)
                         ] = (sdk_name, "")
@@ -766,7 +770,7 @@ def _collect_local_sdks(
         if chained_factory is not None:
             local_sdks[target_name] = chained_factory
             continue
-        matched_sdk = match_sdk_ctor(callee_text(assign_right, src), active_specs)
+        matched_sdk = match_sdk_ctor(callee_text(assign_right, src), active_specs, imap)
         if matched_sdk:
             local_sdks[target_name] = (matched_sdk, "")
     return local_sdks

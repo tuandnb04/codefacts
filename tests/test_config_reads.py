@@ -471,3 +471,43 @@ class Cfg(BS):
     assert by_var["URL_2"]["name"] == "URL_2"
     assert "SEC_1" in by_var
     assert "SEC_2" in by_var
+
+
+def test_cross_file_config_clients_path_join_and_local_var_keys(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg_base.py": """from environs import Env
+from starlette.config import Config
+
+env = Env()
+config = Config(".env")
+""",
+            "app.py": """import os
+from pathlib import Path
+import requests
+from cfg_base import env, config
+
+A = env.str("CROSS_ENV_VAR")
+B = config("CROSS_CFG_VAR")
+SECRET = (Path("/etc/app") / "secret.txt").read_text()
+
+def load(flag: bool, dyn: str) -> str | None:
+    k = "LOCAL_KEY_VAR"
+    v = os.getenv(k)
+    requests.get(f"{A}/ping")
+    _ = Path("/etc/app") / dyn
+    amb = "A_VAR"
+    if flag:
+        amb = "B_VAR"
+    return os.getenv(amb) or v
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["CROSS_ENV_VAR"]["name"] == "A"
+    assert by_var["CROSS_CFG_VAR"]["name"] == "B"
+    assert by_var["/etc/app/secret.txt"]["name"] == "SECRET"
+    assert by_var["LOCAL_KEY_VAR"]["name"] == "v"
+    assert any(c["base"] == "A" and c["path"] == "/ping" for c in data["outbound_calls"])
+    cfg_unres = [u for u in data["unresolved"] if u["kind"] == "config_read"]
+    assert len(cfg_unres) == 2

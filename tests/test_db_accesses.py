@@ -1370,3 +1370,68 @@ def run(db: Session) -> None:
     assert by_line[8]["conditions"] == []
     assert by_line[9]["table"] == "orders"
     assert by_line[9]["conditions"] == ["status = 'paid'"]
+
+
+def test_sa_inherited_base_kwargs_aliases_and_django_rawsql_extra(
+    extract: ExtractFn, tmp_path: Path
+) -> None:
+    m = tmp_path / "models.py"
+    m.write_text(
+        """from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+class Order(Base):
+    __tablename__ = "orders"
+    real_pk = Column("real_pk", Integer, primary_key=True)
+    status: Mapped[str]
+""",
+        encoding="utf-8",
+    )
+    from codefacts.analyzer import AnalyzerContext
+    from codefacts.languages.python import PythonAnalyzer
+
+    ctx = AnalyzerContext(root=tmp_path)
+    PythonAnalyzer().index_repo([("models.py", m, "sha256:1")], ctx)
+    assert "base" not in ctx.table_schemas
+    assert ctx.table_schemas["orders"] == {"id", "real_pk", "status"}
+
+    data = extract(
+        {
+            "models.py": m.read_text(encoding="utf-8"),
+            "app/models.py": """from django.db import models
+
+class Item(models.Model):
+    name = models.CharField(max_length=50)
+""",
+            "svc.py": """import sqlite3
+from django.db.models.expressions import RawSQL
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session, aliased
+from models import Order
+from app.models import Item
+
+def run(db: Session, conn: sqlite3.Connection) -> None:
+    O = aliased(Order)
+    db.execute(statement=select(O).where(O.status == "open"))
+    db.execute(pg_insert(Order).values(status="new"))
+    cur = conn.cursor()
+    cur.execute(query="SELECT * FROM orders WHERE id = 1")
+    Item.objects.extra(where=["1=1"]).all()
+    Item.objects.annotate(v=RawSQL("SELECT 1", [])).all()
+""",
+        }
+    )
+    dbs = data["db_accesses"]
+    assert any(
+        d["table"] == "orders" and d["op"] == "read" and d["conditions"] == ["status = 'open'"]
+        for d in dbs
+    )
+    assert any(d["table"] == "orders" and d["op"] == "write" for d in dbs)
+    assert any(d["table"] == "orders" and d["filter_columns"] == ["id"] for d in dbs)
+    unres_reasons = [u["reason"] for u in data["unresolved"] if u["kind"] == "db_access"]
+    assert any(".extra(" in r for r in unres_reasons)
+    assert any("RawSQL(" in r for r in unres_reasons)

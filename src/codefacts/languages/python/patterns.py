@@ -259,8 +259,8 @@ def is_os_env_call(
     return False
 
 
-def _is_file_open_call(func_text: str, imap: ImportMap) -> bool:
-    if func_text in ("open", "Path", "pathlib.Path"):
+def _is_path_ctor(func_text: str, imap: ImportMap) -> bool:
+    if func_text in ("Path", "pathlib.Path"):
         return True
     if imap.symbols.get(func_text) == ("pathlib", "Path"):
         return True
@@ -268,6 +268,10 @@ def _is_file_open_call(func_text: str, imap: ImportMap) -> bool:
         obj, attr = func_text.rsplit(".", 1)
         return attr == "Path" and resolve_imported_module(obj, imap) == "pathlib"
     return False
+
+
+def _is_file_open_call(func_text: str, imap: ImportMap) -> bool:
+    return func_text == "open" or _is_path_ctor(func_text, imap)
 
 
 def is_mounted_config_open(
@@ -283,9 +287,15 @@ def is_mounted_config_open(
     pos_args, kw_args = call_args(call_node)
     arg0 = pos_args[0] if pos_args else kw_args.get("file")
     file_path = eval_string_expr(arg0, src, consts)
-    if file_path and file_path.startswith(MOUNTED_CONFIG_PREFIXES):
-        return file_path
-    return None
+    if not file_path or not file_path.startswith(MOUNTED_CONFIG_PREFIXES):
+        return None
+    if _is_path_ctor(func_text, imap) and len(pos_args) > 1:
+        for seg_node in pos_args[1:]:
+            seg = eval_string_expr(seg_node, src, consts)
+            if seg is None:
+                return None
+            file_path = file_path.rstrip("/") + "/" + seg.lstrip("/")
+    return file_path
 
 
 def is_dynamic_mounted_config_open(
@@ -303,6 +313,12 @@ def is_dynamic_mounted_config_open(
     arg0 = unwrap_parens(pos_args[0] if pos_args else kw_args.get("file"))
     if arg0 is None:
         return None
+    if _is_path_ctor(func_text, imap) and len(pos_args) > 1:
+        base_val = eval_string_expr(arg0, src, consts)
+        if base_val and base_val.startswith(MOUNTED_CONFIG_PREFIXES):
+            for seg_node in pos_args[1:]:
+                if eval_string_expr(seg_node, src, consts) is None:
+                    return seg_node
     if arg0.type == "string" and is_fstring(arg0):
         for ch in arg0.children:
             if ch.type == "string_content":
@@ -318,6 +334,37 @@ def is_dynamic_mounted_config_open(
             if left_val and left_val.startswith(MOUNTED_CONFIG_PREFIXES):
                 return arg0
     return None
+
+
+def resolve_mounted_path_chain(
+    call_node: Node,
+    base_path: str,
+    src: bytes,
+    consts: Mapping[str, str] | None = None,
+) -> tuple[str | None, Node]:
+    """Resolve `Path('/etc/app') / 'secret.txt'` chains upward from call_node."""
+    full_path = base_path
+    cur = call_node
+    while True:
+        parent = cur.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            cur = parent
+            parent = cur.parent
+        if parent is None or parent.type != "binary_operator":
+            break
+        op = parent.child_by_field_name("operator")
+        if (
+            op is None
+            or node_text(op, src) != "/"
+            or parent.child_by_field_name("left") != cur
+        ):
+            break
+        seg = eval_string_expr(parent.child_by_field_name("right"), src, consts)
+        if seg is None:
+            return None, parent
+        full_path = full_path.rstrip("/") + "/" + seg.lstrip("/")
+        cur = parent
+    return full_path, cur
 
 
 _URL_SCHEME_PREFIXES = ("http://", "https://", "ws://", "wss://")
@@ -346,6 +393,9 @@ def extract_client_base_expr(
         if attr_text in cfg_objects.get(obj_text, ()):
             return attr_text, ""
         return "", ""
+    if cur.type == "concatenated_string":
+        val = eval_string_expr(cur, src, consts)
+        return split_url_base_path(val, cfg_names) if val else ("", "")
     if cur.type == "string":
         if not is_fstring(cur):
             return split_url_base_path(quoted_text(cur, src), cfg_names)
@@ -367,20 +417,31 @@ def extract_client_base_expr(
                 expr = unwrap_parens(ch.child_by_field_name("expression"))
                 if expr is None:
                     return "", ""
-                base_cfg, _ = extract_client_base_expr(expr, src, consts, cfg_names, cfg_objects)
-                if not base_cfg:
+                base_cfg, sub_pfx = extract_client_base_expr(
+                    expr, src, consts, cfg_names, cfg_objects
+                )
+                if base_cfg:
+                    found_base = base_cfg
+                elif sub_pfx:
+                    leading_text += sub_pfx
+                else:
                     return "", ""
-                found_base = base_cfg
-        return (found_base, "".join(prefix_parts)) if found_base else ("", "")
+        if found_base:
+            return found_base, "".join(prefix_parts)
+        if leading_text.startswith(_URL_SCHEME_PREFIXES):
+            return split_url_base_path(leading_text, cfg_names)
+        return "", ""
     if cur.type == "binary_operator":
         op = cur.child_by_field_name("operator")
         if op is not None and node_text(op, src) == "+":
             l_base, l_pfx = extract_client_base_expr(
                 cur.child_by_field_name("left"), src, consts, cfg_names, cfg_objects
             )
+            r_str = eval_string_expr(cur.child_by_field_name("right"), src, consts)
             if l_base:
-                r_str = eval_string_expr(cur.child_by_field_name("right"), src, consts)
                 return l_base, (l_pfx + r_str) if r_str else l_pfx
+            if l_pfx:
+                return split_url_base_path((l_pfx + r_str) if r_str else l_pfx, cfg_names)
             return "", ""
         return "", ""
     if cur.type == "call":

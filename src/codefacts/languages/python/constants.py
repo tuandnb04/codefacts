@@ -2,7 +2,9 @@ REDIS_PACKAGES = ("redis",)
 KAFKA_PACKAGES = ("kafka", "confluent_kafka", "aiokafka")
 AMQP_PACKAGES = ("pika", "aio_pika")
 
-LOGGER_FACTORY_NAMES = frozenset({"getLogger", "get_logger", "get_task_logger"})
+LOGGER_FACTORY_NAMES = frozenset(
+    {"getLogger", "get_logger", "get_task_logger", "LoggerAdapter"}
+)
 LOGGER_IMPORT_MODULES = ("logging", "structlog", "loguru")
 HTTP_WRAPPER_LIBS = frozenset({"requests", "httpx", "aiohttp"})
 HTTP_LIBS = HTTP_WRAPPER_LIBS | {"urllib3"}

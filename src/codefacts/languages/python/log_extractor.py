@@ -209,8 +209,37 @@ def _extract_bind_call(
     return callee.child_by_field_name("object"), fields
 
 
+def _is_logger_adapter_call(call_node: Node, ctx: _LogFileCtx) -> bool:
+    if call_node.type != "call":
+        return False
+    callee_name = callee_text(call_node, ctx.src)
+    if (
+        resolve_imported_module(callee_name, ctx.imap) == "logging.LoggerAdapter"
+        and ctx.imap.has_package("logging")
+    ):
+        return True
+    return ctx.has_log_ctx and callee_name.split(".")[-1] == "LoggerAdapter"
+
+
+def _extract_logger_adapter_fields(
+    call_node: Node,
+    node: Node,
+    ctx: _LogFileCtx,
+    scope: FunctionScope,
+) -> list[LogField] | None:
+    if not _is_logger_adapter_call(call_node, ctx):
+        return None
+    pos_args, kw_args = call_args(call_node)
+    extra_node = pos_args[1] if len(pos_args) >= 2 else kw_args.get("extra")
+    fields: list[LogField] = []
+    if extra_node is not None:
+        _collect_extra_fields(extra_node, node, ctx, scope, fields)
+    return fields
+
+
 def _get_bound_log_fields(
     obj_text: str,
+    node: Node,
     ctx: _LogFileCtx,
     scope: FunctionScope,
 ) -> tuple[bool, list[LogField]]:
@@ -221,11 +250,17 @@ def _get_bound_log_fields(
         if extracted is not None:
             is_bound = True
             bound_fields.extend(extracted[1])
+            continue
+        adapter_fields = _extract_logger_adapter_fields(rhs, node, ctx, scope)
+        if adapter_fields is not None:
+            is_bound = True
+            bound_fields.extend(adapter_fields)
     return is_bound, bound_fields
 
 
 def _extract_inline_bind_fields(
     obj_node: Node | None,
+    node: Node,
     ctx: _LogFileCtx,
     scope: FunctionScope,
 ) -> tuple[bool, list[LogField]]:
@@ -241,7 +276,11 @@ def _extract_inline_bind_fields(
         bound_fields.extend(fields)
         cur = next_obj
     if cur is not None:
-        var_bound, var_fields = _get_bound_log_fields(node_text(cur, ctx.src), ctx, scope)
+        adapter_fields = _extract_logger_adapter_fields(cur, node, ctx, scope)
+        if adapter_fields is not None:
+            is_bound = True
+            bound_fields = adapter_fields + bound_fields
+        var_bound, var_fields = _get_bound_log_fields(node_text(cur, ctx.src), node, ctx, scope)
         is_bound = is_bound or var_bound
         bound_fields = var_fields + bound_fields
     return is_bound, bound_fields
@@ -505,9 +544,9 @@ def _handle_log_call(
     scope = ctx.scopes.get(node)
     pos_args, kw_args = call_args(node)
     if obj_node is not None and obj_node.type == "call":
-        is_bound_logger, bound_fields = _extract_inline_bind_fields(obj_node, ctx, scope)
+        is_bound_logger, bound_fields = _extract_inline_bind_fields(obj_node, node, ctx, scope)
     else:
-        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, ctx, scope)
+        is_bound_logger, bound_fields = _get_bound_log_fields(obj_text, node, ctx, scope)
     if not _is_logger_receiver(obj_text, is_bound_logger, ctx, scope):
         return
 
@@ -519,10 +558,14 @@ def _handle_log_call(
     )
     has_dynamic_json = False
     json_payload_node: Node | None = None
-    if pos_args:
-        first_arg = pos_args[0]
-        if first_arg.type == "call" and callee_text(first_arg, ctx.src).endswith("dumps"):
-            json_pos_args, _ = call_args(first_arg)
+    msg_arg = (
+        (pos_args[1] if len(pos_args) >= 2 else kw_args.get("msg"))
+        if attr == "log"
+        else (pos_args[0] if pos_args else kw_args.get("msg"))
+    )
+    if msg_arg is not None:
+        if msg_arg.type == "call" and callee_text(msg_arg, ctx.src).endswith("dumps"):
+            json_pos_args, _ = call_args(msg_arg)
             if json_pos_args:
                 json_payload_node = json_pos_args[0]
                 json_fields: list[LogField] = []
@@ -534,7 +577,7 @@ def _handle_log_call(
 
     # Structured loggers (structlog, loguru) accept arbitrary event fields as kwargs
     for kw_name, kw_val in kw_args.items():
-        if kw_name not in _STDLIB_LOG_KWARGS:
+        if kw_name not in _STDLIB_LOG_KWARGS and not (attr == "log" and kw_name == "level"):
             lineage = _resolve_value_lineage(kw_val, ctx, scope)
             fields.append(LogField(name=kw_name, from_=lineage))
 

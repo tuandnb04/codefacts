@@ -273,34 +273,67 @@ def active_sdk_specs(specs: Mapping[str, SdkSpec], imap: ImportMap) -> dict[str,
     }
 
 
-def match_sdk_ctor(callee_name: str, active_specs: Mapping[str, SdkSpec]) -> str | None:
+def resolve_sdk_symbol_name(name: str, imap: ImportMap | None) -> str:
+    """Resolve an aliased SDK class or factory symbol via ImportMap."""
+    if not name or imap is None:
+        return name
+    if "." not in name:
+        if name in imap.symbols:
+            mod, orig = imap.symbols[name]
+            return f"{mod}.{orig}" if mod else orig
+        return name
+    head, tail = name.split(".", 1)
+    if head in imap.module_aliases:
+        return f"{imap.module_aliases[head]}.{tail}"
+    return name
+
+
+def match_sdk_ctor(
+    callee_name: str,
+    active_specs: Mapping[str, SdkSpec],
+    imap: ImportMap | None = None,
+) -> str | None:
     """Return sdk_name if callee_name matches a client_class or factory_func in active_specs."""
     callee_short = callee_name.split(".")[-1]
+    resolved = resolve_sdk_symbol_name(callee_name, imap)
+    resolved_short = resolved.split(".")[-1]
+    if "." in resolved:
+        for sdk_name, sdk_spec in active_specs.items():
+            if any(resolved.startswith(imp + ".") for imp in sdk_spec.imports) and (
+                resolved_short in sdk_spec.client_classes
+                or resolved in sdk_spec.factory_funcs
+                or resolved_short in sdk_spec.factory_funcs
+            ):
+                return sdk_name
     for sdk_name, sdk_spec in active_specs.items():
         if (
             callee_short in sdk_spec.client_classes
+            or resolved_short in sdk_spec.client_classes
             or callee_name in sdk_spec.factory_funcs
+            or resolved in sdk_spec.factory_funcs
             or callee_short in sdk_spec.factory_funcs
+            or resolved_short in sdk_spec.factory_funcs
         ):
             return sdk_name
     return None
 
 
 def match_sdk_ctor_with_hint(
-    callee_name: str, active_specs: Mapping[str, SdkSpec]
+    callee_name: str,
+    active_specs: Mapping[str, SdkSpec],
+    imap: ImportMap | None = None,
 ) -> tuple[str, str] | None:
     """Match an SDK constructor or class_suffixes pattern, returning (sdk_name, service_hint)."""
-    matched_sdk = match_sdk_ctor(callee_name, active_specs)
+    matched_sdk = match_sdk_ctor(callee_name, active_specs, imap)
     if matched_sdk is not None:
         return matched_sdk, ""
     callee_short = callee_name.split(".")[-1]
+    resolved_short = resolve_sdk_symbol_name(callee_name, imap).split(".")[-1]
     for sdk_name, sdk_spec in active_specs.items():
-        if (
-            isinstance(sdk_spec, PythonSdkSpec)
-            and sdk_spec.class_suffixes
-            and any(callee_short.endswith(suf) for suf in sdk_spec.class_suffixes)
-        ):
-            return sdk_name, callee_short
+        if isinstance(sdk_spec, PythonSdkSpec) and sdk_spec.class_suffixes:
+            for cand in (callee_short, resolved_short):
+                if any(cand.endswith(suf) for suf in sdk_spec.class_suffixes):
+                    return sdk_name, cand
     return None
 
 
@@ -309,9 +342,10 @@ def resolve_sdk_ctor_pair(
     pos_args: list[Node],
     active_specs: Mapping[str, SdkSpec],
     src: bytes,
+    imap: ImportMap | None = None,
 ) -> tuple[str, str] | None:
     """Match an SDK constructor call to (sdk_name, service_hint)."""
-    matched_sdk = match_sdk_ctor(callee_name, active_specs)
+    matched_sdk = match_sdk_ctor(callee_name, active_specs, imap)
     if matched_sdk is not None:
         svc_idx = active_specs[matched_sdk].service_arg_idx
         svc_hint = (
@@ -324,7 +358,7 @@ def resolve_sdk_ctor_pair(
             else ""
         )
         return matched_sdk, svc_hint
-    return match_sdk_ctor_with_hint(callee_name, active_specs)
+    return match_sdk_ctor_with_hint(callee_name, active_specs, imap)
 
 
 def sdk_is_subresource(spec: SdkSpec, attr: str) -> bool:

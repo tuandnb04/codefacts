@@ -458,3 +458,28 @@ def f(order: Order) -> None:
     assert data["log_writes"][0]["fields"] == [
         {"name": "order_id", "from": "public.app_order.status"}
     ]
+
+
+def test_logger_log_json_and_logger_adapter_extra(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": _ORDER_MODEL,
+            "svc.py": """import json
+import logging
+from app.models import Order
+
+logger = logging.getLogger(__name__)
+
+def handle(order: Order) -> None:
+    logger.log(logging.INFO, json.dumps({"event": "paid", "status": order.status}))
+    adapter = logging.LoggerAdapter(logger, {"tenant": order.status})
+    adapter.info("hello")
+""",
+        }
+    )
+    by_line = {lw["line"]: lw["fields"] for lw in data["log_writes"]}
+    assert by_line[8] == [
+        {"name": "event", "from": ""},
+        {"name": "status", "from": "public.app_order.status"},
+    ]
+    assert by_line[10] == [{"name": "tenant", "from": "public.app_order.status"}]

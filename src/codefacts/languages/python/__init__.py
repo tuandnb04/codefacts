@@ -58,7 +58,7 @@ class PythonAnalyzer:
         local_config_names: set[str] = set()
 
         config_reads, cfg_unres = extract_config_reads(
-            rel_path, tree, src, imap, self._index, local_config_names
+            rel_path, tree, src, imap, self._index, local_config_names, scopes=scopes
         )
         db_accesses, db_unres = extract_db_accesses(
             rel_path, tree, src, imap, self._index, ctx, scopes=scopes

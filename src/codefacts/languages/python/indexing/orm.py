@@ -495,13 +495,22 @@ def _parse_sa_model_body(
             fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
                 col_pos_args, col_kw_args = call_args(right)
+                col_name = (
+                    quoted_text(col_pos_args[0], src)
+                    if (
+                        col_pos_args
+                        and col_pos_args[0].type == "string"
+                        and not is_fstring(col_pos_args[0])
+                    )
+                    else field_name
+                )
                 if (
                     "primary_key" in col_kw_args
                     and node_text(col_kw_args["primary_key"], src) == "True"
                 ):
-                    pk_col = field_name
+                    pk_col = col_name
                 for fk_tbl in _extract_sa_foreign_keys(col_pos_args, src):
-                    fk_cols[fk_tbl] = field_name
+                    fk_cols[fk_tbl] = col_name
             elif fn_short == "relationship":
                 rel_pos_args, _ = call_args(right)
                 if rel_pos_args:
@@ -538,7 +547,6 @@ def _build_sqlalchemy_models(
             )
         if is_abstract or (
             not explicit_tbl
-            and not cols
             and any(b in ("DeclarativeBase", "DeclarativeBaseNoMeta") for b in bases)
         ):
             continue

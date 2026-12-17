@@ -43,6 +43,9 @@ class HttpWrapperSpec:
     method_param_idx: int | None = None
     url_param_idx: int = 0
     base_config: str = ""
+    method_param_name: str = ""
+    url_param_name: str = ""
+    base_prefix: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +156,8 @@ class ConfigIndex:
     pydantic_settings_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     pydantic_env_prefixes_by_file: dict[tuple[str, str], str] = field(default_factory=dict)
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
+    starlette_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
+    environs_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -176,6 +181,8 @@ class OutboundIndex:
         default_factory=dict
     )
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
+    called_http_wrappers: set[tuple[str, str]] = field(default_factory=set)
+    called_class_http_wrappers: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -719,6 +726,45 @@ class RepoIndex:
                 {k: set(v) for k, v in objects.items()},
             )
         return names | local_config_names, objects
+
+    def resolve_imported_config_clients(
+        self, rel_path: str, imap: ImportMap
+    ) -> tuple[set[str], set[str]]:
+        """Resolve imported Starlette/decouple and environs client instances."""
+        starlette: set[str] = set()
+        environs: set[str] = set()
+        if not self.config.starlette_vars_by_file and not self.config.environs_vars_by_file:
+            return starlette, environs
+        for local_name, (mod, orig) in imap.symbols.items():
+            target_s = self._follow_import(
+                rel_path,
+                mod,
+                orig,
+                predicate=lambda f, s: s in self.config.starlette_vars_by_file.get(f, ()),
+            )
+            if target_s is not None:
+                starlette.add(local_name)
+            target_e = self._follow_import(
+                rel_path,
+                mod,
+                orig,
+                predicate=lambda f, s: s in self.config.environs_vars_by_file.get(f, ()),
+            )
+            if target_e is not None:
+                environs.add(local_name)
+        for star_mod in imap.star_modules:
+            star_file = self.resolve_module_file(rel_path, star_mod)
+            if star_file is not None:
+                starlette.update(self.config.starlette_vars_by_file.get(star_file, ()))
+                environs.update(self.config.environs_vars_by_file.get(star_file, ()))
+        for alias, mod in imap.module_aliases.items():
+            mod_file = self.resolve_module_file(rel_path, mod)
+            if mod_file is not None:
+                for v in self.config.starlette_vars_by_file.get(mod_file, ()):
+                    starlette.add(f"{alias}.{v}")
+                for v in self.config.environs_vars_by_file.get(mod_file, ()):
+                    environs.add(f"{alias}.{v}")
+        return starlette, environs
 
     def resolve_django_write_methods(self, model: DjangoModelInfo) -> set[str]:
         if not model.rel_path:

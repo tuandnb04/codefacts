@@ -21,6 +21,7 @@ from codefacts.languages.python.ast_utils import (
     node_text,
     quoted_text,
     unwind_call_chain,
+    unwrap_parens,
     walk,
 )
 from codefacts.languages.python.client_specs import (
@@ -33,6 +34,7 @@ from codefacts.languages.python.constants import (
     KAFKA_PACKAGES,
 )
 from codefacts.languages.python.indexing import RepoIndex
+from codefacts.languages.python.indexing.http_wrappers import resolve_receiver_class
 from codefacts.languages.python.indexing.models import HttpWrapperSpec
 from codefacts.languages.python.outbound.bindings import (
     _extract_grpc_channel_base,
@@ -56,7 +58,7 @@ from codefacts.languages.python.patterns import (
 )
 from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
-from codefacts.ts_utils import HTTP_METHODS
+from codefacts.ts_utils import HTTP_METHODS, join_url_paths
 
 __all__ = ["extract_outbound_calls"]
 
@@ -131,6 +133,30 @@ def _describe_unresolved_url(
     return f"{base_msg} ({context_label})" if context_label else base_msg
 
 
+def _is_called_wrapper_url_param(
+    url_node: Node | None, file_ctx: OutboundFileCtx, site: CallSite
+) -> bool:
+    if url_node is None or url_node.type != "identifier":
+        return False
+    param_name = node_text(url_node, file_ctx.src)
+    if site.cls_name:
+        cls_key = (file_ctx.rel_path, site.cls_name, site.fn_short)
+        spec = file_ctx.index.outbound.class_http_wrappers_by_file.get(cls_key)
+        if (
+            spec is not None
+            and spec.url_param_name == param_name
+            and cls_key in file_ctx.index.outbound.called_class_http_wrappers
+        ):
+            return True
+    mod_key = (file_ctx.rel_path, site.fn_short)
+    spec = file_ctx.index.outbound.http_wrappers_by_file.get(mod_key)
+    return (
+        spec is not None
+        and spec.url_param_name == param_name
+        and mod_key in file_ctx.index.outbound.called_http_wrappers
+    )
+
+
 def _emit_resolved_http_calls(
     url_node: Node | None,
     method: str,
@@ -159,10 +185,13 @@ def _emit_resolved_http_calls(
                             resolved_path = base_prefix.rstrip("/") + resolved_path
                         if fallback_base:
                             resolved_base = fallback_base
-                elif fallback_base and not resolved_path.startswith(("http://", "https://")):
-                    resolved_base = fallback_base
+                elif not resolved_path.startswith(("http://", "https://")):
+                    if base_prefix:
+                        resolved_path = join_url_paths(base_prefix, resolved_path)
+                    if fallback_base:
+                        resolved_base = fallback_base
             file_ctx.add_call(site, "http", method, resolved_base, resolved_path)
-    else:
+    elif not _is_called_wrapper_url_param(url_node, file_ctx, site):
         file_ctx.add_unresolved(
             site.line,
             _describe_unresolved_url(url_node, file_ctx, site, context_label=context_label),
@@ -183,14 +212,24 @@ def _emit_http_wrapper_call(
         method_node = (
             pos_args[wrapper_spec.method_param_idx]
             if wrapper_spec.method_param_idx < len(pos_args)
-            else kw_args.get("method")
+            else (
+                (
+                    kw_args.get(wrapper_spec.method_param_name)
+                    if wrapper_spec.method_param_name
+                    else None
+                )
+                or kw_args.get("method")
+            )
         )
         if method_node is not None and method_node.type == "string":
             method = quoted_text(method_node, file_ctx.src).upper() or method
     url_node = (
         pos_args[wrapper_spec.url_param_idx]
         if wrapper_spec.url_param_idx < len(pos_args)
-        else kw_args.get("url")
+        else (
+            (kw_args.get(wrapper_spec.url_param_name) if wrapper_spec.url_param_name else None)
+            or kw_args.get("url")
+        )
     )
     _emit_resolved_http_calls(
         url_node,
@@ -198,8 +237,54 @@ def _emit_http_wrapper_call(
         file_ctx,
         site,
         fallback_base=wrapper_spec.base_config,
+        base_prefix=wrapper_spec.base_prefix,
         context_label=context_label,
     )
+
+
+def _unwrap_urllib_request(
+    arg_node: Node | None, file_ctx: OutboundFileCtx, site: CallSite
+) -> tuple[Node | None, str]:
+    cur = unwrap_parens(arg_node)
+    if cur is not None and cur.type == "identifier":
+        rhs_list = site.scope.var_exprs.get(node_text(cur, file_ctx.src), ())
+        if rhs_list:
+            cur = unwrap_parens(rhs_list[-1])
+    if cur is not None and cur.type == "call":
+        fn_text = callee_text(cur, file_ctx.src)
+        is_req = (
+            (
+                fn_text in ("Request", "urllib.request.Request")
+                and file_ctx.imap.has_package("urllib")
+            )
+            or file_ctx.imap.symbols.get(fn_text) == ("urllib.request", "Request")
+            or (
+                "." in fn_text
+                and resolve_imported_module(fn_text, file_ctx.imap) == "urllib.request.Request"
+            )
+        )
+        if is_req:
+            req_pos, req_kw = call_args(cur)
+            url_node = req_pos[0] if req_pos else req_kw.get("url")
+            method_node = req_kw.get("method")
+            if method_node is not None and method_node.type == "string":
+                method = quoted_text(method_node, file_ctx.src).upper() or "GET"
+            elif (len(req_pos) >= 2 and req_pos[1].type != "none") or (
+                "data" in req_kw and req_kw["data"].type != "none"
+            ):
+                method = "POST"
+            else:
+                method = "GET"
+            return url_node, method
+    return arg_node, "GET"
+
+
+def _handle_urlopen_call(
+    pos_args: list[Node], kw_args: dict[str, Node], file_ctx: OutboundFileCtx, site: CallSite
+) -> None:
+    raw_arg = pos_args[0] if pos_args else kw_args.get("url")
+    url_node, method = _unwrap_urllib_request(raw_arg, file_ctx, site)
+    _emit_resolved_http_calls(url_node, method, file_ctx, site)
 
 
 def _handle_standalone_call(
@@ -244,21 +329,33 @@ def _handle_standalone_call(
     )
     if is_urlopen:
         pos_args, kw_args = call_args(node)
-        url_node = pos_args[0] if pos_args else kw_args.get("url")
-        _emit_resolved_http_calls(url_node, "GET", file_ctx, site)
+        _handle_urlopen_call(pos_args, kw_args, file_ctx, site)
 
 
 def _handle_class_http_wrapper(
+    root: Node,
     root_text: str,
     steps: list[CallStep],
     file_ctx: OutboundFileCtx,
     site: CallSite,
 ) -> bool:
-    if root_text != "self" or not steps or not site.cls_name:
+    if not file_ctx.index.outbound.class_http_wrappers_by_file or not steps:
         return False
-    wrapper_spec = file_ctx.index.resolve_class_member(
+    cls_key = resolve_receiver_class(
+        root,
+        root_text,
         file_ctx.rel_path,
         site.cls_name,
+        site.scope,
+        file_ctx.imap,
+        file_ctx.index,
+        file_ctx.src,
+    )
+    if cls_key is None:
+        return False
+    wrapper_spec = file_ctx.index.resolve_class_member(
+        cls_key[0],
+        cls_key[1],
         steps[0][0],
         file_ctx.index.outbound.class_http_wrappers_by_file,
     )
@@ -368,7 +465,12 @@ def _handle_messaging_call(
             )
         )
     ):
-        key = _resolve_static_str(last_pos[0], file_ctx, site) if last_pos else ""
+        key_node = (
+            last_pos[0]
+            if last_pos
+            else (last_kw.get("name") or last_kw.get("key") or last_kw.get("channel"))
+        )
+        key = _resolve_static_str(key_node, file_ctx, site)
         file_ctx.add_call(
             site, "redis", last_attr.upper(), site.bindings.redis_vars.get(root_text, ""), key
         )
@@ -380,7 +482,8 @@ def _handle_messaging_call(
             or _has_ident_token(root_text, ("kafka", "producer"))
         )
     ):
-        topic = _resolve_static_str(last_pos[0], file_ctx, site) if last_pos else ""
+        topic_node = last_pos[0] if last_pos else last_kw.get("topic")
+        topic = _resolve_static_str(topic_node, file_ctx, site)
         file_ctx.add_call(
             site, "kafka", "PRODUCE", site.bindings.kafka_vars.get(root_text, ""), topic
         )
@@ -402,11 +505,7 @@ def _handle_messaging_call(
         routing_key = (
             _resolve_static_str(last_kw["routing_key"], file_ctx, site)
             if "routing_key" in last_kw
-            else (
-                _resolve_static_str(last_pos[1], file_ctx, site)
-                if (last_attr == "publish" and len(last_pos) >= 2)
-                else ""
-            )
+            else (_resolve_static_str(last_pos[1], file_ctx, site) if len(last_pos) >= 2 else "")
         )
         root_head = root_text.split(".", 1)[0]
         amqp_base = site.bindings.amqp_vars.get(root_text) or site.bindings.amqp_vars.get(
@@ -510,7 +609,7 @@ def _dispatch_chain_call(
         return
     if try_module_sdk_call(root_text, steps, last_attr, file_ctx, site):
         return
-    if _handle_class_http_wrapper(root_text, steps, file_ctx, site):
+    if _handle_class_http_wrapper(root, root_text, steps, file_ctx, site):
         return
     if _handle_http_client_call(root_text, steps, file_ctx, site):
         return
@@ -521,8 +620,7 @@ def _dispatch_chain_call(
         and resolve_imported_module(root_text, file_ctx.imap) == "urllib.request"
     ):
         pos_args, kw_args = steps[0][2], steps[0][3]
-        url_node = pos_args[0] if pos_args else kw_args.get("url")
-        _emit_resolved_http_calls(url_node, "GET", file_ctx, site)
+        _handle_urlopen_call(pos_args, kw_args, file_ctx, site)
         return
     _handle_messaging_call(root_text, last_attr, last_pos, last_kw, file_ctx, site)
 

@@ -1100,3 +1100,57 @@ async def run() -> None:
     assert ("redis", "SET", "REDIS_URL", "k") in calls
     assert ("kafka", "PRODUCE", "KAFKA_URL", "topic-1") in calls
     assert ("amqp", "PUBLISH", "AMQP_URL", "rk") in calls
+
+
+def test_outbound_wrappers_sdk_alias_urlopen_request_and_messaging_args(
+    extract: ExtractFn,
+) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import urllib.request
+import httpx
+import redis
+from kafka import KafkaProducer
+import pika
+from openai import OpenAI as OA
+
+API = os.getenv("API_URL", "https://api.example.com")
+AMQP = os.getenv("AMQP_URL", "amqp://localhost")
+
+def api_post(path: str) -> None:
+    httpx.post(f"{API}{path}")
+
+class PayClient:
+    def __init__(self) -> None:
+        self.hc = httpx.Client(base_url="https://api.example.com" + "/v1")
+
+    def charge(self, path: str) -> None:
+        self.hc.get(path)
+
+def run() -> None:
+    api_post(path="/v1/kw")
+    pc = PayClient()
+    pc.charge("/items")
+    oa = OA()
+    oa.chat.completions.create(model="gpt-4o", messages=[])
+    req = urllib.request.Request(f"{API}/v1/req", method="POST")
+    urllib.request.urlopen(req)
+    p = KafkaProducer(bootstrap_servers="localhost:9092")
+    p.send(topic="kw-topic", value=b"1")
+    r = redis.Redis(host="localhost")
+    r.set(name="kw-key", value="v")
+    ch = pika.BlockingConnection(pika.URLParameters(AMQP)).channel()
+    ch.basic_publish("ex", "pos-rk", b"1")
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "POST", "API", "/v1/kw") in calls
+    assert ("http", "GET", "", "https://api.example.com/v1/items") in calls
+    assert ("http", "CALL", "", "openai/chat.completions.create") in calls
+    assert ("http", "POST", "API", "/v1/req") in calls
+    assert ("kafka", "PRODUCE", "", "kw-topic") in calls
+    assert ("redis", "SET", "", "kw-key") in calls
+    assert ("amqp", "PUBLISH", "AMQP", "pos-rk") in calls
+    assert [u for u in data["unresolved"] if u["kind"] == "outbound_call"] == []

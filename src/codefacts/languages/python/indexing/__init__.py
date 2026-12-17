@@ -611,10 +611,20 @@ def build_repo_index(
     if best_sa_schema is not None:
         index.orm.sa_default_schema = best_sa_schema[1]
 
-    # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
+    # Second mini-pass: collect config client instances across all files before indexing uses
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file[rel_path]
-        starlette_vars, environs_vars = collect_config_clients(tree, src, imap)
+        s_vars, e_vars = collect_config_clients(tree, src, imap)
+        if s_vars:
+            index.config.starlette_vars_by_file[rel_path] = s_vars
+        if e_vars:
+            index.config.environs_vars_by_file[rel_path] = e_vars
+
+    for rel_path, (src, tree) in trees.items():
+        imap = index.imports_by_file[rel_path]
+        imp_s, imp_e = index.resolve_imported_config_clients(rel_path, imap)
+        starlette_vars = index.config.starlette_vars_by_file.get(rel_path, set()) | imp_s
+        environs_vars = index.config.environs_vars_by_file.get(rel_path, set()) | imp_e
         _index_module_assignments(
             rel_path,
             tree,
