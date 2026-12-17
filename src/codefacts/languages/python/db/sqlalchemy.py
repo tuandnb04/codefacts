@@ -317,7 +317,21 @@ def _extract_sa_filter(
                 attr = field_text(fn, "attribute", src)
                 obj = fn.child_by_field_name("object")
                 if (
-                    attr in ("in_", "notin_", "ilike", "like", "is_", "isnot", "contains")
+                    attr
+                    in (
+                        "in_",
+                        "notin_",
+                        "not_in",
+                        "ilike",
+                        "like",
+                        "is_",
+                        "isnot",
+                        "is_not",
+                        "contains",
+                        "icontains",
+                        "startswith",
+                        "endswith",
+                    )
                     and obj is not None
                     and obj.type == "attribute"
                 ):
@@ -531,6 +545,17 @@ def _resolve_sa2_target(
             if resolved is not None and (resolved.rel_path, resolved.name) not in seen_keys:
                 seen_keys.add((resolved.rel_path, resolved.name))
                 models.append(resolved)
+        if root_fn == "select" and not models:
+            for step_name, _, step_pos, _ in steps:
+                if step_name == "select_from":
+                    for arg in step_pos:
+                        resolved = _resolve_sa_arg_model(arg, call)
+                        if (
+                            resolved is not None
+                            and (resolved.rel_path, resolved.name) not in seen_keys
+                        ):
+                            seen_keys.add((resolved.rel_path, resolved.name))
+                            models.append(resolved)
         if not models:
             return None
         return models[0], root_fn, steps, models[1:]

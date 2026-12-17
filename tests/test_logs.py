@@ -515,3 +515,31 @@ def handle(order: Order) -> None:
     fmts = {(f["file"], f["line"], f["format"]) for f in data["log_formats"]}
     assert ("logback.xml", 3, "<%d> %msg%n") in fmts
     assert ("application.yml", 3, "%d{ISO8601} %msg%n") in fmts
+
+
+def test_dict_merge_pipe_in_log_extra(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": _ORDER_MODEL,
+            "l.py": """import logging
+from app.models import Order
+
+logger = logging.getLogger(__name__)
+
+def f(order: Order) -> None:
+    base = {"service": "pay"}
+    logger.info("evt", extra=base | {"status": order.status})
+    merged = base | {"tag": "v1"}
+    logger.info("evt2", extra=merged)
+""",
+        }
+    )
+    by_line = {lw["line"]: lw["fields"] for lw in data["log_writes"]}
+    assert by_line[8] == [
+        {"name": "service", "from": ""},
+        {"name": "status", "from": "public.app_order.status"},
+    ]
+    assert by_line[10] == [
+        {"name": "service", "from": ""},
+        {"name": "tag", "from": ""},
+    ]

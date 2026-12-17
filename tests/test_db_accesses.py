@@ -1522,3 +1522,30 @@ def run(db: Session, conn: sqlite3.Connection) -> None:
     ctas = [d for d in data["db_accesses"] if d["line"] == 19]
     assert {(d["table"], d["op"]) for d in ctas} == {("report", "write"), ("orders", "read")}
     assert by_line[20]["filter_columns"] == []
+
+
+def test_sa2_select_from_and_not_in_is_not(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "m.py": """from sqlalchemy import Column, Integer, String, select, func
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+    code = Column(String)
+
+def run(db: Session) -> None:
+    db.scalar(select(func.count()).select_from(Order).where(Order.status == "open"))
+    db.execute(select(Order).where(Order.status.not_in(["x", "y"]), Order.code.is_not(None)))
+""",
+        }
+    )
+    by_line = {d["line"]: d for d in data["db_accesses"]}
+    assert by_line[14]["table"] == "orders"
+    assert by_line[14]["conditions"] == ["status = 'open'"]
+    assert set(by_line[15]["filter_columns"]) == {"status", "code"}

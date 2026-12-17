@@ -424,8 +424,12 @@ def extract_client_base_expr(
     consts: Mapping[str, str],
     cfg_names: Container[str],
     cfg_objects: Mapping[str, set[str]],
+    *,
+    _depth: int = 0,
 ) -> tuple[str, str]:
     """Resolve a client base_url/target expression into (config_name, static_prefix)."""
+    if _depth > 16:
+        return "", ""
     cur = unwrap_parens(node)
     if cur is None:
         return "", ""
@@ -466,7 +470,7 @@ def extract_client_base_expr(
                 if expr is None:
                     return "", ""
                 base_cfg, sub_pfx = extract_client_base_expr(
-                    expr, src, consts, cfg_names, cfg_objects
+                    expr, src, consts, cfg_names, cfg_objects, _depth=_depth + 1
                 )
                 if base_cfg:
                     found_base = base_cfg
@@ -482,25 +486,44 @@ def extract_client_base_expr(
     if cur.type == "binary_operator":
         op = cur.child_by_field_name("operator")
         if op is not None and node_text(op, src) == "+":
+            right_nodes: list[Node | None] = []
+            while cur is not None and cur.type == "binary_operator":
+                cur_op = cur.child_by_field_name("operator")
+                if cur_op is None or node_text(cur_op, src) != "+":
+                    break
+                right_nodes.append(cur.child_by_field_name("right"))
+                cur = unwrap_parens(cur.child_by_field_name("left"))
             l_base, l_pfx = extract_client_base_expr(
-                cur.child_by_field_name("left"), src, consts, cfg_names, cfg_objects
+                cur, src, consts, cfg_names, cfg_objects, _depth=_depth + 1
             )
-            r_str = eval_string_expr(cur.child_by_field_name("right"), src, consts)
+            if not l_base and not l_pfx:
+                return "", ""
+            suffix_parts = [
+                r_str
+                for rn in reversed(right_nodes)
+                if (r_str := eval_string_expr(rn, src, consts))
+            ]
+            combined_pfx = l_pfx + "".join(suffix_parts)
             if l_base:
-                return l_base, (l_pfx + r_str) if r_str else l_pfx
-            if l_pfx:
-                return split_url_base_path((l_pfx + r_str) if r_str else l_pfx, cfg_names)
-            return "", ""
+                return l_base, combined_pfx
+            return split_url_base_path(combined_pfx, cfg_names)
         return "", ""
     if cur.type == "call":
         fn_node = cur.child_by_field_name("function")
         pos_args, _ = call_args(cur)
         if node_text(fn_node, src) == "str" and len(pos_args) == 1:
-            return extract_client_base_expr(pos_args[0], src, consts, cfg_names, cfg_objects)
+            return extract_client_base_expr(
+                pos_args[0], src, consts, cfg_names, cfg_objects, _depth=_depth + 1
+            )
         if fn_node is not None and fn_node.type == "attribute":
             if field_text(fn_node, "attribute", src) in ("rstrip", "lstrip", "strip"):
                 return extract_client_base_expr(
-                    fn_node.child_by_field_name("object"), src, consts, cfg_names, cfg_objects
+                    fn_node.child_by_field_name("object"),
+                    src,
+                    consts,
+                    cfg_names,
+                    cfg_objects,
+                    _depth=_depth + 1,
                 )
     return "", ""
 

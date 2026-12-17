@@ -21,6 +21,7 @@ from codefacts.languages.python.ast_utils import (
     node_text,
     quoted_field_text,
     quoted_text,
+    unwrap_parens,
     walk,
     walk_scope,
 )
@@ -391,6 +392,33 @@ def _extract_dict_call_fields(
     return fields
 
 
+def _collect_dict_merge_operands(node: Node, src: bytes) -> list[Node] | None:
+    cur = unwrap_parens(node)
+    if cur is None or cur.type != "binary_operator":
+        return None
+    op = cur.child_by_field_name("operator")
+    if op is None or node_text(op, src) != "|":
+        return None
+    operands: list[Node] = []
+    stack: list[Node] = [cur]
+    while stack:
+        item = unwrap_parens(stack.pop())
+        if item is None:
+            continue
+        if item.type == "binary_operator":
+            item_op = item.child_by_field_name("operator")
+            if item_op is not None and node_text(item_op, src) == "|":
+                right_n = item.child_by_field_name("right")
+                left_n = item.child_by_field_name("left")
+                if right_n is not None:
+                    stack.append(right_n)
+                if left_n is not None:
+                    stack.append(left_n)
+                continue
+        operands.append(item)
+    return operands
+
+
 def _extract_extra_var_fields(
     var_name: str,
     node: Node,
@@ -401,6 +429,11 @@ def _extract_extra_var_fields(
     for rhs in scope.var_exprs.get(var_name, []):
         if rhs.type == "dictionary":
             fields.extend(_extract_dict_fields(rhs, ctx, scope))
+        elif (
+            rhs.type == "binary_operator"
+            and _collect_dict_merge_operands(rhs, ctx.src) is not None
+        ):
+            _collect_dict_or_var_fields(rhs, node, ctx, scope, fields)
         elif rhs.type == "call":
             dict_call_fields = _extract_dict_call_fields(rhs, ctx, scope)
             if dict_call_fields is not None:
@@ -480,6 +513,16 @@ def _collect_dict_or_var_fields(
             fields.extend(dict_call_fields)
             if not dict_call_fields:
                 is_dynamic = False
+    elif arg_node.type == "binary_operator":
+        operands = _collect_dict_merge_operands(arg_node, ctx.src)
+        if operands is not None:
+            any_dyn = False
+            for op_node in operands:
+                if _collect_dict_or_var_fields(
+                    op_node, node, ctx, scope, fields, follow_splat=follow_splat
+                ):
+                    any_dyn = True
+            is_dynamic = any_dyn
     elif arg_node.type == "identifier":
         _extract_extra_var_fields(node_text(arg_node, ctx.src), node, ctx, scope, fields)
     return is_dynamic

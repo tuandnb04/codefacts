@@ -10,6 +10,7 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
     field_text,
+    iter_dict_literal_entries,
     iter_params,
     node_text,
     unwrap_await,
@@ -54,7 +55,13 @@ _MESSAGING_BIND_SPECS: tuple[_MessagingBindSpec, ...] = (
             "redis.StrictRedis",
             "redis.from_url",
             "Redis.from_url",
+            "redis.Redis.from_url",
+            "redis.StrictRedis.from_url",
             "redis.asyncio.from_url",
+            "redis.asyncio.Redis",
+            "redis.asyncio.StrictRedis",
+            "redis.asyncio.Redis.from_url",
+            "redis.asyncio.StrictRedis.from_url",
             "aioredis.from_url",
         ),
         short_ctors=("Redis", "StrictRedis"),
@@ -110,6 +117,13 @@ def _extract_config_base_from_node(
     if node.type == "identifier":
         ident = node_text(node, file_ctx.src)
         return ident if ident in file_ctx.config_names else ""
+    if node.type == "dictionary":
+        for k, v in iter_dict_literal_entries(node, file_ctx.src):
+            if k in ("bootstrap.servers", "metadata.broker.list", "url", "host"):
+                cand = _extract_config_base_from_node(v, file_ctx, config_objects)
+                if cand:
+                    return cand
+        return ""
     if node.type == "call":
         callee_name = callee_text(node, file_ctx.src)
         resolved = resolve_imported_module(callee_name, file_ctx.imap)

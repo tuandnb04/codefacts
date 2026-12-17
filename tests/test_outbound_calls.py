@@ -1176,3 +1176,34 @@ def run() -> None:
         ("GET", "API", "/v1/inline"),
         ("POST", "API", "/v1/items"),
     }
+
+
+def test_deep_client_base_plus_redis_asyncio_and_confluent_kafka_dict(
+    extract: ExtractFn,
+) -> None:
+    deep_plus = " + ".join(['"a"'] * 1200)
+    data = extract(
+        {
+            "o.py": f"""import os
+import httpx
+from redis.asyncio import Redis as AsyncRedis
+from confluent_kafka import Producer
+
+REDIS_URL = os.getenv("REDIS_URL")
+KAFKA_URL = os.getenv("KAFKA_URL")
+
+class C:
+    def __init__(self) -> None:
+        self.c = httpx.Client(base_url={deep_plus})
+
+async def run() -> None:
+    r = AsyncRedis.from_url(REDIS_URL)
+    await r.get("k")
+    p = Producer({{"bootstrap.servers": KAFKA_URL}})
+    p.produce("orders", b"1")
+""",
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("redis", "GET", "REDIS_URL", "k") in calls
+    assert ("kafka", "PRODUCE", "KAFKA_URL", "orders") in calls
