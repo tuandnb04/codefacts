@@ -34,11 +34,7 @@ from codefacts.languages.python.client_specs import (
     is_os_environ,
     match_sdk_ctor,
 )
-from codefacts.languages.python.constants import (
-    LOGGER_FACTORY_NAMES,
-    LOGGER_IMPORT_MODULES,
-    SQL_KEYWORDS,
-)
+from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
 from codefacts.languages.python.indexing.models import (
     DispatchWrapperSpec,
     EnvWrapperSpec,
@@ -47,6 +43,7 @@ from codefacts.languages.python.indexing.models import (
     SdkFactorySpec,
 )
 from codefacts.registry import SdkSpec, get_sdk_specs
+from codefacts.sql_extract import SQL_KEYWORDS
 
 _DJANGO_TERMINAL_OPS = frozenset(
     {
@@ -464,7 +461,7 @@ class _FileWrapperIndexer:
 
 def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
     """Index env_wrappers, dispatch_wrappers, qs_factories, log_helpers, sdk_factories, sql."""
-    specs = get_sdk_specs()
+    specs = get_sdk_specs("python")
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         file_consts = index.resolve_consts_for_file(rel_path, imap)
@@ -626,7 +623,7 @@ def _collect_local_sdks(
 
 def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
     """Propagate intra-file SDK client bindings into called function parameters."""
-    specs = get_sdk_specs()
+    specs = get_sdk_specs("python")
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         active_specs = active_sdk_specs(specs, imap)

@@ -13,13 +13,13 @@ from codefacts.analyzer import AnalyzerContext, CompleteFn
 from codefacts.llm.prompts import DB_RESOLVE_PROMPT, LOG_LINEAGE_PROMPT, SYSTEM_PROMPT
 from codefacts.llm.snippets import SnippetCutter
 from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, UnresolvedItem
+from codefacts.ts_utils import camel_to_snake
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
 MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _COND_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
@@ -227,8 +227,7 @@ def _format_relevant_schema(
     tokens: set[str] = set()
     for tok in raw_tokens:
         tokens.add(tok.lower())
-        snake = _CAMEL_SPLIT_RE.sub(r"\1_\2", tok).lower()
-        tokens.update(p for p in snake.split("_") if p)
+        tokens.update(p for p in camel_to_snake(tok).split("_") if p)
 
     co_tables = same_file_tables or set()
     scored: list[tuple[int, str]] = []

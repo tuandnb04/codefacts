@@ -296,7 +296,7 @@ def _emit_django_accesses(
 
     merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
     for extra_table, extra_fc, extra_jc, extra_conds in state.extra_accesses:
-        resolved_table = dj_ctx.index.resolve_table(extra_table, dj_ctx.ctx)
+        resolved_table = dj_ctx.ctx.resolve_table(extra_table)
         if resolved_table:
             fc_acc, jc_acc, cond_acc = merged_extra.setdefault(resolved_table, ([], [], []))
             fc_acc.extend(extra_fc)
@@ -326,7 +326,7 @@ def extract_django_chain(
         return
 
     state = _collect_django_chain_state(dj_model, steps, dj_ctx)
-    table = dj_ctx.index.resolve_table(dj_model.table, dj_ctx.ctx)
+    table = dj_ctx.ctx.resolve_table(dj_model.table)
     if table is None:
         dj_ctx.add_unresolved(f"Table '{dj_model.table}' not in --tables whitelist")
         return

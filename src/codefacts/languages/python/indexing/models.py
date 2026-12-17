@@ -4,7 +4,6 @@ from collections import ChainMap
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from codefacts.analyzer import AnalyzerContext
 from codefacts.languages.python.ast_utils import ImportMap
 
 
@@ -119,10 +118,6 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
 
 @dataclass
 class _RepoCaches:
-    tables_key: tuple[str, ...] | None = None
-    tables_exact: set[str] = field(default_factory=set)
-    tables_by_bare: dict[str, list[str]] = field(default_factory=dict)
-    tables_by_norm: dict[str, list[str]] = field(default_factory=dict)
     module_file: dict[tuple[str, str], str | None] = field(default_factory=dict)
     scoped_dj: dict[str, dict[str, DjangoModelInfo]] = field(default_factory=dict)
     scoped_sa: dict[str, dict[str, SqlAlchemyModelInfo]] = field(default_factory=dict)
@@ -199,52 +194,6 @@ class RepoIndex:
         self._cache.consts_frozen = True
         self._cache.consts.clear()
         self._cache.config_scope.clear()
-
-    def _ensure_table_cache(self, tables: list[str]) -> None:
-        key = tuple(tables)
-        if self._cache.tables_key == key:
-            return
-        exact: set[str] = set()
-        by_bare: dict[str, list[str]] = {}
-        by_norm: dict[str, list[str]] = {}
-        for tbl in dict.fromkeys(tables):
-            exact.add(tbl)
-            bare = tbl.split(".")[-1]
-            by_bare.setdefault(bare, []).append(tbl)
-            by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
-        self._cache.tables_key = key
-        self._cache.tables_exact = exact
-        self._cache.tables_by_bare = by_bare
-        self._cache.tables_by_norm = by_norm
-
-    def resolve_table(
-        self, raw_table: str, ctx: AnalyzerContext, *, strict_whitelist: bool = True
-    ) -> str | None:
-        """Resolve a table name against --tables whitelist if provided."""
-        if not ctx.tables:
-            return raw_table
-        self._ensure_table_cache(ctx.tables)
-        if raw_table in self._cache.tables_exact:
-            return raw_table
-        raw_bare = raw_table.rsplit(".", maxsplit=1)[-1]
-        matches = self._cache.tables_by_bare.get(raw_bare, [])
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raw_schema = raw_table.split(".", maxsplit=1)[0] if "." in raw_table else ""
-            if raw_schema:
-                for m in matches:
-                    if m.startswith(raw_schema + "."):
-                        return m
-            public_match = f"public.{raw_bare}"
-            if public_match in self._cache.tables_exact:
-                return public_match
-            return None if strict_whitelist else raw_table
-        raw_norm = raw_bare.replace("_", "")
-        norm_matches = self._cache.tables_by_norm.get(raw_norm, [])
-        if len(norm_matches) == 1:
-            return norm_matches[0]
-        return None if strict_whitelist else raw_table
 
     def resolve_module_file(self, from_rel: str, mod_name: str) -> str | None:
         """Resolve an import module name to the best matching file in the repo."""

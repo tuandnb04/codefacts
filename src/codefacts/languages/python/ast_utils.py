@@ -9,19 +9,32 @@ from pathlib import Path
 import tree_sitter_python as tspython
 from tree_sitter import Language, Node, Tree
 
+from codefacts.ts_utils import (
+    camel_to_snake as camel_to_snake,
+)
+from codefacts.ts_utils import (
+    contains_identifier as contains_identifier,
+)
+from codefacts.ts_utils import (
+    enclosing_name,
+)
+from codefacts.ts_utils import (
+    field_text as field_text,
+)
+from codefacts.ts_utils import (
+    ident_tokens as ident_tokens,
+)
+from codefacts.ts_utils import (
+    node_text as node_text,
+)
+from codefacts.ts_utils import (
+    walk as walk,
+)
+from codefacts.ts_utils import (
+    walk_scope as _walk_scope,
+)
+
 PY_LANGUAGE = Language(tspython.language())
-
-
-def node_text(node: Node | None, src: bytes) -> str:
-    if node is None:
-        return ""
-    return src[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
-
-
-def field_text(node: Node | None, field_name: str, src: bytes) -> str:
-    if node is None:
-        return ""
-    return node_text(node.child_by_field_name(field_name), src)
 
 
 def callee_text(call_node: Node, src: bytes) -> str:
@@ -75,16 +88,7 @@ CallStep = tuple[str, Node, list[Node], dict[str, Node]]
 
 def walk_scope(scope_node: Node) -> list[Node]:
     """Walk scope_node without descending into nested function_definition or class_definition."""
-    out: list[Node] = []
-    stack: list[Node] = list(reversed(scope_node.children))
-    while stack:
-        cur = stack.pop()
-        if cur != scope_node and cur.type in ("function_definition", "class_definition"):
-            continue
-        out.append(cur)
-        for ch in reversed(cur.children):
-            stack.append(ch)
-    return out
+    return _walk_scope(scope_node, ("function_definition", "class_definition"))
 
 
 def strip_quotes(text: str) -> str:
@@ -100,53 +104,10 @@ def strip_quotes(text: str) -> str:
     return s
 
 
-def camel_to_snake(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
-
-
-def ident_tokens(text: str) -> set[str]:
-    """Split a dotted/snake/camel identifier expression into lowercase word tokens."""
-    tokens: set[str] = set()
-    for seg in re.split(r"[._0-9]+", text):
-        if not seg:
-            continue
-        tokens.add(seg.lower())
-        tokens.update(part for part in camel_to_snake(seg).split("_") if part)
-    return tokens
-
-
-def contains_identifier(node: Node | None, ident: str, src: bytes) -> bool:
-    """Return True if an AST subtree references `ident` as an identifier node."""
-    if node is None or not ident:
-        return False
-    return any(cur.type == "identifier" and node_text(cur, src) == ident for cur in walk(node))
-
-
-def walk(node: Node) -> list[Node]:
-    out: list[Node] = []
-    stack: list[Node] = [node]
-    while stack:
-        cur = stack.pop()
-        out.append(cur)
-        for child in reversed(cur.named_children):
-            stack.append(child)
-    return out
-
-
 def enclosing_function(node: Node, src: bytes) -> str:
-    parts: list[str] = []
-    cur: Node | None = node.parent
-    while cur is not None:
-        if cur.type in ("function_definition", "class_definition"):
-            name_node = cur.child_by_field_name("name")
-            if name_node is not None:
-                parts.append(node_text(name_node, src))
-        cur = cur.parent
-    if not parts:
-        return "<module>"
-    parts.reverse()
-    return ".".join(parts)
+    return enclosing_name(
+        node, src, func_types=("function_definition",), class_types=("class_definition",)
+    )
 
 
 def enclosing_class_name(node: Node, src: bytes) -> str:

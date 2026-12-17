@@ -348,7 +348,7 @@ def _build_django_models(
             if db_table
             else f"public.{app_label}_{cname.lower()}"
         )
-        resolved_tbl = index.resolve_table(raw_tbl, ctx, strict_whitelist=False) or raw_tbl
+        resolved_tbl = ctx.resolve_table(raw_tbl, strict_whitelist=False) or raw_tbl
         info = DjangoModelInfo(
             name=cname,
             app_label=app_label,
@@ -497,7 +497,7 @@ def _build_sqlalchemy_models(
         tbl_name = explicit_tbl or camel_to_snake(cname)
         schema = explicit_schema or index.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
-        resolved_tbl = index.resolve_table(raw_tbl, ctx, strict_whitelist=False) or raw_tbl
+        resolved_tbl = ctx.resolve_table(raw_tbl, strict_whitelist=False) or raw_tbl
         sa_info = SqlAlchemyModelInfo(
             name=cname,
             table=resolved_tbl,

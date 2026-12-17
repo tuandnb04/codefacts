@@ -2,8 +2,6 @@
 
 import re
 
-import sqlglot
-from sqlglot import exp as sql_exp
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
@@ -14,6 +12,7 @@ from codefacts.languages.python.ast_utils import (
     node_text,
 )
 from codefacts.languages.python.db.common import DbCallContext
+from codefacts.sql_extract import extract_sql_facts
 
 
 def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str | None:
@@ -75,195 +74,10 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
     return None
 
 
-def _parse_sql_statement(sql_text: str, call: DbCallContext) -> sql_exp.Expr | None:
-    # Try Postgres dialect first (supports `$1` parameters), then fall back to generic SQL
-    try:
-        return sqlglot.parse_one(sql_text, read="postgres")
-    except Exception:
-        try:
-            return sqlglot.parse_one(sql_text)
-        except Exception:
-            call.add_unresolved("Unparseable SQL expression")
-            return None
-
-
-def _collect_sql_tables(
-    parsed: sql_exp.Expr,
-    cte_names: set[str],
-    call: DbCallContext,
-) -> tuple[list[tuple[str, str]], dict[str, str]]:
-    raw_tables: list[str] = []
-    tables_in_query: list[tuple[str, str]] = []
-    alias_to_table: dict[str, str] = {}
-    for tbl in parsed.find_all(sql_exp.Table):
-        if not tbl.name or tbl.name in cte_names:
-            continue
-        raw = f"{tbl.db}.{tbl.name}" if tbl.db else tbl.name
-        raw_tables.append(raw)
-        t_name = call.index.resolve_table(raw, call.ctx)
-        if t_name:
-            tables_in_query.append((tbl.name, t_name))
-            alias_to_table[tbl.name] = t_name
-            if tbl.alias:
-                alias_to_table[tbl.alias] = t_name
-
-    if not tables_in_query and raw_tables:
-        call.add_unresolved(
-            f"Table(s) {', '.join(sorted(set(raw_tables)))} not in --tables whitelist"
-        )
-    return tables_in_query, alias_to_table
-
-
-def _unwrap_from_table(node: sql_exp.Expr) -> sql_exp.Table | None:
-    arg_node = node.args.get("from_")
-    if arg_node is None:
-        arg_node = node.args.get("from")
-    if isinstance(arg_node, sql_exp.From):
-        arg_node = arg_node.this
-    return arg_node if isinstance(arg_node, sql_exp.Table) else None
-
-
-def _resolve_sql_table_node(
-    node: object, cte_names: set[str], alias_to_table: dict[str, str]
-) -> str:
-    if isinstance(node, sql_exp.Table) and node.name not in cte_names:
-        return alias_to_table.get(node.alias_or_name) or alias_to_table.get(node.name, "")
-    return ""
-
-
-def _resolve_where_scope_table(
-    where: sql_exp.Where,
-    cte_names: set[str],
-    alias_to_table: dict[str, str],
-    fallback_single: str,
-) -> str:
-    parent = where.parent
-    if not isinstance(parent, (sql_exp.Select, sql_exp.Update, sql_exp.Delete)):
-        return fallback_single
-    local_tbls: list[str] = []
-    candidates: list[sql_exp.Table] = []
-    from_tbl = _unwrap_from_table(parent)
-    if from_tbl is not None:
-        candidates.append(from_tbl)
-    this_node = parent.args.get("this")
-    if isinstance(this_node, sql_exp.Table):
-        candidates.append(this_node)
-    for arg_node in candidates:
-        resolved = _resolve_sql_table_node(arg_node, cte_names, alias_to_table)
-        if resolved:
-            local_tbls.append(resolved)
-    for jn in parent.args.get("joins") or []:
-        resolved = _resolve_sql_table_node(jn.args.get("this", None), cte_names, alias_to_table)
-        if resolved:
-            local_tbls.append(resolved)
-    unique_local = list(dict.fromkeys(local_tbls))
-    return unique_local[0] if len(unique_local) == 1 else fallback_single
-
-
-def _extract_where_clauses(
-    parsed: sql_exp.Expr,
-    cte_names: set[str],
-    alias_to_table: dict[str, str],
-    single_tbl: str,
-    per_tbl_fc: dict[str, list[str]],
-    per_tbl_cond: dict[str, list[str]],
-) -> None:
-    for where in parsed.find_all(sql_exp.Where):
-        scope_single_tbl = _resolve_where_scope_table(where, cte_names, alias_to_table, single_tbl)
-        for col in where.find_all(sql_exp.Column):
-            if col.name:
-                target_t = alias_to_table.get(col.table, "") if col.table else scope_single_tbl
-                if target_t in per_tbl_fc:
-                    per_tbl_fc[target_t].append(col.name)
-        for eq in where.find_all(sql_exp.EQ):
-            col_exp: sql_exp.Column | None = None
-            lit_exp: sql_exp.Literal | sql_exp.Boolean | None = None
-            if isinstance(eq.left, sql_exp.Column) and isinstance(
-                eq.right, (sql_exp.Literal, sql_exp.Boolean)
-            ):
-                col_exp, lit_exp = eq.left, eq.right
-            elif isinstance(eq.right, sql_exp.Column) and isinstance(
-                eq.left, (sql_exp.Literal, sql_exp.Boolean)
-            ):
-                col_exp, lit_exp = eq.right, eq.left
-            if col_exp is not None and lit_exp is not None:
-                lit_sql = lit_exp.sql()
-                if "__param__" in lit_sql:
-                    continue
-                target_t = (
-                    alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
-                )
-                if target_t in per_tbl_cond:
-                    per_tbl_cond[target_t].append(f"{col_exp.name} = {lit_sql}")
-
-
-def _extract_join_clauses(
-    parsed: sql_exp.Expr,
-    cte_names: set[str],
-    alias_to_table: dict[str, str],
-    single_tbl: str,
-    per_tbl_jc: dict[str, list[str]],
-) -> None:
-    for jn in parsed.find_all(sql_exp.Join):
-        on_expr = jn.args.get("on")
-        if on_expr is not None:
-            for col in on_expr.find_all(sql_exp.Column):
-                if col.name:
-                    target_t = alias_to_table.get(col.table, "") if col.table else single_tbl
-                    if target_t in per_tbl_jc:
-                        per_tbl_jc[target_t].append(col.name)
-        using_exprs = jn.args.get("using")
-        if not isinstance(using_exprs, list):
-            continue
-        jn_tbl = _resolve_sql_table_node(jn.args.get("this", None), cte_names, alias_to_table)
-        from_tbl = single_tbl
-        if not from_tbl and isinstance(jn.parent, sql_exp.Select):
-            from_tbl = _resolve_sql_table_node(
-                _unwrap_from_table(jn.parent), cte_names, alias_to_table
-            )
-        for u_exp in using_exprs:
-            if not isinstance(u_exp, sql_exp.Identifier) or not u_exp.name:
-                continue
-            if jn_tbl and jn_tbl in per_tbl_jc:
-                per_tbl_jc[jn_tbl].append(u_exp.name)
-            if from_tbl and from_tbl in per_tbl_jc and from_tbl != jn_tbl:
-                per_tbl_jc[from_tbl].append(u_exp.name)
-
-
 def extract_sql(sql_text: str, call: DbCallContext) -> None:
     """Parse a SQL query with sqlglot and emit per-table DbAccess facts."""
-    parsed = _parse_sql_statement(sql_text, call)
-    if parsed is None:
-        return
-
-    op = (
-        "read"
-        if isinstance(parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except))
-        else "write"
+    accesses, unresolved = extract_sql_facts(
+        sql_text, file=call.rel_path, line=call.line, function=call.fn, ctx=call.ctx
     )
-    # TODO: project CTE columns instead of skipping CTE names
-    cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
-    tables_in_query, alias_to_table = _collect_sql_tables(parsed, cte_names, call)
-    if not tables_in_query:
-        return
-
-    single_tbl = tables_in_query[0][1] if len(tables_in_query) == 1 else ""
-    per_tbl_fc: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    per_tbl_jc: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-    per_tbl_cond: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
-
-    _extract_where_clauses(parsed, cte_names, alias_to_table, single_tbl, per_tbl_fc, per_tbl_cond)
-    _extract_join_clauses(parsed, cte_names, alias_to_table, single_tbl, per_tbl_jc)
-
-    seen_tbls: set[str] = set()
-    for _, t_name in tables_in_query:
-        if t_name in seen_tbls:
-            continue
-        seen_tbls.add(t_name)
-        call.add_access(
-            op,
-            t_name,
-            filter_columns=per_tbl_fc.get(t_name, []),
-            join_columns=per_tbl_jc.get(t_name, []),
-            conditions=per_tbl_cond.get(t_name, []),
-        )
+    call.accesses.extend(accesses)
+    call.unresolved.extend(unresolved)

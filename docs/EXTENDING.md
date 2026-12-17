@@ -46,7 +46,13 @@ Analyzers implement `LanguageAnalyzer` (`src/codefacts/analyzer.py`):
        register_analyzer(GoAnalyzer)
    ```
 
-If `--llm` should cut function-level snippets for the new language, also call `register_snippet_language(...)` (imported from `codefacts.llm.snippets`) from the language package.
+If `--llm` should cut function-level snippets for the new language, also call `register_snippet_language(...)` (imported from `codefacts.llm.snippets`) from the language package (optionally passing `enclosing_name_fn` for custom receiver/method formatting).
+
+## Shared core utilities for new languages
+
+- `codefacts.ts_utils`: `TreeCache` (shared Pass 1/Pass 2 tree-sitter parse cache), `node_text`, `field_text`, `walk`, `walk_scope`, `contains_identifier`, `enclosing_name`, `camel_to_snake`, `ident_tokens`, `split_url_base_path`, `join_url_paths`, `HTTP_METHODS`, `MOUNTED_CONFIG_PREFIXES`.
+- `codefacts.sql_extract`: `SQL_KEYWORDS` and `extract_sql_facts(...)` for sqlglot-based SQL parsing and `--tables` whitelist resolution.
+- `AnalyzerContext` (`src/codefacts/analyzer.py`): `resolve_table(...)` and `register_table_schema(...)`.
 
 ## Custom LLM hook
 

@@ -16,10 +16,10 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
-from codefacts.languages.python.constants import SQL_KEYWORDS
 from codefacts.languages.python.db.common import DbCallContext, literal_str
 from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import SqlAlchemyModelInfo
+from codefacts.sql_extract import SQL_KEYWORDS
 
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
 _SA_SESSION_TYPES = frozenset(

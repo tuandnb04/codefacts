@@ -23,7 +23,6 @@ from codefacts.languages.python.client_specs import active_sdk_specs, extract_ht
 from codefacts.languages.python.constants import (
     AMQP_PACKAGES,
     HTTP_LIBS,
-    HTTP_METHODS,
     KAFKA_PACKAGES,
 )
 from codefacts.languages.python.indexing import RepoIndex
@@ -38,6 +37,7 @@ from codefacts.languages.python.outbound.sdk_calls import (
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
 from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
+from codefacts.ts_utils import HTTP_METHODS
 
 __all__ = ["extract_outbound_calls"]
 
@@ -387,7 +387,7 @@ def extract_outbound_calls(
     calls: list[OutboundCall] = []
     unresolved: list[UnresolvedItem] = []
 
-    specs = get_sdk_specs()
+    specs = get_sdk_specs("python")
     active_specs = active_sdk_specs(specs, imap)
     sdk_url_consts: dict[str, str] = {
         k: v for sdk_spec in active_specs.values() for k, v in sdk_spec.url_constants

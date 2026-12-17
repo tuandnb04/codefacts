@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from codefacts.analyzer import AnalyzerContext
-from codefacts.languages.python.indexing.models import RepoIndex
 from tests.conftest import ExtractFn
 
 
@@ -461,9 +460,8 @@ def test_resolve_table_multi_schema(
     strict_whitelist: bool,
     expected: str | None,
 ) -> None:
-    idx = RepoIndex()
     ctx = AnalyzerContext(root=tmp_path, tables=tables)
-    assert idx.resolve_table(raw_table, ctx, strict_whitelist=strict_whitelist) == expected
+    assert ctx.resolve_table(raw_table, strict_whitelist=strict_whitelist) == expected
 
 
 def test_sqlalchemy_ignores_docstring_markers(extract: ExtractFn) -> None:

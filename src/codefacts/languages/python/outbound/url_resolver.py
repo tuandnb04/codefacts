@@ -19,6 +19,7 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     unwrap_parens,
 )
+from codefacts.ts_utils import join_url_paths, split_url_base_path
 
 if TYPE_CHECKING:
     from codefacts.languages.python.outbound.context import OutboundFileCtx
@@ -30,20 +31,6 @@ class _UrlState:
     scope: FunctionScope
     config_objects: Mapping[str, set[str]]
     cls_name: str = ""
-
-
-def _split_url(raw: str, config_names: set[str]) -> tuple[str, str]:
-    """Split a static URL string into (base_config_name, path)."""
-    # Strip query strings before normalizing routes
-    cleaned = raw.split("?", 1)[0].strip()
-    if not cleaned:
-        return "", ""
-    match = re.match(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$", cleaned)
-    if match and match.group(1) in config_names:
-        return match.group(1), match.group(2) or ""
-    if cleaned in config_names:
-        return cleaned, ""
-    return "", cleaned
 
 
 def _substitute_template(
@@ -66,7 +53,7 @@ def _substitute_template(
         return arg_path
 
     built = re.sub(pattern, _replace, template).split("?", 1)[0]
-    return [(base_out, built)] if base_out else [_split_url(built, config_names)]
+    return [(base_out, built)] if base_out else [split_url_base_path(built, config_names)]
 
 
 def _lookup_self_string_attr(state: _UrlState, attr: str) -> str | None:
@@ -136,7 +123,7 @@ def _resolve_fstring(node: Node, state: _UrlState) -> list[tuple[str, str]]:
         else:
             parts.append("{expr}")
     joined = "".join(parts).split("?", 1)[0]
-    return [(base_found, joined)] if base_found else [_split_url(joined, config_names)]
+    return [(base_found, joined)] if base_found else [split_url_base_path(joined, config_names)]
 
 
 def _resolve_identifier(node: Node, state: _UrlState, depth: int) -> list[tuple[str, str]]:
@@ -150,7 +137,7 @@ def _resolve_identifier(node: Node, state: _UrlState, depth: int) -> list[tuple[
         if candidates:
             return candidates
     if identifier in state.file.consts:
-        return [_split_url(state.file.consts[identifier], state.file.config_names)]
+        return [split_url_base_path(state.file.consts[identifier], state.file.config_names)]
     return []
 
 
@@ -164,7 +151,7 @@ def _resolve_attribute(node: Node, state: _UrlState) -> list[tuple[str, str]]:
     if self_val is not None:
         if self_val in state.file.config_names:
             return [(self_val, "")]
-        return [_split_url(self_val, state.file.config_names)]
+        return [split_url_base_path(self_val, state.file.config_names)]
     return []
 
 
@@ -209,10 +196,7 @@ def _resolve_call_url(node: Node, state: _UrlState, depth: int) -> list[tuple[st
         if left and right:
             left_base, left_path = left[0]
             _right_base, right_path = right[0]
-            joined = (
-                (left_path.rstrip("/") + "/" + right_path.lstrip("/")) if left_path else right_path
-            )
-            return [(left_base, joined.split("?", 1)[0])]
+            return [(left_base, join_url_paths(left_path, right_path))]
     return []
 
 
@@ -257,7 +241,9 @@ def _resolve_node(node: Node | None, state: _UrlState, depth: int) -> list[tuple
         return []
     if unwrapped.type == "string":
         if not is_fstring(unwrapped):
-            return [_split_url(quoted_text(unwrapped, state.file.src), state.file.config_names)]
+            return [
+                split_url_base_path(quoted_text(unwrapped, state.file.src), state.file.config_names)
+            ]
         return _resolve_fstring(unwrapped, state)
     if unwrapped.type == "identifier":
         return _resolve_identifier(unwrapped, state, depth)

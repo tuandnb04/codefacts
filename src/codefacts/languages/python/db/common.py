@@ -73,7 +73,7 @@ class DbCallContext:
         emit_unresolved: bool = True,
     ) -> bool:
         """Resolve raw_table against --tables and emit DbAccess or unresolved."""
-        table = self.index.resolve_table(raw_table, self.ctx)
+        table = self.ctx.resolve_table(raw_table)
         if table:
             self.add_access(
                 op,

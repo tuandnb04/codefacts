@@ -1,9 +1,12 @@
 """Language-agnostic tree-sitter snippet cutter for LLM resolution."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from tree_sitter import Language, Node, Parser, Tree
+
+from codefacts.ts_utils import enclosing_name
 
 MAX_SNIPPET_LINES = 120
 MAX_IMPORT_LINES = 30
@@ -16,6 +19,7 @@ class SnippetLanguageSpec:
     class_types: frozenset[str]
     import_types: frozenset[str]
     wrapper_types: frozenset[str] = frozenset()
+    enclosing_name_fn: Callable[[Node, bytes], str] | None = None
 
 
 _SNIPPET_SPECS: dict[str, SnippetLanguageSpec] = {}
@@ -68,7 +72,17 @@ class SnippetCutter:
 
         fn_node = self._find_enclosing_function(tree.root_node, target_line - 1, spec.func_types)
         if fn_node is not None:
-            fn_name = self._enclosing_name(fn_node, src, spec)
+            fn_name = (
+                spec.enclosing_name_fn(fn_node, src)
+                if spec.enclosing_name_fn is not None
+                else enclosing_name(
+                    fn_node,
+                    src,
+                    func_types=spec.func_types,
+                    class_types=spec.class_types,
+                    include_self=True,
+                )
+            )
             outer = (
                 fn_node.parent
                 if fn_node.parent is not None and fn_node.parent.type in spec.wrapper_types
@@ -135,22 +149,6 @@ class SnippetCutter:
             for child in reversed(node.named_children):
                 stack.append(child)
         return best
-
-    @staticmethod
-    def _enclosing_name(fn_node: Node, src: bytes, spec: SnippetLanguageSpec) -> str:
-        parts: list[str] = []
-        cur: Node | None = fn_node
-        while cur is not None:
-            if cur.type in spec.func_types or cur.type in spec.class_types:
-                name_node = cur.child_by_field_name("name")
-                if name_node is not None:
-                    text = src[name_node.start_byte : name_node.end_byte].decode("utf-8", "ignore")
-                    parts.append(text)
-            cur = cur.parent
-        if not parts:
-            return "<module>"
-        parts.reverse()
-        return ".".join(parts)
 
     @staticmethod
     def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:

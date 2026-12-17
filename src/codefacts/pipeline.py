@@ -47,7 +47,14 @@ def extract_repo(
     if previous is not None and unchanged_files:
         merge_into_report(report, reuse_cached_facts(previous, unchanged_files))
 
-    _run_analyzers(analyzers, files, changed_files, ctx, report)
+    _run_analyzers(
+        analyzers,
+        files,
+        changed_files,
+        ctx,
+        report,
+        needs_schemas=llm_complete is not None and bool(changed_files),
+    )
     if llm_complete is not None:
         _run_llm(report, ctx, llm_complete, changed_files)
 
@@ -67,12 +74,18 @@ def _run_analyzers(
     changed_files: list[FileEntry],
     ctx: AnalyzerContext,
     report: CodeFactsReport,
+    *,
+    needs_schemas: bool = False,
 ) -> None:
     for analyzer in analyzers:
         matched_all = [(rel, p, d) for rel, p, d in files if p.suffix.lower() in analyzer.suffixes]
+        if not matched_all:
+            continue
         matched_changed = [
             (rel, p, d) for rel, p, d in changed_files if p.suffix.lower() in analyzer.suffixes
         ]
+        if not matched_changed and not needs_schemas:
+            continue
         analyzer.index_repo(matched_all, ctx)
         for rel, abs_path, _ in matched_changed:
             merge_into_report(report, analyzer.extract_file(rel, abs_path, ctx))

@@ -21,7 +21,6 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import is_http_client_ctor
-from codefacts.languages.python.constants import SQL_KEYWORDS
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.db.django import extract_django_chain
 from codefacts.languages.python.db.django_resolve import (
@@ -34,6 +33,7 @@ from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
+from codefacts.sql_extract import SQL_KEYWORDS
 
 __all__ = ["extract_db_accesses"]
 

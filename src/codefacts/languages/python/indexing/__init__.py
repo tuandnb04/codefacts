@@ -3,11 +3,10 @@
 from collections.abc import Callable, Collection
 from pathlib import Path
 
-from tree_sitter import Node, Parser, Tree
+from tree_sitter import Node, Tree
 
 from codefacts.analyzer import AnalyzerContext, FileEntry
 from codefacts.languages.python.ast_utils import (
-    PY_LANGUAGE,
     ImportMap,
     call_args,
     callee_text,
@@ -186,7 +185,7 @@ def _index_sa_core_table(
         else index.sa_default_schema
     )
     raw_full = f"{schema_name}.{raw_table}" if schema_name else raw_table
-    resolved_table = index.resolve_table(raw_full, ctx, strict_whitelist=False) or raw_full
+    resolved_table = ctx.resolve_table(raw_full, strict_whitelist=False) or raw_full
 
     columns: set[str] = set()
     pk_col = "id"
@@ -422,7 +421,6 @@ def build_repo_index(
 ) -> RepoIndex:
     """Run Pass 1 over all Python files to build RepoIndex."""
     index = RepoIndex()
-    parser = Parser(PY_LANGUAGE)
     app_dirs = _collect_django_app_dirs(files)
     raw_classes: list[tuple[str, Node, bytes, list[str]]] = []
     raw_class_bases: dict[tuple[str, str], list[str]] = {}
@@ -430,10 +428,8 @@ def build_repo_index(
     sa_mixin_cols: dict[tuple[str, str], set[str]] = {}
     raw_var_instantiations: list[tuple[str, str, str]] = []
 
-    for rel_path, abs_path, _ in files:
-        src = abs_path.read_bytes()
-        tree = parser.parse(src)
-        trees[rel_path] = (src, tree)
+    for rel_path, _abs_path, _ in files:
+        src, tree = trees[rel_path]
         index.imports_by_file[rel_path] = parse_imports(tree, src, rel_path)
         for mod in rel_path_to_modules(rel_path):
             index.module_to_files.setdefault(mod, []).append(rel_path)

@@ -122,12 +122,11 @@ def _is_non_queryset_rhs(rhs: Node, src: bytes) -> bool:
 def _make_m2m_model(
     base_model: DjangoModelInfo,
     m2m_field: str,
-    index: RepoIndex,
     ctx: AnalyzerContext | None = None,
 ) -> DjangoModelInfo:
     raw_table = f"{base_model.table}_{m2m_field}"
     table = (
-        index.resolve_table(raw_table, ctx, strict_whitelist=False)
+        ctx.resolve_table(raw_table, strict_whitelist=False)
         if ctx is not None
         else raw_table
     )
@@ -161,7 +160,7 @@ def _resolve_through_model(
     if model_node is None:
         return None
     base_model = index.resolve_django_model(node_text(model_node, src), rel_path, imap)
-    return _make_m2m_model(base_model, m2m_field, index, ctx) if base_model is not None else None
+    return _make_m2m_model(base_model, m2m_field, ctx) if base_model is not None else None
 
 
 def _lookup_class_qs_factory(
@@ -605,7 +604,7 @@ def _resolve_manager_target(
             and step_names
             and all(s in ("add", "remove", "set", "clear") for s in step_names)
         ):
-            return [_make_m2m_model(base_model, root_attr, index, dj_ctx.ctx)], False
+            return [_make_m2m_model(base_model, root_attr, dj_ctx.ctx)], False
         rel_target = index.resolve_django_relation_target(base_model, root_attr)
         if rel_target is not None:
             return [rel_target], False

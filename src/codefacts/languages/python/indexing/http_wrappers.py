@@ -19,8 +19,9 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.client_specs import extract_http_method_and_url
-from codefacts.languages.python.constants import HTTP_METHODS, HTTP_WRAPPER_LIBS
+from codefacts.languages.python.constants import HTTP_WRAPPER_LIBS
 from codefacts.languages.python.indexing.models import HttpWrapperSpec, RepoIndex
+from codefacts.ts_utils import HTTP_METHODS
 
 
 @dataclass(frozen=True)

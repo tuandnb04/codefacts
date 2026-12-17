@@ -11,8 +11,9 @@ from codefacts.languages.python.ast_utils import (
     node_text,
     quoted_text,
 )
-from codefacts.languages.python.constants import CONFIG_LIB_MODULES, MOUNTED_CONFIG_PREFIXES
+from codefacts.languages.python.constants import CONFIG_LIB_MODULES
 from codefacts.registry import SdkSpec, register_sdk_spec
+from codefacts.ts_utils import MOUNTED_CONFIG_PREFIXES
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
     SdkSpec(
