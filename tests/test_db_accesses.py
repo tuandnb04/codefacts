@@ -1016,56 +1016,6 @@ def run() -> None:
     assert not any(d["op"] == "write" for d in data["db_accesses"])
 
 
-def test_django_backing_field_lineage(extract: ExtractFn) -> None:
-    data = extract(
-        {
-            "app/models.py": """from django.db import models
-
-class Order(models.Model):
-    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
-    total = models.Field(net_amount_field="total_net_amount")
-""",
-            "app/views.py": """import logging
-from app.models import Order
-
-logger = logging.getLogger(__name__)
-
-def run(order: Order) -> None:
-    logger.info("total", extra={"amt": order.total_net_amount})
-""",
-        }
-    )
-    assert data["log_writes"][0]["fields"] == [
-        {"name": "amt", "from": "public.app_order.total_net_amount"}
-    ]
-
-
-def test_method_local_string_not_indexed_as_class_enum(extract: ExtractFn) -> None:
-    data = extract(
-        {
-            "app.py": """from slack_sdk import WebClient
-
-class Order:
-    DEFAULT_STATUS = "OPEN"
-
-    def create_context(self) -> dict:
-        local_val = "SHOULD_NOT_BE_ENUM"
-        return {"v": local_val}
-
-def make_call(client: WebClient, endpoint: str):
-    return client.api_call(endpoint)
-
-def run(client: WebClient) -> None:
-    make_call(client, Order.DEFAULT_STATUS)
-    make_call(client, Order.local_val)
-"""
-        }
-    )
-    paths = [c["path"] for c in data["outbound_calls"]]
-    assert "slack_sdk/OPEN" in paths
-    assert "slack_sdk/SHOULD_NOT_BE_ENUM" not in paths
-
-
 def test_django_decorated_write_method(extract: ExtractFn) -> None:
     data = extract(
         {

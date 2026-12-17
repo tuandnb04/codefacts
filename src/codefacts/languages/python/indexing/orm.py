@@ -57,8 +57,8 @@ def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
     return False
 
 
-def _method_body_has_django_write(mbody: Node, src: bytes, *, is_queryset: bool) -> bool:
-    for sub in walk(mbody):
+def _method_body_has_django_write(method_body: Node, src: bytes, *, is_queryset: bool) -> bool:
+    for sub in walk(method_body):
         if sub.type != "call":
             continue
         fn_node = sub.child_by_field_name("function")
@@ -603,17 +603,17 @@ def _index_querysets_and_bindings(
             if target.type == "function_definition" and (
                 key in index.orm.django_models_by_file or key in index.orm.queryset_models_by_file
             ):
-                mname = field_text(target, "name", src)
-                mbody = target.child_by_field_name("body")
+                method_name = field_text(target, "name", src)
+                method_body = target.child_by_field_name("body")
                 is_qs_cls = key in index.orm.queryset_models_by_file
-                if mbody is not None and _method_body_has_django_write(
-                    mbody, src, is_queryset=is_qs_cls
+                if method_body is not None and _method_body_has_django_write(
+                    method_body, src, is_queryset=is_qs_cls
                 ):
-                    index.orm.django_write_methods_by_file.setdefault(key, set()).add(mname)
+                    index.orm.django_write_methods_by_file.setdefault(key, set()).add(method_name)
                     owner_key = index.orm.queryset_models_by_file.get(key)
                     if owner_key is not None:
                         index.orm.django_write_methods_by_file.setdefault(owner_key, set()).add(
-                            mname
+                            method_name
                         )
             elif (
                 cname != "Meta"

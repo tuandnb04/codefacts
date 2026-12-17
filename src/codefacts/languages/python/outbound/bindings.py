@@ -15,7 +15,11 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     walk_scope,
 )
-from codefacts.languages.python.client_specs import PythonSdkSpec, match_sdk_ctor
+from codefacts.languages.python.client_specs import (
+    match_sdk_ctor,
+    match_sdk_ctor_with_hint,
+    sdk_is_subresource,
+)
 from codefacts.languages.python.constants import AMQP_PACKAGES, KAFKA_PACKAGES, REDIS_PACKAGES
 from codefacts.languages.python.indexing.wrappers import (
     resolve_chained_sdk_factory,
@@ -142,24 +146,25 @@ def _bind_param_clients(
 ) -> None:
     if scope_node.type != "function_definition":
         return
-    for pname, tname in iter_params(scope_node, file_ctx.src):
-        if tname:
+    for param_name, type_name in iter_params(scope_node, file_ctx.src):
+        if type_name:
             matched_sdk = False
-            for sname, sp in file_ctx.specs.items():
-                if tname in sp.client_classes:
-                    bindings.sdk_vars[pname] = (sname, "")
+            for sdk_name, spec in file_ctx.specs.items():
+                if type_name in spec.client_classes:
+                    bindings.sdk_vars[param_name] = (sdk_name, "")
                     matched_sdk = True
                     break
-            if not matched_sdk and is_http_client_ctor(tname, file_ctx.imap):
-                bindings.local_http_clients[pname] = ("", "")
+            if not matched_sdk and is_http_client_ctor(type_name, file_ctx.imap):
+                bindings.local_http_clients[param_name] = ("", "")
             cfg_hit = file_ctx.index.resolve_from_map(
-                file_ctx.rel_path, tname, file_ctx.index.config.classes_by_file, file_ctx.imap
+                file_ctx.rel_path, type_name, file_ctx.index.config.classes_by_file, file_ctx.imap
             )
             if cfg_hit is not None:
-                bindings.local_config_objects[pname] = set(cfg_hit[1])
-        if (file_ctx.rel_path, fn_name, pname) in file_ctx.index.outbound.fn_param_sdks:
+                bindings.local_config_objects[param_name] = set(cfg_hit[1])
+        if (file_ctx.rel_path, fn_name, param_name) in file_ctx.index.outbound.fn_param_sdks:
             bindings.sdk_vars.setdefault(
-                pname, file_ctx.index.outbound.fn_param_sdks[(file_ctx.rel_path, fn_name, pname)]
+                param_name,
+                file_ctx.index.outbound.fn_param_sdks[(file_ctx.rel_path, fn_name, param_name)],
             )
 
 
@@ -174,10 +179,9 @@ def _bind_sdk_subresource(
         return False
     sdk_name, svc_hint = bindings.sdk_vars[obj_text]
     cur_spec = file_ctx.specs.get(sdk_name)
-    subresource_attrs = (
-        cur_spec.subresource_attrs if isinstance(cur_spec, PythonSdkSpec) else frozenset()
-    )
-    if cur_spec is not None and (cur_spec.chained_resource_style or res_text in subresource_attrs):
+    if cur_spec is not None and (
+        cur_spec.chained_resource_style or sdk_is_subresource(cur_spec, res_text)
+    ):
         new_hint = f"{svc_hint}.{res_text}" if svc_hint else res_text
         bindings.sdk_vars[target_name] = (sdk_name, new_hint)
         return True
@@ -250,14 +254,9 @@ def _bind_sdk_client(
         )
         bindings.sdk_vars[target_name] = (matched_sdk, svc_hint)
     else:
-        for sdk_name, sdk_spec in file_ctx.active_specs.items():
-            if (
-                isinstance(sdk_spec, PythonSdkSpec)
-                and sdk_spec.class_suffixes
-                and any(callee_short.endswith(suf) for suf in sdk_spec.class_suffixes)
-            ):
-                bindings.sdk_vars[target_name] = (sdk_name, callee_short)
-                break
+        suffix_match = match_sdk_ctor_with_hint(callee_name, file_ctx.active_specs)
+        if suffix_match is not None:
+            bindings.sdk_vars[target_name] = suffix_match
 
     fn_call = right.child_by_field_name("function")
     if fn_call is not None and fn_call.type == "attribute":

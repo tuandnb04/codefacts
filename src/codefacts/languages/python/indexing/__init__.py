@@ -157,6 +157,7 @@ def _extract_sa_default_schema(
     tree: Tree, src: bytes, tables: Sequence[str] = ()
 ) -> tuple[int, str] | None:
     """Extract default schema from AST schema_translate_map={None: ...} if present."""
+    # Priority: 1 = literal/local string, 2 = --tables prefix/suffix, 3 = f-string default.
     scope_cache: dict[int, tuple[dict[str, str], dict[str, Node]]] = {}
     best: tuple[int, str] | None = None
 
@@ -363,6 +364,9 @@ def _index_module_assignments(
             index.outbound.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
 
 
+_ENUM_BASES = frozenset({"Enum", "StrEnum", "IntEnum", "ReprEnum", "Flag", "IntFlag"})
+
+
 def _index_class_definitions(
     rel_path: str,
     tree: Tree,
@@ -370,6 +374,8 @@ def _index_class_definitions(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
     raw_class_bases: dict[tuple[str, str], list[str]],
     pydantic_classes: dict[str, set[str]],
+    enum_classes: dict[str, set[str]],
+    raw_class_strings: dict[tuple[str, str, str], str],
     sa_mixin_cols: dict[tuple[str, str], set[str]],
     index: RepoIndex,
 ) -> None:
@@ -391,6 +397,8 @@ def _index_class_definitions(
             index.logs.formatter_classes_by_file.setdefault(rel_path, set()).add(class_name)
         if any(base in PYDANTIC_BASES for base in bases):
             pydantic_classes.setdefault(rel_path, set()).add(class_name)
+        if any(base in _ENUM_BASES or base.endswith("Enum") for base in bases):
+            enum_classes.setdefault(rel_path, set()).add(class_name)
 
         is_base_settings = "BaseSettings" in bases or "BaseSettings" in field_text(
             node, "superclasses", src
@@ -418,9 +426,7 @@ def _index_class_definitions(
                 if fn_short in ("Column", "mapped_column"):
                     cols.add(attr_name)
             elif attr_right is not None and attr_right.type == "string":
-                index.enum_values_by_file[(rel_path, class_name, attr_name)] = strip_quotes(
-                    attr_rhs_text
-                )
+                raw_class_strings[(rel_path, class_name, attr_name)] = strip_quotes(attr_rhs_text)
             if is_base_settings and attr_name != "model_config" and not attr_name.startswith("_"):
                 index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
@@ -436,46 +442,50 @@ def _resolve_class_bases(
     index: RepoIndex,
 ) -> None:
     classes_by_name: dict[str, list[tuple[str, str]]] = {}
-    for rel_path, cname in raw_class_bases:
-        classes_by_name.setdefault(cname, []).append((rel_path, cname))
+    for rel_path, class_name in raw_class_bases:
+        classes_by_name.setdefault(class_name, []).append((rel_path, class_name))
 
-    for (rel_path, cname), base_names in raw_class_bases.items():
+    for (rel_path, class_name), base_names in raw_class_bases.items():
         imap = index.imports_by_file.get(rel_path)
         resolved: list[tuple[str, str]] = []
-        for bname in base_names:
-            target = index.resolve_class_target(rel_path, bname, imap)
+        for base_name in base_names:
+            target = index.resolve_class_target(rel_path, base_name, imap)
             if target is not None:
                 resolved.append(target)
                 continue
-            cands = classes_by_name.get(bname, [])
-            if len(cands) == 1:
-                resolved.append(cands[0])
+            candidates = classes_by_name.get(base_name, [])
+            if len(candidates) == 1:
+                resolved.append(candidates[0])
         if resolved:
-            index.class_bases_by_file[(rel_path, cname)] = resolved
+            index.class_bases_by_file[(rel_path, class_name)] = resolved
 
 
 def _propagate_class_hierarchies(
     pydantic_classes: dict[str, set[str]],
+    enum_classes: dict[str, set[str]],
     index: RepoIndex,
 ) -> None:
     changed = True
     while changed:
         changed = False
-        for (rel_path, cname), base_keys in index.class_bases_by_file.items():
+        for (rel_path, class_name), base_keys in index.class_bases_by_file.items():
             for base_rel, base_name in base_keys:
                 for cls_map in (
                     index.logs.formatter_classes_by_file,
                     pydantic_classes,
+                    enum_classes,
                     index.config.pydantic_settings_classes_by_file,
                 ):
-                    if base_name in cls_map.get(base_rel, ()) and cname not in cls_map.get(
+                    if base_name in cls_map.get(base_rel, ()) and class_name not in cls_map.get(
                         rel_path, ()
                     ):
-                        cls_map.setdefault(rel_path, set()).add(cname)
+                        cls_map.setdefault(rel_path, set()).add(class_name)
                         changed = True
                 base_cfg_attrs = index.config.classes_by_file.get((base_rel, base_name))
                 if base_cfg_attrs:
-                    cur_attrs = index.config.classes_by_file.setdefault((rel_path, cname), set())
+                    cur_attrs = index.config.classes_by_file.setdefault(
+                        (rel_path, class_name), set()
+                    )
                     if not base_cfg_attrs.issubset(cur_attrs):
                         cur_attrs.update(base_cfg_attrs)
                         changed = True
@@ -527,6 +537,8 @@ def build_repo_index(
     raw_classes: list[tuple[str, Node, bytes, list[str]]] = []
     raw_class_bases: dict[tuple[str, str], list[str]] = {}
     pydantic_classes: dict[str, set[str]] = {}
+    enum_classes: dict[str, set[str]] = {}
+    raw_class_strings: dict[tuple[str, str, str], str] = {}
     sa_mixin_cols: dict[tuple[str, str], set[str]] = {}
     raw_var_instantiations: list[tuple[str, str, str]] = []
 
@@ -561,6 +573,8 @@ def build_repo_index(
             raw_classes,
             raw_class_bases,
             pydantic_classes,
+            enum_classes,
+            raw_class_strings,
             sa_mixin_cols,
             index,
         )
@@ -576,7 +590,12 @@ def build_repo_index(
                     index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
     _resolve_class_bases(raw_class_bases, index)
-    _propagate_class_hierarchies(pydantic_classes, index)
+    _propagate_class_hierarchies(pydantic_classes, enum_classes, index)
+    for (rel_path, class_name, attr_name), val in raw_class_strings.items():
+        if class_name in enum_classes.get(rel_path, ()) or (
+            attr_name.isupper() and not attr_name.startswith("_")
+        ):
+            index.enum_values_by_file[(rel_path, class_name, attr_name)] = val
     _bind_module_config_instances(raw_var_instantiations, index)
     index_orm_models(raw_classes, app_dirs, sa_mixin_cols, pydantic_classes, index, ctx)
     index_functions(trees, index)

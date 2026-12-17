@@ -18,7 +18,7 @@ from codefacts.languages.python.ast_utils import (
     walk,
 )
 from codefacts.languages.python.db.common import DbCallContext, literal_str
-from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
+from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import SqlAlchemyModelInfo
 from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.sql_extract import SQL_KEYWORDS
@@ -377,6 +377,7 @@ def _collect_sa2_chain(
     var_limits: Mapping[str, int] | None = None,
 ) -> tuple[Node, list[CallStep]] | None:
     """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
+    # Bound recursion depth across chained statement reassignments.
     if depth > 6:
         return None
     limits = var_limits if var_limits is not None else {}
@@ -492,9 +493,7 @@ def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
 
 
 def _add_dynamic_model_unresolved(node: Node, call: DbCallContext) -> None:
-    call.add_unresolved(
-        f"Dynamic SQLAlchemy model '{node_text(node, call.src)}' could not be statically resolved"
-    )
+    call.add_unresolved(f"SQLAlchemy model '{node_text(node, call.src)}' could not be resolved")
 
 
 def _handle_sa_query(
@@ -569,7 +568,7 @@ def _handle_sa_execute(first_pos: list[Node], call: DbCallContext) -> None:
         extract_sql(sql_str, call)
     elif sql_str is None:
         call.add_unresolved(
-            "Dynamic SQL or SQLAlchemy statement could not be resolved statically",
+            describe_unresolved_sql(first_pos[0], call, label="SQL or SQLAlchemy statement")
         )
 
 

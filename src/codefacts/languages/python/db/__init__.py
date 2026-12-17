@@ -28,7 +28,7 @@ from codefacts.languages.python.db.django_resolve import (
     resolve_expr_model,
     resolve_relation_path_models,
 )
-from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
+from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.patterns import is_http_client_ctor
@@ -75,7 +75,7 @@ def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src:
                 return False
             if fn_text.endswith((".cursor", ".connect")) or fn_text in ("cursor", "connect"):
                 return True
-    # Match split identifier tokens rather than substrings to avoid false positives.
+    # Tokenize receiver name so words like "currency" do not match "cur".
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 
@@ -111,7 +111,7 @@ def _handle_raw_sql_call(
         if sql_str and SQL_KEYWORDS.search(sql_str):
             extract_sql(sql_str, call)
         elif sql_str is None and (not is_fetch or call.imap.has_package("asyncpg")):
-            call.add_unresolved("Dynamic SQL expression could not be resolved statically")
+            call.add_unresolved(describe_unresolved_sql(pos_args[0], call))
     return True
 
 
@@ -168,7 +168,6 @@ def extract_db_accesses(
     ctx: AnalyzerContext,
     scopes: ScopeCache | None = None,
 ) -> tuple[list[DbAccess], list[UnresolvedItem]]:
-    """Extract db_accesses and db unresolved items from a Python file."""
     accesses: list[DbAccess] = []
     unresolved: list[UnresolvedItem] = []
 

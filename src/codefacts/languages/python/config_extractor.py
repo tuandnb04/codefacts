@@ -76,9 +76,9 @@ def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str
     """Extract a clean string representation for literal/constant config defaults."""
     if node is None:
         return ""
-    sval = eval_string_expr(node, src, consts)
-    if sval is not None:
-        return sval
+    static_val = eval_string_expr(node, src, consts)
+    if static_val is not None:
+        return static_val
     if node.type in ("integer", "float", "true", "false", "none"):
         return node_text(node, src)
     if (
@@ -93,6 +93,7 @@ def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
     cur = node
+    # Cap ancestor walk so deeply nested expressions do not scan indefinitely.
     for _ in range(10):
         parent = cur.parent
         if parent is None:
@@ -164,10 +165,10 @@ def _if_body_reads_var(
         cur = cur.parent
     if cur is None or cur.type != "if_statement":
         return False
-    conseq = cur.child_by_field_name("consequence")
-    if conseq is None:
+    consequence = cur.child_by_field_name("consequence")
+    if consequence is None:
         return False
-    for sub in walk(conseq):
+    for sub in walk(consequence):
         if sub.type == "subscript":
             target_text = field_text(sub, "value", src)
             key_node = sub.child_by_field_name("subscript")
@@ -329,27 +330,29 @@ class _ConfigCtx:
     out: list[ConfigRead] = field(default_factory=list)
 
 
-def _handle_pydantic_class(node: Node, ctx: _ConfigCtx) -> None:
-    indexed_settings = ctx.index.config.pydantic_settings_classes_by_file.get(ctx.rel_path, set())
-    cls_name = field_text(node, "name", ctx.src)
+def _handle_pydantic_class(node: Node, state: _ConfigCtx) -> None:
+    indexed_settings = state.index.config.pydantic_settings_classes_by_file.get(
+        state.rel_path, set()
+    )
+    cls_name = field_text(node, "name", state.src)
     is_settings = cls_name in indexed_settings or "BaseSettings" in field_text(
-        node, "superclasses", ctx.src
+        node, "superclasses", state.src
     )
     if not is_settings:
         return
     body = node.child_by_field_name("body")
     if body is None:
         return
-    env_prefix = _extract_pydantic_env_prefix(body, ctx.src, ctx.consts)
+    env_prefix = _extract_pydantic_env_prefix(body, state.src, state.consts)
     for stmt in body.named_children:
-        parsed = _parse_pydantic_field(stmt, env_prefix, ctx.rel_path, ctx.src, ctx.consts)
+        parsed = _parse_pydantic_field(stmt, env_prefix, state.rel_path, state.src, state.consts)
         if parsed is not None:
-            ctx.out.append(parsed)
-            ctx.local_config_names.add(parsed.name)
+            state.out.append(parsed)
+            state.local_config_names.add(parsed.name)
 
 
 def _record(
-    ctx: _ConfigCtx,
+    state: _ConfigCtx,
     line: int,
     name: str,
     variable: str,
@@ -357,9 +360,9 @@ def _record(
     required: bool,
     default: str = "",
 ) -> None:
-    ctx.out.append(
+    state.out.append(
         ConfigRead(
-            file=ctx.rel_path,
+            file=state.rel_path,
             line=line,
             name=name,
             variable=variable,
@@ -367,11 +370,11 @@ def _record(
             default=default,
         )
     )
-    ctx.local_config_names.add(name)
+    state.local_config_names.add(name)
 
 
 def _record_env(
-    ctx: _ConfigCtx,
+    state: _ConfigCtx,
     node: Node,
     line: int,
     var: str,
@@ -380,36 +383,40 @@ def _record_env(
     default_required: bool,
 ) -> None:
     default = (
-        _extract_default_str(default_node, ctx.src, ctx.consts)
+        _extract_default_str(default_node, state.src, state.consts)
         if default_node is not None
         else ""
     )
     required = False if default_node is not None else default_required
-    name = _assigned_name(node, ctx.src, ctx.consts) or var
-    _record(ctx, line, name, var, required=required, default=default)
+    name = _assigned_name(node, state.src, state.consts) or var
+    _record(state, line, name, var, required=required, default=default)
 
 
-def _handle_subscript(node: Node, line: int, ctx: _ConfigCtx) -> None:
-    target_text = field_text(node, "value", ctx.src)
-    if not is_os_environ(target_text, ctx.imap) or _is_env_write(node):
+def _handle_subscript(node: Node, line: int, state: _ConfigCtx) -> None:
+    target_text = field_text(node, "value", state.src)
+    if not is_os_environ(target_text, state.imap) or _is_env_write(node):
         return
     subscript_node = node.child_by_field_name("subscript")
-    var = eval_string_expr(subscript_node, ctx.src, ctx.consts)
+    var = eval_string_expr(subscript_node, state.src, state.consts)
     if var:
-        _record(ctx, line, _assigned_name(node, ctx.src, ctx.consts) or var, var, required=True)
+        _record(
+            state, line, _assigned_name(node, state.src, state.consts) or var, var, required=True
+        )
 
 
-def _handle_comparison(node: Node, line: int, ctx: _ConfigCtx) -> None:
+def _handle_comparison(node: Node, line: int, state: _ConfigCtx) -> None:
     if len(node.named_children) < 2:
         return
     if not any(not ch.is_named and ch.type in ("in", "not in") for ch in node.children):
         return
     lhs, rhs = node.named_children[0], node.named_children[-1]
-    if not is_os_environ(node_text(rhs, ctx.src), ctx.imap):
+    if not is_os_environ(node_text(rhs, state.src), state.imap):
         return
-    var = eval_string_expr(lhs, ctx.src, ctx.consts)
-    if var and not _if_body_reads_var(node, var, ctx.src, ctx.imap, ctx.consts):
-        _record(ctx, line, _assigned_name(node, ctx.src, ctx.consts) or var, var, required=False)
+    var = eval_string_expr(lhs, state.src, state.consts)
+    if var and not _if_body_reads_var(node, var, state.src, state.imap, state.consts):
+        _record(
+            state, line, _assigned_name(node, state.src, state.consts) or var, var, required=False
+        )
 
 
 def _handle_env_wrapper_call(
@@ -418,10 +425,10 @@ def _handle_env_wrapper_call(
     func_text: str,
     pos_args: list[Node],
     kw_args: dict[str, Node],
-    ctx: _ConfigCtx,
+    state: _ConfigCtx,
 ) -> bool:
-    env_hit = ctx.index.resolve_from_map(
-        ctx.rel_path, func_text, ctx.index.config.env_wrappers_by_file, ctx.imap
+    env_hit = state.index.resolve_from_map(
+        state.rel_path, func_text, state.index.config.env_wrappers_by_file, state.imap
     )
     if env_hit is None:
         return False
@@ -431,14 +438,28 @@ def _handle_env_wrapper_call(
         if spec.var_param_idx < len(pos_args)
         else kw_args.get(spec.var_param_name)
     )
-    var = eval_string_expr(var_node, ctx.src, ctx.consts)
+    var = eval_string_expr(var_node, state.src, state.consts)
     if var:
         default_node = None
         if spec.default_param_idx is not None and spec.default_param_idx < len(pos_args):
             default_node = pos_args[spec.default_param_idx]
         elif spec.default_param_name and spec.default_param_name in kw_args:
             default_node = kw_args[spec.default_param_name]
-        _record_env(ctx, node, line, var, default_node, default_required=True)
+        if default_node is not None:
+            _record_env(
+                state,
+                node,
+                line,
+                var,
+                default_node,
+                default_required=spec.required_when_omitted,
+            )
+        elif spec.has_default_value:
+            name = _assigned_name(node, state.src, state.consts) or var
+            _record(state, line, name, var, required=False, default=spec.default_value)
+        else:
+            name = _assigned_name(node, state.src, state.consts) or var
+            _record(state, line, name, var, required=spec.required_when_omitted)
     return True
 
 
@@ -448,70 +469,80 @@ def _handle_environs_attr_call(
     func_node: Node,
     pos_args: list[Node],
     kw_args: dict[str, Node],
-    ctx: _ConfigCtx,
+    state: _ConfigCtx,
 ) -> bool:
-    obj_text, attr_text = attr_parts(func_node, ctx.src)
-    if obj_text not in ctx.environs_vars:
+    obj_text, attr_text = attr_parts(func_node, state.src)
+    if obj_text not in state.environs_vars:
         return False
     if attr_text in _ENVIRONS_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
-        var = eval_string_expr(var_node, ctx.src, ctx.consts)
+        var = eval_string_expr(var_node, state.src, state.consts)
         if var:
             default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
-            _record_env(ctx, node, line, var, default_node, default_required=True)
+            _record_env(state, node, line, var, default_node, default_required=True)
         return True
     if attr_text in _DJANGO_ENVIRON_URL_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
         var = (
-            eval_string_expr(var_node, ctx.src, ctx.consts)
+            eval_string_expr(var_node, state.src, state.consts)
             or _DJANGO_ENVIRON_URL_METHODS[attr_text]
         )
-        _record_env(ctx, node, line, var, kw_args.get("default"), default_required=True)
+        _record_env(state, node, line, var, kw_args.get("default"), default_required=True)
         return True
     return False
 
 
-def _handle_call(node: Node, line: int, ctx: _ConfigCtx) -> None:
+def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
     func_node = node.child_by_field_name("function")
-    func_text = node_text(func_node, ctx.src)
+    func_text = node_text(func_node, state.src)
     pos_args, kw_args = call_args(node)
 
-    is_os_getenv = is_os_env_call(func_node, func_text, ctx.imap, ctx.src)
-    is_starlette_or_decouple = (
-        func_text in ctx.starlette_vars
-        or func_text in ctx.environs_vars
-        or (func_text == "decouple.config" and ctx.imap.has_package("decouple"))
+    is_os_getenv = is_os_env_call(func_node, func_text, state.imap, state.src)
+    is_environs_call = func_text in state.environs_vars
+    is_config_callable = func_text in state.starlette_vars or (
+        func_text == "decouple.config" and state.imap.has_package("decouple")
     )
-    if is_os_getenv or is_starlette_or_decouple:
-        var_node = pos_args[0] if pos_args else kw_args.get("key")
-        var = eval_string_expr(var_node, ctx.src, ctx.consts)
+    if is_os_getenv or is_config_callable or is_environs_call:
+        var_node: Node | None
+        if pos_args:
+            var_node = pos_args[0]
+        elif is_environs_call:
+            var_node = kw_args.get("var") or kw_args.get("name") or kw_args.get("key")
+        else:
+            var_node = kw_args.get("key") or kw_args.get("option")
+        var = eval_string_expr(var_node, state.src, state.consts)
         if var:
             default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
             _record_env(
-                ctx, node, line, var, default_node, default_required=is_starlette_or_decouple
+                state,
+                node,
+                line,
+                var,
+                default_node,
+                default_required=is_config_callable or is_environs_call,
             )
         return
 
-    if _handle_env_wrapper_call(node, line, func_text, pos_args, kw_args, ctx):
+    if _handle_env_wrapper_call(node, line, func_text, pos_args, kw_args, state):
         return
 
     if func_text in DJANGO_URL_CONFIG_FUNCS:
         var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
         if "env" in kw_args:
-            env_var = eval_string_expr(kw_args["env"], ctx.src, ctx.consts)
+            env_var = eval_string_expr(kw_args["env"], state.src, state.consts)
             if env_var:
                 var = env_var
-        _record_env(ctx, node, line, var, kw_args.get("default"), default_required=True)
+        _record_env(state, node, line, var, kw_args.get("default"), default_required=True)
         return
 
     if func_node is not None and func_node.type == "attribute":
-        if _handle_environs_attr_call(node, line, func_node, pos_args, kw_args, ctx):
+        if _handle_environs_attr_call(node, line, func_node, pos_args, kw_args, state):
             return
 
-    mounted_path = is_mounted_config_open(node, func_text, ctx.imap, ctx.src)
+    mounted_path = is_mounted_config_open(node, func_text, state.imap, state.src)
     if mounted_path is not None:
-        name = _assigned_name(node, ctx.src, ctx.consts) or mounted_path.rsplit("/", 1)[-1]
-        _record(ctx, line, name, mounted_path, required=True)
+        name = _assigned_name(node, state.src, state.consts) or mounted_path.rsplit("/", 1)[-1]
+        _record(state, line, name, mounted_path, required=True)
 
 
 def extract_config_reads(
@@ -522,9 +553,8 @@ def extract_config_reads(
     index: RepoIndex,
     local_config_names: set[str],
 ) -> list[ConfigRead]:
-    """Extract config_reads from a Python file."""
     starlette_vars, environs_vars = _collect_config_clients(tree, src, imap)
-    ctx = _ConfigCtx(
+    state = _ConfigCtx(
         rel_path=rel_path,
         src=src,
         imap=imap,
@@ -537,11 +567,11 @@ def extract_config_reads(
     for node in walk(tree.root_node):
         line = node.start_point[0] + 1
         if node.type == "class_definition":
-            _handle_pydantic_class(node, ctx)
+            _handle_pydantic_class(node, state)
         elif node.type == "subscript":
-            _handle_subscript(node, line, ctx)
+            _handle_subscript(node, line, state)
         elif node.type == "comparison_operator":
-            _handle_comparison(node, line, ctx)
+            _handle_comparison(node, line, state)
         elif node.type == "call":
-            _handle_call(node, line, ctx)
-    return ctx.out
+            _handle_call(node, line, state)
+    return state.out

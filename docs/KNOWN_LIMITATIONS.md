@@ -7,10 +7,9 @@
 When a table or collection name comes from an env var or runtime config, static analysis cannot know the concrete table:
 
 ```python
-vectorstore = AlloyDBVectorStore.create_sync(
-    engine=pg_engine,
-    table_name=os.environ["ALLOYDB_TABLE_NAME"],
-    ...
+vectorstore = PGVector.from_existing_index(
+    embedding=embeddings,
+    collection_name=os.environ["VECTOR_COLLECTION"],
 )
 vectorstore.similarity_search(query)
 ```

@@ -11,7 +11,11 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     unwind_call_chain,
 )
-from codefacts.languages.python.client_specs import DEFAULT_PYTHON_DENY_METHODS, PythonSdkSpec
+from codefacts.languages.python.client_specs import (
+    DEFAULT_PYTHON_DENY_METHODS,
+    iter_untyped_dispatch_sdks,
+    sdk_subresource_allow_methods,
+)
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
 from codefacts.schema import OutboundCall
 
@@ -64,9 +68,7 @@ def _dispatch_call_target(
     if inner_root_name in site.bindings.sdk_vars:
         sdk_name, service = site.bindings.sdk_vars[inner_root_name]
         return _make_sdk_call(file_ctx, site, sdk_name, service, resource, method_name)
-    for sdk_name, spec in file_ctx.active_specs.items():
-        if not (isinstance(spec, PythonSdkSpec) and spec.infer_untyped_dispatch):
-            continue
+    for sdk_name in iter_untyped_dispatch_sdks(file_ctx.active_specs):
         service = next(
             (val[1] for val in site.bindings.sdk_vars.values() if val[0] == sdk_name and val[1]),
             "",
@@ -155,14 +157,10 @@ def try_sdk_var_call(
         return True
 
     call_attr = last_attr if spec.chained_resource_style else steps[0][0]
-    subresource_attrs = (
-        spec.subresource_attrs if isinstance(spec, PythonSdkSpec) else frozenset()
-    )
     subresource_allow = (
-        spec.subresource_allow_methods if isinstance(spec, PythonSdkSpec) else frozenset()
+        sdk_subresource_allow_methods(spec, service_hint) if service_hint else None
     )
-    is_subresource = bool(service_hint and service_hint in subresource_attrs)
-    if is_subresource:
+    if subresource_allow is not None:
         if subresource_allow and call_attr not in subresource_allow:
             return True
     else:

@@ -20,7 +20,7 @@ from codefacts.languages.python.db.django_resolve import (
     iter_q_calls,
     resolve_relation_path_models,
 )
-from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
+from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import DjangoModelInfo
 
 _DJANGO_BOTH_OPS = frozenset({"get_or_create", "update_or_create"})
@@ -195,7 +195,7 @@ def _extract_raw_django_steps(
         if sql_str:
             extract_sql(sql_str, call)
         elif sql_str is None:
-            call.add_unresolved("Dynamic raw SQL expression could not be resolved statically")
+            call.add_unresolved(describe_unresolved_sql(pos_args[0], call, label="raw SQL"))
 
 
 def _collect_f_expr_relations(

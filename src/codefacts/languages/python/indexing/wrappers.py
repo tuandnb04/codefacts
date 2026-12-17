@@ -31,9 +31,9 @@ from codefacts.languages.python.ast_utils import (
     walk_scope,
 )
 from codefacts.languages.python.client_specs import (
-    PythonSdkSpec,
     active_sdk_specs,
     match_sdk_ctor,
+    sdk_dispatch_methods,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
 from codefacts.languages.python.indexing.models import (
@@ -75,13 +75,48 @@ _DJANGO_TERMINAL_OPS = frozenset(
 )
 
 
+def _extract_param_default(
+    fn_node: Node,
+    param_name: str,
+    src: bytes,
+    consts: ChainMap[str, str],
+) -> tuple[bool, str]:
+    params_node = fn_node.child_by_field_name("parameters")
+    if params_node is None:
+        return False, ""
+    for param in params_node.named_children:
+        if param.type not in ("default_parameter", "typed_default_parameter"):
+            continue
+        name_node = param.child_by_field_name("name")
+        if name_node is None or node_text(name_node, src) != param_name:
+            continue
+        val_node = param.child_by_field_name("value")
+        if val_node is None:
+            return False, ""
+        static_val = eval_string_expr(val_node, src, consts)
+        if static_val is not None:
+            return True, static_val
+        if val_node.type in ("integer", "float", "true", "false", "none"):
+            return True, node_text(val_node, src)
+        if (
+            val_node.type == "unary_operator"
+            and val_node.named_children
+            and val_node.named_children[0].type in ("integer", "float")
+        ):
+            return True, node_text(val_node, src)
+        return True, ""
+    return False, ""
+
+
 def _index_env_wrapper(
     rel_path: str,
+    fn_node: Node,
     fn_name: str,
     param_list: list[str],
     body: Node,
     imap: ImportMap,
     src: bytes,
+    file_consts: ChainMap[str, str],
     index: RepoIndex,
 ) -> None:
     if not param_list:
@@ -90,16 +125,18 @@ def _index_env_wrapper(
     if not valid_params:
         return
     matched_param: str | None = None
+    used_subscript = False
     for sub in walk_scope(body):
         if sub.type == "call":
-            fn_node = sub.child_by_field_name("function")
-            fn_text = node_text(fn_node, src)
-            if is_os_env_call(fn_node, fn_text, imap, src, include_setdefault=False):
+            fn_node_call = sub.child_by_field_name("function")
+            fn_text = node_text(fn_node_call, src)
+            if is_os_env_call(fn_node_call, fn_text, imap, src, include_setdefault=False):
                 pos_args, _ = call_args(sub)
                 if pos_args and pos_args[0].type == "identifier":
-                    cand = node_text(pos_args[0], src)
-                    if cand in valid_params:
-                        matched_param = cand
+                    candidate = node_text(pos_args[0], src)
+                    if candidate in valid_params:
+                        matched_param = candidate
+                        used_subscript = False
                         break
         elif sub.type == "subscript":
             target_text = field_text(sub, "value", src)
@@ -109,9 +146,10 @@ def _index_env_wrapper(
                 and key_node is not None
                 and key_node.type == "identifier"
             ):
-                cand = node_text(key_node, src)
-                if cand in valid_params:
-                    matched_param = cand
+                candidate = node_text(key_node, src)
+                if candidate in valid_params:
+                    matched_param = candidate
+                    used_subscript = True
                     break
     if matched_param is None:
         return
@@ -121,11 +159,20 @@ def _index_env_wrapper(
         if param_idx + 1 < len(param_list) and "default" in param_list[param_idx + 1]
         else None
     )
+    default_param_name = param_list[default_idx] if default_idx is not None else None
+    has_default_value, default_value = (
+        _extract_param_default(fn_node, default_param_name, src, file_consts)
+        if default_param_name is not None
+        else (False, "")
+    )
     index.config.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
         var_param_idx=param_idx,
         var_param_name=matched_param,
         default_param_idx=default_idx,
-        default_param_name=param_list[default_idx] if default_idx is not None else None,
+        default_param_name=default_param_name,
+        default_value=default_value,
+        has_default_value=has_default_value,
+        required_when_omitted=used_subscript and not has_default_value,
     )
 
 
@@ -138,12 +185,7 @@ def _index_dispatch_wrapper(
     src: bytes,
     index: RepoIndex,
 ) -> None:
-    dispatch_methods = {
-        m
-        for spec in active_specs.values()
-        if isinstance(spec, PythonSdkSpec)
-        for m in spec.dispatch_methods
-    }
+    dispatch_methods = sdk_dispatch_methods(active_specs)
     for call_node in walk_scope(body):
         if call_node.type != "call":
             continue
@@ -433,37 +475,59 @@ def _index_return_artifacts(
         _index_return_log_and_sdk(ctx, ret_val, fn_name, param_list, body)
 
 
-def _index_function(ctx: _WrapperCtx, node: Node) -> None:
-    fn_name = field_text(node, "name", ctx.src)
-    param_list = param_names(node, ctx.src)
+def _index_function(wrap_ctx: _WrapperCtx, node: Node) -> None:
+    fn_name = field_text(node, "name", wrap_ctx.src)
+    param_list = param_names(node, wrap_ctx.src)
     body = node.child_by_field_name("body")
     if body is None:
         return
 
-    _index_env_wrapper(ctx.rel_path, fn_name, param_list, body, ctx.imap, ctx.src, ctx.index)
-    _index_dispatch_wrapper(
-        ctx.rel_path, fn_name, param_list, body, ctx.active_specs, ctx.src, ctx.index
+    _index_env_wrapper(
+        wrap_ctx.rel_path,
+        node,
+        fn_name,
+        param_list,
+        body,
+        wrap_ctx.imap,
+        wrap_ctx.src,
+        wrap_ctx.file_consts,
+        wrap_ctx.index,
     )
-    _index_logger_factory(ctx.rel_path, fn_name, body, ctx.imap, ctx.src, ctx.index)
+    _index_dispatch_wrapper(
+        wrap_ctx.rel_path,
+        fn_name,
+        param_list,
+        body,
+        wrap_ctx.active_specs,
+        wrap_ctx.src,
+        wrap_ctx.index,
+    )
+    _index_logger_factory(
+        wrap_ctx.rel_path, fn_name, body, wrap_ctx.imap, wrap_ctx.src, wrap_ctx.index
+    )
 
     ret_type_node = node.child_by_field_name("return_type")
     is_method = bool(param_list and param_list[0] in ("self", "cls"))
-    cls_scope_name = enclosing_class_name(node, ctx.src) if is_method else ""
+    cls_scope_name = enclosing_class_name(node, wrap_ctx.src) if is_method else ""
     if ret_type_node is not None:
-        ret_type_str = node_text(ret_type_node, ctx.src)
+        ret_type_str = node_text(ret_type_node, wrap_ctx.src)
         if "QuerySet" in ret_type_str:
-            qs_model_name = extract_generic_type_arg(ret_type_node, ("QuerySet",), ctx.src)
+            qs_model_name = extract_generic_type_arg(ret_type_node, ("QuerySet",), wrap_ctx.src)
             if qs_model_name:
-                model_info = ctx.index.resolve_django_model(qs_model_name, ctx.rel_path, ctx.imap)
+                model_info = wrap_ctx.index.resolve_django_model(
+                    qs_model_name, wrap_ctx.rel_path, wrap_ctx.imap
+                )
                 if model_info is not None:
                     m_key = (model_info.rel_path, model_info.name)
                     if is_method and cls_scope_name:
-                        cls_key = (ctx.rel_path, cls_scope_name, fn_name)
-                        ctx.index.orm.class_qs_factories_by_file[cls_key] = m_key
+                        cls_key = (wrap_ctx.rel_path, cls_scope_name, fn_name)
+                        wrap_ctx.index.orm.class_qs_factories_by_file[cls_key] = m_key
                     else:
-                        ctx.index.orm.qs_factories_by_file[(ctx.rel_path, fn_name)] = m_key
+                        wrap_ctx.index.orm.qs_factories_by_file[(wrap_ctx.rel_path, fn_name)] = (
+                            m_key
+                        )
 
-    _index_return_artifacts(ctx, node, fn_name, param_list, body, is_method, cls_scope_name)
+    _index_return_artifacts(wrap_ctx, node, fn_name, param_list, body, is_method, cls_scope_name)
 
 
 def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:

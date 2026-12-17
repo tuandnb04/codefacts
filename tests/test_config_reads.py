@@ -313,3 +313,49 @@ IS_EQ = "NOT_IN_OP" == os.environ
         }
     )
     assert not any(c["variable"] == "NOT_IN_OP" for c in data["config_reads"])
+
+
+def test_environs_and_decouple_keyword_args(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """from decouple import config
+from environs import Env
+
+env = Env()
+A = env(var="ENVIRONS_VAR", default="a")
+B = env(name="ENVIRONS_NAME")
+C = config(option="DECOUPLE_OPT", default="c")
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["ENVIRONS_VAR"]["default"] == "a"
+    assert by_var["ENVIRONS_NAME"]["required"] is True
+    assert by_var["DECOUPLE_OPT"]["default"] == "c"
+
+
+def test_env_wrapper_signature_defaults_and_optional_getenv(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+
+def get_bool_env(name: str, default: bool = False) -> bool:
+    return os.getenv(name, str(default)).lower() == "true"
+
+def get_opt_env(name: str) -> str | None:
+    return os.getenv(name)
+
+def get_req_env(name: str) -> str:
+    return os.environ[name]
+
+FLAG = get_bool_env("FEATURE_FLAG")
+OPT = get_opt_env("OPT_VAR")
+REQ = get_req_env("REQ_VAR")
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["FEATURE_FLAG"]["required"] is False
+    assert by_var["FEATURE_FLAG"]["default"] == "False"
+    assert by_var["OPT_VAR"]["required"] is False
+    assert by_var["REQ_VAR"]["required"] is True

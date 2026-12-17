@@ -51,6 +51,9 @@ class EnvWrapperSpec:
     var_param_name: str
     default_param_idx: int | None = None
     default_param_name: str | None = None
+    default_value: str = ""
+    has_default_value: bool = False
+    required_when_omitted: bool = True
 
 
 @dataclass(frozen=True)
@@ -415,6 +418,7 @@ class RepoIndex:
         result: list[tuple[str, str]] = []
         queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
+        # Cap BFS traversal to guard against pathological or cyclic inheritance graphs.
         while queue and len(seen) < 24:
             cur = queue.popleft()
             if cur in seen:
@@ -548,7 +552,8 @@ class RepoIndex:
         return None
 
     def resolve_consts_for_file(self, rel_path: str, imap: ImportMap) -> ChainMap[str, str]:
-        if self._pass1_frozen and rel_path in self._consts_cache:
+        use_cache = self._pass1_frozen and imap is self.imports_by_file.get(rel_path)
+        if use_cache and rel_path in self._consts_cache:
             return self._consts_cache[rel_path]
         local = self.constants_by_file.get(rel_path, {})
         imported: dict[str, str] = {}
@@ -570,7 +575,7 @@ class RepoIndex:
                     for k, v in self.constants_by_file.get(star_file, {}).items():
                         imported.setdefault(k, v)
         res = ChainMap(dict(local), imported)
-        if self._pass1_frozen:
+        if use_cache:
             self._consts_cache[rel_path] = res
         return res
 
@@ -582,20 +587,24 @@ class RepoIndex:
         cache: dict[str, dict[str, M]],
         imap: ImportMap | None,
     ) -> dict[str, M]:
-        if rel_path in cache:
+        use_cache = self._pass1_frozen and (
+            imap is None or imap is self.imports_by_file.get(rel_path)
+        )
+        if use_cache and rel_path in cache:
             return cache[rel_path]
         scoped: dict[str, M] = {}
-        for cname in self.defined_classes_by_file.get(rel_path, ()):
-            model = by_file.get((rel_path, cname))
+        for class_name in self.defined_classes_by_file.get(rel_path, ()):
+            model = by_file.get((rel_path, class_name))
             if model is not None:
-                scoped[cname] = model
+                scoped[class_name] = model
         cur_imap = imap or self.imports_by_file.get(rel_path)
         if cur_imap is not None:
             for local_name in cur_imap.symbols:
                 model = self._resolve_model(local_name, rel_path, by_file, by_name, cur_imap, False)
                 if model is not None:
                     scoped[model.name] = model
-        cache[rel_path] = scoped
+        if use_cache:
+            cache[rel_path] = scoped
         return scoped
 
     def get_scoped_django_models(
@@ -623,7 +632,8 @@ class RepoIndex:
     def resolve_config_scope(
         self, rel_path: str, imap: ImportMap, local_config_names: set[str]
     ) -> tuple[set[str], dict[str, set[str]]]:
-        if self._pass1_frozen and rel_path in self._config_scope_cache:
+        use_cache = self._pass1_frozen and imap is self.imports_by_file.get(rel_path)
+        if use_cache and rel_path in self._config_scope_cache:
             base_names, base_objects = self._config_scope_cache[rel_path]
             return base_names | local_config_names, {k: set(v) for k, v in base_objects.items()}
 
@@ -685,7 +695,7 @@ class RepoIndex:
                 if star_file is not None:
                     names.update(self.config.vars_by_file.get(star_file, ()))
 
-        if self._pass1_frozen:
+        if use_cache:
             self._config_scope_cache[rel_path] = (
                 set(names),
                 {k: set(v) for k, v in objects.items()},

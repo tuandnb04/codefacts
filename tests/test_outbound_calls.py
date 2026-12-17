@@ -761,3 +761,125 @@ def check(other_cfg) -> None:
     ]
     assert len(data["unresolved"]) == 1
     assert data["unresolved"][0]["line"] == 6
+
+
+def test_method_local_string_not_indexed_as_class_enum(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """from slack_sdk import WebClient
+
+class Order:
+    DEFAULT_STATUS = "OPEN"
+
+    def create_context(self) -> dict:
+        local_val = "SHOULD_NOT_BE_ENUM"
+        return {"v": local_val}
+
+def make_call(client: WebClient, endpoint: str):
+    return client.api_call(endpoint)
+
+def run(client: WebClient) -> None:
+    make_call(client, Order.DEFAULT_STATUS)
+    make_call(client, Order.local_val)
+"""
+        }
+    )
+    paths = [c["path"] for c in data["outbound_calls"]]
+    assert "slack_sdk/OPEN" in paths
+    assert "slack_sdk/SHOULD_NOT_BE_ENUM" not in paths
+
+
+def test_messaging_dynamic_args_and_constants(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "msg.py": """import redis
+from kafka import KafkaProducer
+
+TOPIC = "events"
+
+def publish(cache_key: str, topic_var: str) -> None:
+    r = redis.Redis(host="localhost")
+    r.get(cache_key)
+    p = KafkaProducer(bootstrap_servers="localhost:9092")
+    p.send(topic_var, b"1")
+    p.send(TOPIC, b"2")
+"""
+        }
+    )
+    redis_calls = [c for c in data["outbound_calls"] if c["protocol"] == "redis"]
+    kafka_calls = [c for c in data["outbound_calls"] if c["protocol"] == "kafka"]
+    assert [c["path"] for c in redis_calls] == [""]
+    assert [c["path"] for c in kafka_calls] == ["", "events"]
+
+
+def test_url_branched_fstring_and_urljoin(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "branch.py": """from urllib.parse import urljoin
+import requests
+
+def call_svc(use_sandbox: bool) -> None:
+    if use_sandbox:
+        host = "https://sandbox.example.com"
+    else:
+        host = "https://prod.example.com"
+    requests.post(f"{host}/v1/pay")
+    requests.get(urljoin(host, "/v1/status"))
+"""
+        }
+    )
+    paths = {(c["method"], c["path"]) for c in data["outbound_calls"]}
+    assert paths == {
+        ("POST", "https://sandbox.example.com/v1/pay"),
+        ("POST", "https://prod.example.com/v1/pay"),
+        ("GET", "https://sandbox.example.com/v1/status"),
+        ("GET", "https://prod.example.com/v1/status"),
+    }
+
+
+def test_non_enum_lowercase_class_attr_not_indexed_as_enum(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """from enum import Enum
+from slack_sdk import WebClient
+
+class PlainConfig:
+    endpoint = "should_not_resolve"
+    DEFAULT_ENDPOINT = "conversations.info"
+
+class ApiEndpoints(str, Enum):
+    post_msg = "chat.postMessage"
+
+def make_call(client: WebClient, endpoint: str):
+    return client.api_call(endpoint)
+
+def run(client: WebClient) -> None:
+    make_call(client, PlainConfig.endpoint)
+    make_call(client, PlainConfig.DEFAULT_ENDPOINT)
+    make_call(client, ApiEndpoints.post_msg)
+"""
+        }
+    )
+    paths = [c["path"] for c in data["outbound_calls"]]
+    assert "slack_sdk/should_not_resolve" not in paths
+    assert "slack_sdk/conversations.info" in paths
+    assert "slack_sdk/chat.postMessage" in paths
+
+
+def test_unresolved_url_reasons_describe_cause(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "unres.py": """import requests
+
+def fetch(url_param: str, cfg, make_url) -> None:
+    requests.get(url_param)
+    requests.get(cfg.endpoint)
+    requests.get(make_url())
+"""
+        }
+    )
+    reasons = [u["reason"] for u in data["unresolved"]]
+    assert len(reasons) == 3
+    assert any("parameter 'url_param'" in r for r in reasons)
+    assert any("attribute 'cfg.endpoint'" in r for r in reasons)
+    assert any("call 'make_url(...)'" in r for r in reasons)

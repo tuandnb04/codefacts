@@ -4,6 +4,8 @@ from pathlib import Path
 from codefacts.analyzer import AnalyzerContext
 from codefacts.cli import main
 from codefacts.languages.python import PythonAnalyzer
+from codefacts.languages.python.ast_utils import ImportMap
+from codefacts.languages.python.indexing.models import RepoIndex
 from codefacts.scorer import score_reports
 
 
@@ -117,3 +119,26 @@ class Invoice(Base):
     assert {"id", "status", "created_at"}.issubset(ctx.table_schemas["public.orders"])
     assert not any("abstractauditmodel" in tbl for tbl in ctx.table_schemas)
     assert ctx.table_schemas["invoices"] == {"id", "total"}
+
+
+def test_repo_index_cache_respects_custom_imap() -> None:
+    index = RepoIndex()
+    index.constants_by_file["a.py"] = {"A_CONST": "a_val"}
+    index.constants_by_file["b.py"] = {"B_CONST": "b_val"}
+    index.config.vars_by_file["a.py"] = {"A_CFG"}
+    index.config.vars_by_file["b.py"] = {"B_CFG"}
+    index.module_to_files["a"] = ["a.py"]
+    index.module_to_files["b"] = ["b.py"]
+
+    default_imap = ImportMap(symbols={"A_CONST": ("a", "A_CONST"), "A_CFG": ("a", "A_CFG")})
+    custom_imap = ImportMap(symbols={"B_CONST": ("b", "B_CONST"), "B_CFG": ("b", "B_CFG")})
+    index.imports_by_file["caller.py"] = default_imap
+    index.freeze_pass1_caches()
+
+    assert dict(index.resolve_consts_for_file("caller.py", default_imap)) == {"A_CONST": "a_val"}
+    assert dict(index.resolve_consts_for_file("caller.py", custom_imap)) == {"B_CONST": "b_val"}
+
+    names_default, _ = index.resolve_config_scope("caller.py", default_imap, set())
+    names_custom, _ = index.resolve_config_scope("caller.py", custom_imap, set())
+    assert "A_CFG" in names_default and "B_CFG" not in names_default
+    assert "B_CFG" in names_custom and "A_CFG" not in names_custom

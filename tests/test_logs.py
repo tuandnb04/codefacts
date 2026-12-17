@@ -367,3 +367,44 @@ def handle() -> None:
     )
     assert len(data["log_writes"]) == 1
     assert data["log_writes"][0]["fields"] == [{"name": "quota", "from": ""}]
+
+
+def test_django_backing_field_lineage(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Order(models.Model):
+    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    total = models.Field(net_amount_field="total_net_amount")
+""",
+            "app/views.py": """import logging
+from app.models import Order
+
+logger = logging.getLogger(__name__)
+
+def run(order: Order) -> None:
+    logger.info("total", extra={"amt": order.total_net_amount})
+""",
+        }
+    )
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "amt", "from": "public.app_order.total_net_amount"}
+    ]
+
+
+def test_non_logging_dict_formatters_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ui_cfg.py": """from logging.config import dictConfig
+
+UI_CONFIG = {"formatters": {"currency": {"format": "$0.00"}}}
+LOGGING = {"formatters": {"simple": {"format": "%(levelname)s %(message)s"}}}
+dictConfig({"version": 1, "formatters": {"json": {"format": "%(asctime)s %(message)s"}}})
+"""
+        }
+    )
+    fmts = {f["format"] for f in data["log_formats"]}
+    assert "$0.00" not in fmts
+    assert "%(levelname)s %(message)s" in fmts
+    assert "%(asctime)s %(message)s" in fmts

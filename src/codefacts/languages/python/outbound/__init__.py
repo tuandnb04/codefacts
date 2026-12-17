@@ -1,5 +1,7 @@
 """Python outbound_calls extractor (HTTP, gRPC, Kafka, AMQP, Redis, and client SDKs)."""
 
+from collections import ChainMap
+
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
@@ -12,6 +14,7 @@ from codefacts.languages.python.ast_utils import (
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
+    eval_string_expr,
     ident_tokens,
     is_outermost_chain_call,
     node_text,
@@ -91,6 +94,30 @@ def _effective_config_objects(file_ctx: OutboundFileCtx, site: CallSite) -> dict
     return merged
 
 
+def _describe_unresolved_url(
+    url_node: Node | None,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
+    *,
+    context_label: str = "",
+) -> str:
+    if url_node is None:
+        base_msg = "Missing URL argument"
+    elif url_node.type == "identifier":
+        ident = node_text(url_node, file_ctx.src)
+        if ident in site.scope.var_exprs:
+            base_msg = f"URL built from dynamic variable '{ident}'"
+        else:
+            base_msg = f"URL comes from parameter '{ident}' with no in-scope value"
+    elif url_node.type == "attribute":
+        base_msg = f"URL read from runtime attribute '{node_text(url_node, file_ctx.src)}'"
+    elif url_node.type == "call":
+        base_msg = f"URL returned by call '{callee_text(url_node, file_ctx.src)}(...)'"
+    else:
+        base_msg = "URL built from dynamic expression"
+    return f"{base_msg} ({context_label})" if context_label else base_msg
+
+
 def _emit_resolved_http_calls(
     url_node: Node | None,
     method: str,
@@ -100,7 +127,7 @@ def _emit_resolved_http_calls(
     fallback_base: str = "",
     base_prefix: str = "",
     require_relative_path: bool = False,
-    unresolved_reason: str = "Dynamic URL expression could not be resolved statically",
+    context_label: str = "",
 ) -> None:
     candidates = resolve_url_candidates(
         url_node,
@@ -122,7 +149,10 @@ def _emit_resolved_http_calls(
                     resolved_base = fallback_base
             file_ctx.add_call(site, "http", method, resolved_base, resolved_path)
     else:
-        file_ctx.add_unresolved(site.line, unresolved_reason)
+        file_ctx.add_unresolved(
+            site.line,
+            _describe_unresolved_url(url_node, file_ctx, site, context_label=context_label),
+        )
 
 
 def _emit_http_wrapper_call(
@@ -132,7 +162,7 @@ def _emit_http_wrapper_call(
     file_ctx: OutboundFileCtx,
     site: CallSite,
     *,
-    unresolved_reason: str,
+    context_label: str,
 ) -> None:
     method = wrapper_spec.method
     if wrapper_spec.method_param_idx is not None:
@@ -154,7 +184,7 @@ def _emit_http_wrapper_call(
         file_ctx,
         site,
         fallback_base=wrapper_spec.base_config,
-        unresolved_reason=unresolved_reason,
+        context_label=context_label,
     )
 
 
@@ -179,7 +209,7 @@ def _handle_standalone_call(
             kw_args,
             file_ctx,
             site,
-            unresolved_reason="Dynamic URL expression in HTTP wrapper could not be resolved",
+            context_label="HTTP wrapper",
         )
         return
     if fn_text in ("urlopen", "urllib.request.urlopen") and file_ctx.imap.has_package("urllib"):
@@ -211,7 +241,7 @@ def _handle_class_http_wrapper(
         call_kwargs,
         file_ctx,
         site,
-        unresolved_reason="Dynamic URL expression in class HTTP wrapper could not be resolved",
+        context_label="class HTTP wrapper",
     )
     return True
 
@@ -279,6 +309,13 @@ def _has_ident_token(text: str, candidates: tuple[str, ...]) -> bool:
     return any(cand in tokens for cand in candidates)
 
 
+def _resolve_static_str(node: Node | None, file_ctx: OutboundFileCtx, site: CallSite) -> str:
+    if node is None:
+        return ""
+    lookup = ChainMap(site.scope.var_strings, dict(file_ctx.consts))
+    return eval_string_expr(node, file_ctx.src, lookup) or ""
+
+
 def _handle_messaging_call(
     root_text: str,
     last_attr: str,
@@ -301,7 +338,7 @@ def _handle_messaging_call(
             )
         )
     ):
-        key = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
+        key = _resolve_static_str(last_pos[0], file_ctx, site) if last_pos else ""
         file_ctx.add_call(
             site, "redis", last_attr.upper(), site.bindings.redis_vars.get(root_text, ""), key
         )
@@ -313,7 +350,7 @@ def _handle_messaging_call(
             or _has_ident_token(root_text, ("kafka", "producer"))
         )
     ):
-        topic = quoted_text(last_pos[0], file_ctx.src) if last_pos else ""
+        topic = _resolve_static_str(last_pos[0], file_ctx, site) if last_pos else ""
         file_ctx.add_call(
             site, "kafka", "PRODUCE", site.bindings.kafka_vars.get(root_text, ""), topic
         )
@@ -322,11 +359,11 @@ def _handle_messaging_call(
         or (last_attr == "publish" and file_ctx.imap.has_package("aio_pika"))
     ):
         routing_key = (
-            quoted_text(last_kw["routing_key"], file_ctx.src)
+            _resolve_static_str(last_kw["routing_key"], file_ctx, site)
             if "routing_key" in last_kw
             else (
-                quoted_text(last_pos[1], file_ctx.src)
-                if (last_attr == "publish" and len(last_pos) >= 2 and last_pos[1].type == "string")
+                _resolve_static_str(last_pos[1], file_ctx, site)
+                if (last_attr == "publish" and len(last_pos) >= 2)
                 else ""
             )
         )
@@ -389,7 +426,6 @@ def extract_outbound_calls(
     local_config_names: set[str],
     scopes: ScopeCache | None = None,
 ) -> tuple[list[OutboundCall], list[UnresolvedItem]]:
-    """Extract outbound_calls and outbound_call unresolved items from a Python file."""
     calls: list[OutboundCall] = []
     unresolved: list[UnresolvedItem] = []
 

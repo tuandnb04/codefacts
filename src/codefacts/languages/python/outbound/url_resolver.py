@@ -135,70 +135,87 @@ def _lookup_config_or_self_attr(ctx: _UrlCtx, obj_text: str, attr: str) -> tuple
     return "", None
 
 
-def _resolve_fstring(
-    ctx: _UrlCtx, fnode: Node, depth: int, var_limits: Mapping[str, int]
+def _append_url_segments(
+    states: list[tuple[str, str]],
+    additions: list[tuple[str, str]],
+    *,
+    cap: int = 16,
 ) -> list[tuple[str, str]]:
-    src = ctx.file_ctx.src
-    config_names = ctx.file_ctx.config_names
-    parts: list[str] = []
-    base_found = ""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for cur_base, cur_path in states:
+        for add_base, add_path in additions:
+            next_base = cur_base
+            if not cur_path and not cur_base and add_base:
+                next_base = add_base
+            next_state = (next_base, cur_path + add_path)
+            if next_state not in seen:
+                seen.add(next_state)
+                out.append(next_state)
+                if len(out) >= cap:
+                    return out
+    return out
+
+
+def _resolve_fstring(
+    url_ctx: _UrlCtx, fstring_node: Node, depth: int, var_limits: Mapping[str, int]
+) -> list[tuple[str, str]]:
+    src = url_ctx.file_ctx.src
+    config_names = url_ctx.file_ctx.config_names
+    states: list[tuple[str, str]] = [("", "")]
     # Keep a leading config var (e.g. f"{API_BASE}/v1") in base instead of inlining it
-    for child in fnode.children:
+    for child in fstring_node.children:
         if child.type == "string_content":
-            parts.append(node_text(child, src))
+            states = _append_url_segments(states, [("", node_text(child, src))])
             continue
         if child.type != "interpolation":
             continue
         expr = unwrap_parens(child.child_by_field_name("expression"))
         if expr is None:
             continue
-        can_set_base = not parts and not base_found
         if expr.type == "identifier":
             identifier = node_text(expr, src)
-            if identifier in config_names and can_set_base:
-                base_found = identifier
-            elif identifier in ctx.scope.var_strings:
-                parts.append(ctx.scope.var_strings[identifier])
-            elif identifier in ctx.scope.var_exprs:
-                resolved = _resolve_url(ctx, expr, depth + 1, var_limits)
-                if resolved:
-                    r_base, r_path = resolved[0]
-                    if r_base and can_set_base:
-                        base_found = r_base
-                    if r_path:
-                        parts.append(r_path)
-                else:
-                    parts.append(f"{{{identifier}}}")
-            elif identifier in ctx.file_ctx.consts:
-                parts.append(ctx.file_ctx.consts[identifier])
+            if identifier in config_names and any(not p and not b for b, p in states):
+                states = _append_url_segments(states, [(identifier, "")])
+            elif (
+                identifier in url_ctx.scope.var_strings
+                and len(url_ctx.scope.var_exprs.get(identifier, ())) <= 1
+            ):
+                states = _append_url_segments(states, [("", url_ctx.scope.var_strings[identifier])])
+            elif identifier in url_ctx.scope.var_exprs:
+                resolved = _resolve_url(url_ctx, expr, depth + 1, var_limits)
+                additions = resolved if resolved else [("", f"{{{identifier}}}")]
+                states = _append_url_segments(states, additions)
+            elif identifier in url_ctx.file_ctx.consts:
+                states = _append_url_segments(states, [("", url_ctx.file_ctx.consts[identifier])])
             else:
-                parts.append(f"{{{identifier}}}")
+                states = _append_url_segments(states, [("", f"{{{identifier}}}")])
         elif expr.type == "attribute":
             obj_text, attr = attr_parts(expr, src)
-            cfg_base, self_val = _lookup_config_or_self_attr(ctx, obj_text, attr)
-            if cfg_base and can_set_base:
-                base_found = cfg_base
+            cfg_base, self_val = _lookup_config_or_self_attr(url_ctx, obj_text, attr)
+            if cfg_base and any(not p and not b for b, p in states):
+                states = _append_url_segments(states, [(cfg_base, "")])
             elif self_val is not None:
-                if self_val in config_names and can_set_base:
-                    base_found = self_val
+                if self_val in config_names and any(not p and not b for b, p in states):
+                    states = _append_url_segments(states, [(self_val, "")])
                 else:
-                    parts.append(self_val)
+                    states = _append_url_segments(states, [("", self_val)])
             else:
-                parts.append(f"{{{attr}}}")
+                states = _append_url_segments(states, [("", f"{{{attr}}}")])
         elif expr.type == "call":
-            resolved = _resolve_call(ctx, expr, depth + 1, var_limits)
-            if resolved:
-                r_base, r_path = resolved[0]
-                if r_base and can_set_base:
-                    base_found = r_base
-                if r_path:
-                    parts.append(r_path)
-            else:
-                parts.append("{expr}")
+            resolved = _resolve_call(url_ctx, expr, depth + 1, var_limits)
+            additions = resolved if resolved else [("", "{expr}")]
+            states = _append_url_segments(states, additions)
         else:
-            parts.append("{expr}")
-    joined = "".join(parts).split("?", 1)[0]
-    return [(base_found, joined)] if base_found else [split_url_base_path(joined, config_names)]
+            states = _append_url_segments(states, [("", "{expr}")])
+
+    results: list[tuple[str, str]] = []
+    for base_found, joined_raw in states:
+        joined = joined_raw.split("?", 1)[0]
+        item = (base_found, joined) if base_found else split_url_base_path(joined, config_names)
+        if item not in results:
+            results.append(item)
+    return results
 
 
 def _resolve_template_args(
@@ -221,21 +238,21 @@ def _resolve_template_args(
 
 
 def _resolve_call(
-    ctx: _UrlCtx, cnode: Node, depth: int, var_limits: Mapping[str, int]
+    url_ctx: _UrlCtx, call_node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
-    src = ctx.file_ctx.src
-    func_node = cnode.child_by_field_name("function")
+    src = url_ctx.file_ctx.src
+    func_node = call_node.child_by_field_name("function")
     func_text = node_text(func_node, src)
-    call_pos_args, call_kw_args = call_args(cnode)
+    call_pos_args, call_kw_args = call_args(call_node)
 
     if func_text == "str" and len(call_pos_args) == 1:
-        return _resolve_url(ctx, call_pos_args[0], depth + 1, var_limits)
+        return _resolve_url(url_ctx, call_pos_args[0], depth + 1, var_limits)
 
     if func_node is not None and func_node.type == "attribute":
         attr = field_text(func_node, "attribute", src)
         obj_node = func_node.child_by_field_name("object")
         if attr in ("rstrip", "lstrip", "strip") and obj_node is not None:
-            obj_cands = _resolve_url(ctx, obj_node, depth + 1, var_limits)
+            obj_cands = _resolve_url(url_ctx, obj_node, depth + 1, var_limits)
             if obj_cands:
                 chars = (
                     quoted_text(call_pos_args[0], src)
@@ -246,23 +263,29 @@ def _resolve_call(
         if attr == "format" and obj_node is not None and obj_node.type == "string":
             template = quoted_text(obj_node, src)
             resolved_pos = _resolve_template_args(
-                ctx, call_pos_args, depth, var_limits, default_name="arg"
+                url_ctx, call_pos_args, depth, var_limits, default_name="arg"
             )
             resolved_kw = {
-                k: _resolve_template_args(ctx, [v], depth, var_limits, default_name=k)[0]
+                k: _resolve_template_args(url_ctx, [v], depth, var_limits, default_name=k)[0]
                 for k, v in call_kw_args.items()
             }
             return _substitute_format_template(
-                template, resolved_pos, resolved_kw, ctx.file_ctx.config_names
+                template, resolved_pos, resolved_kw, url_ctx.file_ctx.config_names
             )
 
     if func_text in ("urljoin", "urllib.parse.urljoin") and len(call_pos_args) >= 2:
-        left = _resolve_url(ctx, call_pos_args[0], depth + 1, var_limits)
-        right = _resolve_url(ctx, call_pos_args[1], depth + 1, var_limits)
+        left = _resolve_url(url_ctx, call_pos_args[0], depth + 1, var_limits)
+        right = _resolve_url(url_ctx, call_pos_args[1], depth + 1, var_limits)
         if left and right:
-            left_base, left_path = left[0]
-            _right_base, right_path = right[0]
-            return [(left_base, join_url_paths(left_path, right_path))]
+            joined_pairs: list[tuple[str, str]] = []
+            for left_base, left_path in left:
+                for _right_base, right_path in right:
+                    pair = (left_base, join_url_paths(left_path, right_path))
+                    if pair not in joined_pairs:
+                        joined_pairs.append(pair)
+                        if len(joined_pairs) >= 16:
+                            return joined_pairs
+            return joined_pairs
     return []
 
 
@@ -354,6 +377,7 @@ def _resolve_url(
     depth: int = 0,
     var_limits: Mapping[str, int] | None = None,
 ) -> list[tuple[str, str]]:
+    # Bound recursion to prevent cycles across mutually referencing local variables.
     unwrapped = unwrap_parens(cur)
     if unwrapped is None or depth > 5:
         return []

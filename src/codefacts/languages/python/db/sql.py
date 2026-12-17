@@ -1,6 +1,7 @@
 """Raw SQL expression resolution and sqlglot delegation for Python DB extractors."""
 
 import re
+from collections import ChainMap
 
 from tree_sitter import Node
 
@@ -15,13 +16,25 @@ from codefacts.languages.python.db.common import DbCallContext
 from codefacts.sql_extract import extract_sql_facts
 
 
+def describe_unresolved_sql(expr_node: Node, call: DbCallContext, *, label: str = "SQL") -> str:
+    if expr_node.type == "identifier":
+        return f"Dynamic {label} from variable/parameter '{node_text(expr_node, call.src)}'"
+    if expr_node.type == "attribute":
+        return f"Dynamic {label} from attribute '{node_text(expr_node, call.src)}'"
+    if expr_node.type == "call":
+        return f"Dynamic {label} returned by '{callee_text(expr_node, call.src)}(...)'"
+    return f"Dynamic {label} expression"
+
+
 def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str | None:
     """Resolve a SQL string expression across constants, locals, f-strings, and sql_builders."""
+    # Cap recursion depth to avoid cycles in self-referential local assignments.
     if depth > 4:
         return None
-    sval = eval_string_expr(node, call.src, {**call.consts, **call.scope.var_strings})
-    if sval is not None:
-        return sval
+    lookup = ChainMap(call.scope.var_strings, dict(call.consts))
+    static_val = eval_string_expr(node, call.src, lookup)
+    if static_val is not None:
+        return static_val
     if node.type == "identifier":
         var_name = node_text(node, call.src)
         augments = call.scope.var_augments.get(var_name, [])
@@ -40,7 +53,6 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         return None
     if is_fstring(node):
         parts: list[str] = []
-        lookup = {**call.consts, **call.scope.var_strings}
         for ch in node.children:
             if ch.type == "string_content":
                 parts.append(node_text(ch, call.src))

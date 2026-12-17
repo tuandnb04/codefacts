@@ -64,28 +64,30 @@ def active_url_constants(imap: ImportMap) -> dict[str, tuple[tuple[str, ...], st
 
 _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
     SdkSpec(
-        name="stripe",
-        imports=("stripe",),
-        module_call_style=True,
-        deny_methods=frozenset({"error", "api_key", "api_base", "construct_event"}),
+        name="anthropic",
+        imports=("anthropic",),
+        client_classes=("Anthropic", "AsyncAnthropic"),
+        chained_resource_style=True,
+        allow_methods=frozenset({"create", "stream", "count_tokens"}),
     ),
     SdkSpec(
-        name="braintree",
-        imports=("braintree",),
-        client_classes=("BraintreeGateway",),
-        chained_resource_style=True,
-    ),
-    SdkSpec(
-        name="razorpay",
-        imports=("razorpay",),
-        client_classes=("Client",),
-        chained_resource_style=True,
+        name="atlassian",
+        imports=("atlassian",),
+        client_classes=("Confluence", "Jira", "Bitbucket"),
     ),
     PythonSdkSpec(
         name="authorizenet",
         imports=("authorizenet",),
         class_suffixes=("Controller",),
         allow_methods=frozenset({"execute"}),
+    ),
+    SdkSpec(
+        name="azure.storage.blob",
+        imports=("azure.storage.blob",),
+        client_classes=("BlobServiceClient", "ContainerClient", "BlobClient"),
+        allow_methods=frozenset(
+            {"upload_blob", "download_blob", "delete_blob", "list_blobs", "create_container"}
+        ),
     ),
     SdkSpec(
         name="boto3",
@@ -100,6 +102,19 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
                 "exceptions",
             }
         ),
+    ),
+    SdkSpec(
+        name="braintree",
+        imports=("braintree",),
+        client_classes=("BraintreeGateway",),
+        chained_resource_style=True,
+    ),
+    SdkSpec(
+        name="duo_client",
+        imports=("duo_client",),
+        client_classes=("Auth", "Admin", "Accounts"),
+        module_call_style=True,
+        deny_methods=frozenset({"Auth", "Admin", "Accounts"}),
     ),
     SdkSpec(
         name="google.cloud.pubsub_v1",
@@ -123,22 +138,10 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         ),
     ),
     SdkSpec(
-        name="langchain_google_genai",
-        imports=("langchain_google_genai",),
-        client_classes=(
-            "ChatGoogleGenerativeAI",
-            "GoogleGenerativeAI",
-            "GoogleGenerativeAIEmbeddings",
-        ),
-        allow_methods=frozenset(
-            {"invoke", "ainvoke", "stream", "batch", "embed_query", "embed_documents"}
-        ),
-    ),
-    PythonSdkSpec(
-        name="slack_sdk",
-        imports=("slack_sdk", "slack_bolt"),
-        client_classes=("WebClient", "AsyncWebClient", "WebhookClient"),
-        dispatch_methods=frozenset({"api_call"}),
+        name="google.cloud.storage",
+        imports=("google.cloud.storage",),
+        client_classes=("Client",),
+        allow_methods=frozenset({"get_bucket", "create_bucket", "list_buckets", "list_blobs"}),
     ),
     PythonSdkSpec(
         name="googleapiclient",
@@ -156,6 +159,38 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         client_classes=("JIRA",),
         subresource_attrs=frozenset({"issue"}),
         subresource_allow_methods=frozenset({"update", "delete"}),
+    ),
+    SdkSpec(
+        name="langchain_google_genai",
+        imports=("langchain_google_genai",),
+        client_classes=(
+            "ChatGoogleGenerativeAI",
+            "GoogleGenerativeAI",
+            "GoogleGenerativeAIEmbeddings",
+        ),
+        allow_methods=frozenset(
+            {"invoke", "ainvoke", "stream", "batch", "embed_query", "embed_documents"}
+        ),
+    ),
+    SdkSpec(
+        name="msal",
+        imports=("msal",),
+        client_classes=("ConfidentialClientApplication", "PublicClientApplication"),
+        allow_methods=frozenset(
+            {
+                "acquire_token_for_client",
+                "acquire_token_by_authorization_code",
+                "acquire_token_silent",
+                "acquire_token_by_username_password",
+            }
+        ),
+    ),
+    SdkSpec(
+        name="openai",
+        imports=("openai",),
+        client_classes=("OpenAI", "AsyncOpenAI", "AzureOpenAI"),
+        chained_resource_style=True,
+        allow_methods=frozenset({"create", "retrieve", "list", "delete", "stream", "parse"}),
     ),
     SdkSpec(
         name="pdpyras",
@@ -180,43 +215,28 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         ),
     ),
     SdkSpec(
-        name="atlassian",
-        imports=("atlassian",),
-        client_classes=("Confluence", "Jira", "Bitbucket"),
+        name="razorpay",
+        imports=("razorpay",),
+        client_classes=("Client",),
+        chained_resource_style=True,
     ),
     SdkSpec(
-        name="duo_client",
-        imports=("duo_client",),
-        client_classes=("Auth", "Admin", "Accounts"),
+        name="resend",
+        imports=("resend",),
         module_call_style=True,
-        deny_methods=frozenset({"Auth", "Admin", "Accounts"}),
+        allow_methods=frozenset({"send", "get", "update", "cancel"}),
+    ),
+    PythonSdkSpec(
+        name="slack_sdk",
+        imports=("slack_sdk", "slack_bolt"),
+        client_classes=("WebClient", "AsyncWebClient", "WebhookClient"),
+        dispatch_methods=frozenset({"api_call"}),
     ),
     SdkSpec(
-        name="msal",
-        imports=("msal",),
-        client_classes=("ConfidentialClientApplication", "PublicClientApplication"),
-        allow_methods=frozenset(
-            {
-                "acquire_token_for_client",
-                "acquire_token_by_authorization_code",
-                "acquire_token_silent",
-                "acquire_token_by_username_password",
-            }
-        ),
-    ),
-    SdkSpec(
-        name="openai",
-        imports=("openai",),
-        client_classes=("OpenAI", "AsyncOpenAI", "AzureOpenAI"),
-        chained_resource_style=True,
-        allow_methods=frozenset({"create", "retrieve", "list", "delete", "stream", "parse"}),
-    ),
-    SdkSpec(
-        name="anthropic",
-        imports=("anthropic",),
-        client_classes=("Anthropic", "AsyncAnthropic"),
-        chained_resource_style=True,
-        allow_methods=frozenset({"create", "stream", "count_tokens"}),
+        name="stripe",
+        imports=("stripe",),
+        module_call_style=True,
+        deny_methods=frozenset({"error", "api_key", "api_base", "construct_event"}),
     ),
     SdkSpec(
         name="twilio",
@@ -224,26 +244,6 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
         client_classes=("Client",),
         chained_resource_style=True,
         allow_methods=frozenset({"create", "fetch", "list", "update", "delete"}),
-    ),
-    SdkSpec(
-        name="google.cloud.storage",
-        imports=("google.cloud.storage",),
-        client_classes=("Client",),
-        allow_methods=frozenset({"get_bucket", "create_bucket", "list_buckets", "list_blobs"}),
-    ),
-    SdkSpec(
-        name="azure.storage.blob",
-        imports=("azure.storage.blob",),
-        client_classes=("BlobServiceClient", "ContainerClient", "BlobClient"),
-        allow_methods=frozenset(
-            {"upload_blob", "download_blob", "delete_blob", "list_blobs", "create_container"}
-        ),
-    ),
-    SdkSpec(
-        name="resend",
-        imports=("resend",),
-        module_call_style=True,
-        allow_methods=frozenset({"send", "get", "update", "cancel"}),
     ),
 )
 
@@ -282,3 +282,48 @@ def match_sdk_ctor(callee_name: str, active_specs: Mapping[str, SdkSpec]) -> str
         ):
             return sdk_name
     return None
+
+
+def match_sdk_ctor_with_hint(
+    callee_name: str, active_specs: Mapping[str, SdkSpec]
+) -> tuple[str, str] | None:
+    """Match an SDK constructor or class_suffixes pattern, returning (sdk_name, service_hint)."""
+    matched_sdk = match_sdk_ctor(callee_name, active_specs)
+    if matched_sdk is not None:
+        return matched_sdk, ""
+    callee_short = callee_name.split(".")[-1]
+    for sdk_name, sdk_spec in active_specs.items():
+        if (
+            isinstance(sdk_spec, PythonSdkSpec)
+            and sdk_spec.class_suffixes
+            and any(callee_short.endswith(suf) for suf in sdk_spec.class_suffixes)
+        ):
+            return sdk_name, callee_short
+    return None
+
+
+def sdk_is_subresource(spec: SdkSpec, attr: str) -> bool:
+    return isinstance(spec, PythonSdkSpec) and attr in spec.subresource_attrs
+
+
+def sdk_subresource_allow_methods(spec: SdkSpec, attr: str) -> frozenset[str] | None:
+    if isinstance(spec, PythonSdkSpec) and attr in spec.subresource_attrs:
+        return spec.subresource_allow_methods
+    return None
+
+
+def sdk_dispatch_methods(active_specs: Mapping[str, SdkSpec]) -> set[str]:
+    return {
+        method
+        for spec in active_specs.values()
+        if isinstance(spec, PythonSdkSpec)
+        for method in spec.dispatch_methods
+    }
+
+
+def iter_untyped_dispatch_sdks(active_specs: Mapping[str, SdkSpec]) -> list[str]:
+    return [
+        sdk_name
+        for sdk_name, spec in active_specs.items()
+        if isinstance(spec, PythonSdkSpec) and spec.infer_untyped_dispatch
+    ]

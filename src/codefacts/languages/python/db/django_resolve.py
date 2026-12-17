@@ -82,6 +82,7 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
+# Guard against generic base-class lookups fanning out across dozens of unrelated models.
 _MAX_INHERITED_MODEL_BINDINGS = 20
 
 
@@ -457,6 +458,7 @@ def resolve_expr_model(
     _visited: frozenset[str] = frozenset(),
 ) -> DjangoModelInfo | None:
     """Resolve an AST expression to its DjangoModelInfo if statically known."""
+    # Bound recursion depth across chained relation/attribute lookups.
     unwrapped = unwrap_parens(expr_node)
     if unwrapped is None or _depth > 5:
         return None
@@ -554,18 +556,19 @@ def _resolve_unresolved_objects_attr(
         if through_model is not None:
             return [through_model], False
     has_django_ctx = bool(index.orm.django_models_by_file) or imap.has_package("django")
-    if root_obj_short and root_obj_short[0].isupper():
-        if imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
-            return [], True
-        if has_django_ctx or any(s in DJANGO_READ_OPS or s in DJANGO_WRITE_OPS for s in step_names):
-            call.add_unresolved(
-                f"Dynamic Django model '{root_obj_text}' cannot be statically resolved"
-            )
-            return [], True
-    if root_obj.type == "identifier" and has_django_ctx:
-        call.add_unresolved(
-            f"Dynamic Django model '{root_obj_text}' cannot be statically resolved"
+    is_upper = bool(root_obj_short and root_obj_short[0].isupper())
+    if is_upper and imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
+        return [], True
+    has_django_ops = any(s in DJANGO_READ_OPS or s in DJANGO_WRITE_OPS for s in step_names)
+    if (is_upper and (has_django_ctx or has_django_ops)) or (
+        root_obj.type == "identifier" and has_django_ctx
+    ):
+        reason = (
+            f"Django model '{root_obj_text}' is not defined in indexed sources"
+            if is_upper
+            else f"Django model variable '{root_obj_text}' has no static type"
         )
+        call.add_unresolved(reason)
         return [], True
     return [], False
 
