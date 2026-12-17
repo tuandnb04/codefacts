@@ -1,6 +1,5 @@
 """Prompt templates for optional LLM resolution of db_access and log_write items."""
 
-
 SYSTEM_PROMPT = (
     "Return a JSON array only (no markdown fences or commentary). "
     "Only reference tables and columns present in the provided schema; return [] if unsure."
@@ -39,4 +38,3 @@ Code:
 Return a JSON array of objects:
 [{{"name": "<field_name>", "from": "<table.column from schema or empty string>"}}]
 Return [] if uncertain."""
-

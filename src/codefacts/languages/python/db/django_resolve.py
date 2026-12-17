@@ -110,6 +110,7 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
+_MAX_RESOLVE_DEPTH = 5
 # Cap inherited bindings to avoid exploding on broad base-view mixins.
 _MAX_INHERITED_MODEL_BINDINGS = 20
 _NON_ORM_GUESS_VARS = frozenset(
@@ -324,6 +325,16 @@ def _resolve_attr_call_chain(
     return None
 
 
+def _resolve_enclosing_model(expr_node: Node, call: DbCallContext) -> DjangoModelInfo | None:
+    cls_name = enclosing_class_name(expr_node, call.src)
+    if (call.rel_path, cls_name) in call.index.orm.django_models_by_file:
+        return call.index.orm.django_models_by_file[(call.rel_path, cls_name)]
+    if (call.rel_path, cls_name) in call.index.orm.queryset_models_by_file:
+        model_key = call.index.orm.queryset_models_by_file[(call.rel_path, cls_name)]
+        return call.index.orm.django_models_by_file.get(model_key)
+    return None
+
+
 def _resolve_call_expr(
     expr_node: Node,
     call: DbCallContext,
@@ -338,13 +349,7 @@ def _resolve_call_expr(
     fn_short = fn_ref.split(".")[-1]
     pos_args, _ = call_args(expr_node)
     if fn_short == "super":
-        cls_name = enclosing_class_name(expr_node, src)
-        if (rel_path, cls_name) in index.orm.django_models_by_file:
-            return index.orm.django_models_by_file[(rel_path, cls_name)]
-        if (rel_path, cls_name) in index.orm.queryset_models_by_file:
-            model_key = index.orm.queryset_models_by_file[(rel_path, cls_name)]
-            return index.orm.django_models_by_file.get(model_key)
-        return None
+        return _resolve_enclosing_model(expr_node, call)
 
     if (
         not for_queryset
@@ -393,12 +398,9 @@ def _resolve_identifier_expr(
     )
     var_name = node_text(expr_node, src)
     if var_name == "self":
-        cls_name = enclosing_class_name(expr_node, src)
-        if (rel_path, cls_name) in index.orm.django_models_by_file:
-            return index.orm.django_models_by_file[(rel_path, cls_name)]
-        if (rel_path, cls_name) in index.orm.queryset_models_by_file:
-            model_key = index.orm.queryset_models_by_file[(rel_path, cls_name)]
-            return index.orm.django_models_by_file.get(model_key)
+        found = _resolve_enclosing_model(expr_node, call)
+        if found is not None:
+            return found
     if var_name in scope.param_types:
         target_name = scope.param_types[var_name]
         # Handle typed params such as qs: QuerySet[Order] or order: Order
@@ -525,8 +527,7 @@ def resolve_expr_model(
 ) -> DjangoModelInfo | None:
     """Resolve an AST expression to its DjangoModelInfo if statically known."""
     unwrapped = unwrap_parens(expr_node)
-    # Bound recursion depth for chained attribute/variable lookups.
-    if unwrapped is None or _depth > 5:
+    if unwrapped is None or _depth > _MAX_RESOLVE_DEPTH:
         return None
     if unwrapped.type == "call":
         return _resolve_call_expr(

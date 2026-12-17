@@ -403,14 +403,10 @@ def read_dynamic(keys: list[str], idx: int) -> None:
     assert [u["line"] for u in cfg_unres] == [7, 8]
 
 
-def test_aliased_os_mounted_secrets_and_pydantic_classvar_inheritance(
-    extract: ExtractFn,
-) -> None:
+def test_aliased_os_env_and_mounted_secret_const(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os as _os
-from typing import ClassVar
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ALIASED_A = _os.getenv("ALIASED_A")
 ALIASED_B = _os.environ["ALIASED_B"]
@@ -419,6 +415,21 @@ STATIC_SECRET = open(SECRET_PATH).read()
 
 def load_dyn(name: str) -> str:
     return open(f"/run/secrets/{name}").read()
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert "ALIASED_A" in by_var
+    assert by_var["ALIASED_B"]["required"] is True
+    assert "/run/secrets/db_password" in by_var
+    assert any(u["kind"] == "config_read" and u["line"] == 9 for u in data["unresolved"])
+
+
+def test_pydantic_classvar_skipped_and_env_prefix_inherited(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """from typing import ClassVar
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class BaseCfg(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="APP_")
@@ -430,24 +441,17 @@ class ChildCfg(BaseCfg):
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
-    assert "ALIASED_A" in by_var
-    assert by_var["ALIASED_B"]["required"] is True
-    assert "/run/secrets/db_password" in by_var
     assert "VERSION" not in by_var
     assert "APP_PORT" in by_var
-    assert any(u["kind"] == "config_read" and u["line"] == 11 for u in data["unresolved"])
 
 
-def test_aliased_config_libs_aliaschoices_and_multiarg_name(extract: ExtractFn) -> None:
+def test_aliased_config_library_imports(extract: ExtractFn) -> None:
     data = extract(
         {
-            "cfg.py": """import os
-import decouple as dec
+            "cfg.py": """import decouple as dec
 from decouple import AutoConfig
 import environs as ev
 import dj_database_url as ddu
-from pydantic_settings import BaseSettings as BS
-from pydantic import Field, AliasChoices
 
 ac = AutoConfig()
 T1 = ac("AUTO_VAR")
@@ -455,7 +459,18 @@ T2 = dec.config("DEC_ALIASED")
 e = ev.Env()
 T3 = e.str("EV_ALIASED")
 DB = ddu.config(env="DDU_ALIASED")
-client = HttpClient(os.getenv("URL_1"), os.getenv("URL_2"))
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert {"AUTO_VAR", "DEC_ALIASED", "EV_ALIASED", "DDU_ALIASED"}.issubset(by_var)
+
+
+def test_pydantic_alias_choices(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """from pydantic_settings import BaseSettings as BS
+from pydantic import Field, AliasChoices
 
 class Cfg(BS):
     secret: str = Field(validation_alias=AliasChoices("SEC_1", "SEC_2"))
@@ -463,17 +478,25 @@ class Cfg(BS):
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
-    assert "AUTO_VAR" in by_var
-    assert "DEC_ALIASED" in by_var
-    assert "EV_ALIASED" in by_var
-    assert "DDU_ALIASED" in by_var
-    assert by_var["URL_1"]["name"] == "URL_1"
-    assert by_var["URL_2"]["name"] == "URL_2"
     assert "SEC_1" in by_var
     assert "SEC_2" in by_var
 
 
-def test_cross_file_config_clients_path_join_and_local_var_keys(extract: ExtractFn) -> None:
+def test_multiarg_call_does_not_steal_assigned_name(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+
+client = HttpClient(os.getenv("URL_1"), os.getenv("URL_2"))
+"""
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["URL_1"]["name"] == "URL_1"
+    assert by_var["URL_2"]["name"] == "URL_2"
+
+
+def test_cross_file_config_clients(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg_base.py": """from environs import Env
@@ -482,8 +505,7 @@ from starlette.config import Config
 env = Env()
 config = Config(".env")
 """,
-            "app.py": """import os
-from pathlib import Path
+            "app.py": """from pathlib import Path
 import requests
 from cfg_base import env, config
 
@@ -491,10 +513,27 @@ A = env.str("CROSS_ENV_VAR")
 B = config("CROSS_CFG_VAR")
 SECRET = (Path("/etc/app") / "secret.txt").read_text()
 
+def ping() -> None:
+    requests.get(f"{A}/ping")
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["CROSS_ENV_VAR"]["name"] == "A"
+    assert by_var["CROSS_CFG_VAR"]["name"] == "B"
+    assert by_var["/etc/app/secret.txt"]["name"] == "SECRET"
+    assert any(c["base"] == "A" and c["path"] == "/ping" for c in data["outbound_calls"])
+
+
+def test_local_var_and_reassigned_env_keys(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """import os
+from pathlib import Path
+
 def load(flag: bool, dyn: str) -> str | None:
     k = "LOCAL_KEY_VAR"
     v = os.getenv(k)
-    requests.get(f"{A}/ping")
     _ = Path("/etc/app") / dyn
     amb = "A_VAR"
     if flag:
@@ -504,11 +543,7 @@ def load(flag: bool, dyn: str) -> str | None:
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
-    assert by_var["CROSS_ENV_VAR"]["name"] == "A"
-    assert by_var["CROSS_CFG_VAR"]["name"] == "B"
-    assert by_var["/etc/app/secret.txt"]["name"] == "SECRET"
     assert by_var["LOCAL_KEY_VAR"]["name"] == "v"
-    assert any(c["base"] == "A" and c["path"] == "/ping" for c in data["outbound_calls"])
     cfg_unres = [u for u in data["unresolved"] if u["kind"] == "config_read"]
     assert len(cfg_unres) == 2
 
@@ -534,27 +569,46 @@ def load(name: str) -> str:
     assert len([u for u in data["unresolved"] if u["kind"] == "config_read"]) == 1
 
 
-def test_pydantic_annotated_or_default_and_trailing_slash_dir(extract: ExtractFn) -> None:
+def test_pydantic_annotated_field_aliases(extract: ExtractFn) -> None:
     data = extract(
         {
-            "cfg.py": """import os
-from pathlib import Path
-from typing import Annotated
+            "cfg.py": """from typing import Annotated
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
 class Cfg(BaseSettings):
     token: Annotated[str, Field(alias="API_TOKEN_ANN")]
     opt: Annotated[str, Field(default="abc", validation_alias="OPT_ANN")]
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["API_TOKEN_ANN"]["required"] is True
+    assert by_var["OPT_ANN"]["required"] is False
+    assert by_var["OPT_ANN"]["default"] == "abc"
+
+
+def test_getenv_or_fallback_default(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
 
 FALLBACK = os.getenv("FALLBACK_VAR") or "default_fb"
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["FALLBACK_VAR"]["default"] == "default_fb"
+
+
+def test_mounted_bare_directory_with_trailing_slash_ignored(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """from pathlib import Path
+
 DIR_ONLY = Path("/run/secrets/").is_dir()
 """,
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
     assert "/run/secrets/" not in by_var
-    assert by_var["API_TOKEN_ANN"]["required"] is True
-    assert by_var["OPT_ANN"]["required"] is False
-    assert by_var["OPT_ANN"]["default"] == "abc"
-    assert by_var["FALLBACK_VAR"]["default"] == "default_fb"

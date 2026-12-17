@@ -1044,7 +1044,7 @@ class Client:
     assert ("grpc", "GRPC_HOST", "OrderService/GetOrder") in calls
 
 
-def test_aliased_ctors_sdk_messaging_and_httpx_prefix(extract: ExtractFn) -> None:
+def test_aliased_http_and_grpc_constructors(extract: ExtractFn) -> None:
     data = extract(
         {
             "net.py": """import os
@@ -1052,23 +1052,9 @@ from requests import Session as ReqSession
 from httpx import Client as HxClient
 from grpc import insecure_channel as mk_ch
 import aiohttp
-import stripe as st
-import redis as rlib
-from kafka import KafkaProducer as KP
-import pika as pk
 
 API = os.getenv("API")
 GRPC = os.getenv("GRPC")
-REDIS_URL = os.getenv("REDIS_URL")
-KAFKA_URL = os.getenv("KAFKA_URL")
-AMQP_URL = os.getenv("AMQP_URL")
-
-class ApiClient:
-    def __init__(self) -> None:
-        self.hc = HxClient(base_url=f"{API}/v2")
-
-    def call(self) -> None:
-        self.hc.get("/orders")
 
 async def run() -> None:
     s = ReqSession()
@@ -1079,6 +1065,51 @@ async def run() -> None:
         await ac.get("/ping")
     stub = OrderServiceStub(mk_ch(GRPC))
     stub.GetOrder(None)
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "GET", "API", "/a") in calls
+    assert ("http", "POST", "API", "/v1/items") in calls
+    assert ("http", "GET", "API", "/ping") in calls
+    assert ("grpc", "CALL", "GRPC", "OrderService/GetOrder") in calls
+
+
+def test_httpx_client_base_url_prefix(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+from httpx import Client as HxClient
+
+API = os.getenv("API")
+
+class ApiClient:
+    def __init__(self) -> None:
+        self.hc = HxClient(base_url=f"{API}/v2")
+
+    def call(self) -> None:
+        self.hc.get("/orders")
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "GET", "API", "/v2/orders") in calls
+
+
+def test_aliased_sdk_and_messaging_imports(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import stripe as st
+import redis as rlib
+from kafka import KafkaProducer as KP
+import pika as pk
+
+REDIS_URL = os.getenv("REDIS_URL")
+KAFKA_URL = os.getenv("KAFKA_URL")
+AMQP_URL = os.getenv("AMQP_URL")
+
+def run() -> None:
     st.Customer.create(name="x")
     r = rlib.from_url(REDIS_URL)
     r.set("k", "v")
@@ -1091,32 +1122,19 @@ async def run() -> None:
         }
     )
     calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
-    assert ("http", "GET", "API", "/a") in calls
-    assert ("http", "POST", "API", "/v1/items") in calls
-    assert ("http", "GET", "API", "/v2/orders") in calls
-    assert ("http", "GET", "API", "/ping") in calls
-    assert ("grpc", "CALL", "GRPC", "OrderService/GetOrder") in calls
     assert ("http", "CALL", "", "stripe/Customer.create") in calls
     assert ("redis", "SET", "REDIS_URL", "k") in calls
     assert ("kafka", "PRODUCE", "KAFKA_URL", "topic-1") in calls
     assert ("amqp", "PUBLISH", "AMQP_URL", "rk") in calls
 
 
-def test_outbound_wrappers_sdk_alias_urlopen_request_and_messaging_args(
-    extract: ExtractFn,
-) -> None:
+def test_http_wrapper_kwarg_url_and_class_base_concat(extract: ExtractFn) -> None:
     data = extract(
         {
             "net.py": """import os
-import urllib.request
 import httpx
-import redis
-from kafka import KafkaProducer
-import pika
-from openai import OpenAI as OA
 
 API = os.getenv("API_URL", "https://api.example.com")
-AMQP = os.getenv("AMQP_URL", "amqp://localhost")
 
 def api_post(path: str) -> None:
     httpx.post(f"{API}{path}")
@@ -1132,10 +1150,48 @@ def run() -> None:
     api_post(path="/v1/kw")
     pc = PayClient()
     pc.charge("/items")
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "POST", "API", "/v1/kw") in calls
+    assert ("http", "GET", "", "https://api.example.com/v1/items") in calls
+    assert [u for u in data["unresolved"] if u["kind"] == "outbound_call"] == []
+
+
+def test_aliased_openai_client_and_urllib_request_object(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import urllib.request
+from openai import OpenAI as OA
+
+API = os.getenv("API_URL", "https://api.example.com")
+
+def run() -> None:
     oa = OA()
     oa.chat.completions.create(model="gpt-4o", messages=[])
     req = urllib.request.Request(f"{API}/v1/req", method="POST")
     urllib.request.urlopen(req)
+"""
+        }
+    )
+    calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "CALL", "", "openai/chat.completions.create") in calls
+    assert ("http", "POST", "API", "/v1/req") in calls
+
+
+def test_messaging_keyword_and_positional_args(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import redis
+from kafka import KafkaProducer
+import pika
+
+AMQP = os.getenv("AMQP_URL", "amqp://localhost")
+
+def run() -> None:
     p = KafkaProducer(bootstrap_servers="localhost:9092")
     p.send(topic="kw-topic", value=b"1")
     r = redis.Redis(host="localhost")
@@ -1146,14 +1202,9 @@ def run() -> None:
         }
     )
     calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
-    assert ("http", "POST", "API", "/v1/kw") in calls
-    assert ("http", "GET", "", "https://api.example.com/v1/items") in calls
-    assert ("http", "CALL", "", "openai/chat.completions.create") in calls
-    assert ("http", "POST", "API", "/v1/req") in calls
     assert ("kafka", "PRODUCE", "", "kw-topic") in calls
     assert ("redis", "SET", "", "kw-key") in calls
     assert ("amqp", "PUBLISH", "AMQP", "pos-rk") in calls
-    assert [u for u in data["unresolved"] if u["kind"] == "outbound_call"] == []
 
 
 def test_inline_http_client_ctor_preserves_base_url(extract: ExtractFn) -> None:
@@ -1178,28 +1229,35 @@ def run() -> None:
     }
 
 
-def test_deep_client_base_plus_redis_asyncio_and_confluent_kafka_dict(
-    extract: ExtractFn,
-) -> None:
+def test_deep_client_base_url_concat_no_recursion_error(extract: ExtractFn) -> None:
     deep_plus = " + ".join(['"a"'] * 1200)
     data = extract(
         {
-            "o.py": f"""import os
-import httpx
+            "client.py": f"""import httpx
+
+class C:
+    def __init__(self) -> None:
+        self.c = httpx.Client(base_url={deep_plus})
+""",
+        }
+    )
+    assert data["complete"] is True
+
+
+def test_redis_asyncio_and_confluent_kafka_dict_config(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "messaging.py": """import os
 from redis.asyncio import Redis as AsyncRedis
 from confluent_kafka import Producer
 
 REDIS_URL = os.getenv("REDIS_URL")
 KAFKA_URL = os.getenv("KAFKA_URL")
 
-class C:
-    def __init__(self) -> None:
-        self.c = httpx.Client(base_url={deep_plus})
-
 async def run() -> None:
     r = AsyncRedis.from_url(REDIS_URL)
     await r.get("k")
-    p = Producer({{"bootstrap.servers": KAFKA_URL}})
+    p = Producer({"bootstrap.servers": KAFKA_URL})
     p.produce("orders", b"1")
 """,
         }
@@ -1207,3 +1265,20 @@ async def run() -> None:
     calls = {(c["protocol"], c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
     assert ("redis", "GET", "REDIS_URL", "k") in calls
     assert ("kafka", "PRODUCE", "KAFKA_URL", "orders") in calls
+
+
+def test_untyped_dispatch_requires_matching_terminal_method(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc.py": """from googleapiclient.discovery import build
+
+def call_plain(obj, op: str):
+    return getattr(obj, op)()
+
+def run(other_obj) -> None:
+    _ = build("drive", "v3")
+    call_plain(other_obj.items(), "list")
+"""
+        }
+    )
+    assert data["outbound_calls"] == []

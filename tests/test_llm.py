@@ -585,18 +585,46 @@ def test_llm_bare_table_prefers_public_schema(tmp_path: Path) -> None:
     assert report.db_accesses[0].table == "public.orders"
 
 
-def test_valid_conditions_rejects_non_equality_text() -> None:
-    from codefacts.llm.resolver import _parse_log_fields, _valid_conditions
-
-    assert _valid_conditions(
-        ["not a condition", "status =", "status == 'open'", "status = 'open'"], {"status"}
-    ) == ["status = 'open'"]
-
-    ctx = AnalyzerContext(root=Path("."), tables=["public.orders"])
+def test_resolve_with_llm_rejects_malformed_conditions_and_merges_log_lineage(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "svc.py").write_text("def run(x):\n    pass\n", encoding="utf-8")
+    ctx = AnalyzerContext(root=tmp_path, tables=["public.orders"])
     ctx.register_table_schema("public.orders", {"status"})
-    fields = _parse_log_fields(
-        [{"name": "s", "from": ""}, {"name": "s", "from": "orders.status"}],
-        {"public.orders": {"status"}},
-        ctx,
+    report = CodeFactsReport(
+        analyzer_version="v1",
+        files={"svc.py": "sha256:1"},
+        log_writes=[
+            LogWrite(
+                file="svc.py",
+                line=1,
+                function="run",
+                fields=[LogField(name="s", from_="")],
+            )
+        ],
+        unresolved=[UnresolvedItem(file="svc.py", line=2, kind="db_access", reason="dyn")],
     )
-    assert fields == [LogField(name="s", from_="public.orders.status")]
+
+    def fake_complete(system: str, user: str) -> str:
+        if "Infer table.column lineage" in user:
+            return json.dumps([{"name": "s", "from": ""}, {"name": "s", "from": "orders.status"}])
+        return json.dumps(
+            [
+                {
+                    "op": "read",
+                    "table": "public.orders",
+                    "conditions": [
+                        "not a condition",
+                        "status =",
+                        "status == 'open'",
+                        "status = 'open'",
+                    ],
+                }
+            ]
+        )
+
+    stats = resolve_with_llm(report, ctx, fake_complete)
+    assert stats.resolved_db == 1
+    assert stats.enriched_log_fields == 1
+    assert report.db_accesses[0].conditions == ["status = 'open'"]
+    assert report.log_writes[0].fields == [LogField(name="s", from_="public.orders.status")]

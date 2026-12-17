@@ -10,11 +10,18 @@ from typing import Any
 from codefacts.analyzer import AnalyzerContext, CompleteFn
 from codefacts.llm.prompts import DB_RESOLVE_PROMPT, LOG_LINEAGE_PROMPT, SYSTEM_PROMPT
 from codefacts.llm.snippets import SnippetCutter
-from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, UnresolvedItem
+from codefacts.schema import (
+    CodeFactsReport,
+    DbAccess,
+    LogField,
+    LogWrite,
+    UnresolvedItem,
+    dedupe_log_fields,
+)
 from codefacts.ts_utils import ident_tokens
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
-# Limit per-prompt schema context to stay well within the 2.3M repo token budget.
+# Cap per-prompt schema tables to keep prompt size bounded on large repos.
 MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -374,23 +381,17 @@ def _parse_log_fields(
     schema_ctx: AnalyzerContext,
 ) -> list[LogField]:
     fields: list[LogField] = []
-    idx_by_name: dict[str, int] = {}
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
         if isinstance(name, str) and name.strip():
-            cleaned_name = name.strip()
             lineage = (
                 _resolve_column_lineage(raw_from, allowed, schema_ctx)
                 if isinstance(raw_from, str)
                 else ""
             )
-            if cleaned_name not in idx_by_name:
-                idx_by_name[cleaned_name] = len(fields)
-                fields.append(LogField(name=cleaned_name, from_=lineage))
-            elif not fields[idx_by_name[cleaned_name]].from_ and lineage:
-                fields[idx_by_name[cleaned_name]] = LogField(name=cleaned_name, from_=lineage)
-    return fields
+            fields.append(LogField(name=name.strip(), from_=lineage))
+    return dedupe_log_fields(fields)
 
 
 def _build_log_write(

@@ -118,9 +118,7 @@ def _expr_creates_http_client(expr: Node, src: bytes, imap: ImportMap) -> bool:
     return False
 
 
-def _match_schema_from_tables(
-    prefix: str, suffix: str, tables: Sequence[str]
-) -> str | None:
+def _match_schema_from_tables(prefix: str, suffix: str, tables: Sequence[str]) -> str | None:
     if not tables:
         return None
     schemas = sorted({t.split(".", 1)[0] for t in tables if "." in t})
@@ -218,9 +216,7 @@ def _extract_sa_default_schema(
                 return (1, quoted_text(target_node, src))
 
             text_parts = [
-                node_text(ch, src)
-                for ch in target_node.children
-                if ch.type == "string_content"
+                node_text(ch, src) for ch in target_node.children if ch.type == "string_content"
             ]
             prefix = text_parts[0] if text_parts else ""
             suffix = text_parts[-1] if len(text_parts) > 1 else ""

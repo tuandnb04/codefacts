@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from codefacts.cache import load_previous_cache
 from codefacts.cli import main
+from codefacts.scanner import collect_files
 from codefacts.scorer import score_reports
 from tests.conftest import ExtractFn
 
@@ -179,8 +181,6 @@ def test_scorer_closest_line_tie_breaking() -> None:
 
 
 def test_scanner_skips_unreadable_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from codefacts.scanner import collect_files
-
     good = tmp_path / "good.py"
     bad = tmp_path / "bad.py"
     good.write_text("x = 1\n", encoding="utf-8")
@@ -198,9 +198,7 @@ def test_scanner_skips_unreadable_files(tmp_path: Path, monkeypatch: pytest.Monk
     assert [rel for rel, _, _ in files] == ["good.py"]
 
 
-def test_scorer_order_independent_and_cli_score_bad_types(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_scorer_order_independent() -> None:
     sc = score_reports(
         {
             "config_reads": [
@@ -217,6 +215,8 @@ def test_scorer_order_independent_and_cli_score_bad_types(
     )
     assert sc["config_reads"]["tp"] == 2
 
+
+def test_cli_score_rejects_bad_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text('{"db_accesses": "not-a-list"}', encoding="utf-8")
     truth = tmp_path / "truth.json"
@@ -226,8 +226,6 @@ def test_scorer_order_independent_and_cli_score_bad_types(
 
 
 def test_score_and_cache_accept_utf8_bom(tmp_path: Path) -> None:
-    from codefacts.cache import load_previous_cache
-
     empty = (
         b"\xef\xbb\xbf"
         b'{"analyzer_version":"v1","complete":true,"files":{},'

@@ -23,6 +23,8 @@ from codefacts.languages.python.indexing import SqlAlchemyModelInfo
 from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.sql_extract import SQL_KEYWORDS
 
+_MAX_COLLECTION_DEPTH = 5
+_MAX_SA2_CHAIN_DEPTH = 6
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
 _SA_SESSION_TYPES = frozenset(
     {
@@ -118,9 +120,7 @@ def _is_sqlalchemy_session_var(
     if root_text in _CONTEXTUAL_SA_SESSION_VARS:
         return has_sa_import
     if has_sa_import and (root_text == "db.session" or root_text.endswith(".session")):
-        return not (
-            root_text.startswith("self.") and imap.has_any_package(("requests", "aiohttp"))
-        )
+        return not (root_text.startswith("self.") and imap.has_any_package(("requests", "aiohttp")))
     return False
 
 
@@ -137,12 +137,11 @@ def _collect_sa_var_aliases(call: DbCallContext) -> dict[str, SqlAlchemyModelInf
         fn_short = fn_text.split(".")[-1]
         sym_mod, sym_orig = call.imap.symbols.get(fn_text, ("", ""))
         is_sa_aliased = (
-            (fn_short == "aliased" and (not sym_mod or sym_mod.startswith("sqlalchemy")))
-            or (
-                "." not in fn_text
-                and (sym_mod == "sqlalchemy" or sym_mod.startswith("sqlalchemy."))
-                and sym_orig == "aliased"
-            )
+            fn_short == "aliased" and (not sym_mod or sym_mod.startswith("sqlalchemy"))
+        ) or (
+            "." not in fn_text
+            and (sym_mod == "sqlalchemy" or sym_mod.startswith("sqlalchemy."))
+            and sym_orig == "aliased"
         )
         if is_sa_aliased:
             if "." in fn_text or sym_orig == "aliased" or call.imap.has_package("sqlalchemy"):
@@ -182,9 +181,7 @@ def _resolve_sa_arg_model(
         ref = _normalize_model_ref(raw_ref, call.imap)
         resolved = call.index.resolve_sa_model(ref, call.rel_path, call.imap)
         if resolved is None and "." in ref:
-            resolved = call.index.resolve_sa_model(
-                ref.rsplit(".", 1)[0], call.rel_path, call.imap
-            )
+            resolved = call.index.resolve_sa_model(ref.rsplit(".", 1)[0], call.rel_path, call.imap)
         if resolved is None and resolve_aliases:
             sa_aliases = _collect_sa_var_aliases(call)
             resolved = sa_aliases.get(ref) or sa_aliases.get(ref.split(".")[0])
@@ -237,7 +234,7 @@ def _resolve_sa_collection_model(
     visited: frozenset[str] = frozenset(),
 ) -> SqlAlchemyModelInfo | None:
     src, scope, index, rel_path, imap = call.src, call.scope, call.index, call.rel_path, call.imap
-    if depth > 5:
+    if depth > _MAX_COLLECTION_DEPTH:
         return None
     if expr.type in ("list_comprehension", "list", "tuple") and expr.named_children:
         for child in walk(expr.named_children[0]):
@@ -265,9 +262,7 @@ def _resolve_sa_collection_model(
 
 def _matches_sa_model_obj(obj_name: str, model_names: Collection[str]) -> bool:
     return any(
-        obj_name == m
-        or obj_name == f"{m}.c"
-        or obj_name.endswith((f".{m}", f".{m}.c"))
+        obj_name == m or obj_name == f"{m}.c" or obj_name.endswith((f".{m}", f".{m}.c"))
         for m in model_names
     )
 
@@ -497,7 +492,7 @@ def _collect_sa2_chain(
     var_limits: Mapping[str, int] | None = None,
 ) -> tuple[Node, list[CallStep]] | None:
     """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
-    if depth > 6:
+    if depth > _MAX_SA2_CHAIN_DEPTH:
         return None
     limits = var_limits if var_limits is not None else {}
     # In SA 2.0, stmt = select(T); stmt = stmt.where(...) stores reassignments sequentially
@@ -568,11 +563,7 @@ def _resolve_sa2_target(
     if expr_node.type != "call":
         return None
     c_root, c_steps = unwind_call_chain(expr_node, call.src)
-    if (
-        c_root.type == "identifier"
-        and c_steps
-        and c_steps[0][0] in _SA2_VERBS
-    ):
+    if c_root.type == "identifier" and c_steps and c_steps[0][0] in _SA2_VERBS:
         t_name = node_text(c_root, call.src)
         primary = call.index.resolve_sa_model(t_name, call.rel_path, call.imap)
         if primary is not None:

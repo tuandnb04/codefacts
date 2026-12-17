@@ -19,8 +19,12 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     unwrap_parens,
 )
+from codefacts.languages.python.constants import URL_SCHEME_PREFIXES
 from codefacts.languages.python.outbound.context import OutboundFileCtx
 from codefacts.ts_utils import join_url_paths, split_url_base_path
+
+_MAX_URL_DEPTH = 5
+_MAX_URL_BRANCHES = 16
 
 
 def _substitute_template(
@@ -128,12 +132,23 @@ def _lookup_config_or_self_attr(ctx: _UrlCtx, obj_text: str, attr: str) -> tuple
     return "", None
 
 
+def _finalize_url_states(
+    states: list[tuple[str, str]], config_names: set[str]
+) -> list[tuple[str, str]]:
+    results: list[tuple[str, str]] = []
+    for base_found, joined_raw in states:
+        joined = joined_raw.split("?", 1)[0]
+        item = (base_found, joined) if base_found else split_url_base_path(joined, config_names)
+        if item not in results:
+            results.append(item)
+    return results
+
+
 def _append_url_segments(
     states: list[tuple[str, str]],
     additions: list[tuple[str, str]],
     *,
-    # Cap Cartesian branch expansion across concatenated/f-string expressions.
-    cap: int = 16,
+    cap: int = _MAX_URL_BRANCHES,
 ) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -151,26 +166,23 @@ def _append_url_segments(
     return out
 
 
-_URL_SCHEMES = ("http://", "https://", "ws://", "wss://")
-
-
 def _set_leading_config_base(
     states: list[tuple[str, str]], config_name: str
 ) -> list[tuple[str, str]] | None:
-    if not any(not b and (not p or p in _URL_SCHEMES) for b, p in states):
+    if not any(not b and (not p or p in URL_SCHEME_PREFIXES) for b, p in states):
         return None
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for base_val, path_val in states:
         next_state = (
             (config_name, "")
-            if (not base_val and (not path_val or path_val in _URL_SCHEMES))
+            if (not base_val and (not path_val or path_val in URL_SCHEME_PREFIXES))
             else (base_val, f"{path_val}{{{config_name}}}")
         )
         if next_state not in seen:
             seen.add(next_state)
             out.append(next_state)
-            if len(out) >= 16:
+            if len(out) >= _MAX_URL_BRANCHES:
                 break
     return out
 
@@ -235,13 +247,7 @@ def _resolve_fstring(
         else:
             states = _append_url_segments(states, [("", "{expr}")])
 
-    results: list[tuple[str, str]] = []
-    for base_found, joined_raw in states:
-        joined = joined_raw.split("?", 1)[0]
-        item = (base_found, joined) if base_found else split_url_base_path(joined, config_names)
-        if item not in results:
-            results.append(item)
-    return results
+    return _finalize_url_states(states, config_names)
 
 
 def _resolve_template_args(
@@ -313,7 +319,7 @@ def _resolve_call(
                     pair = (left_base, join_url_paths(left_path, right_path))
                     if pair not in joined_pairs:
                         joined_pairs.append(pair)
-                        if len(joined_pairs) >= 16:
+                        if len(joined_pairs) >= _MAX_URL_BRANCHES:
                             return joined_pairs
             return joined_pairs
     return []
@@ -393,6 +399,7 @@ def _resolve_identifier(
     config_names = ctx.file_ctx.config_names
     if identifier in config_names:
         return [(identifier, "")]
+    # Walk var_exprs backwards via var_limits so reassignments like url = f"{url}/v2" resolve.
     if identifier in ctx.scope.var_exprs:
         rhs_list = ctx.scope.var_exprs[identifier]
         limit = var_limits.get(identifier, len(rhs_list))
@@ -406,9 +413,7 @@ def _resolve_identifier(
             )
         else:
             for idx, rhs in enumerate(active_slice):
-                sub_limit = (
-                    idx if contains_identifier(rhs, identifier, ctx.file_ctx.src) else 0
-                )
+                sub_limit = idx if contains_identifier(rhs, identifier, ctx.file_ctx.src) else 0
                 for cand in _resolve_url(
                     ctx, rhs, depth + 1, {**var_limits, identifier: sub_limit}
                 ):
@@ -434,13 +439,7 @@ def _resolve_concatenated_string(
             return []
         states = _append_url_segments(states, part)
     config_names = url_ctx.file_ctx.config_names
-    results: list[tuple[str, str]] = []
-    for base_found, joined_raw in states:
-        joined = joined_raw.split("?", 1)[0]
-        item = (base_found, joined) if base_found else split_url_base_path(joined, config_names)
-        if item not in results:
-            results.append(item)
-    return results
+    return _finalize_url_states(states, config_names)
 
 
 def _resolve_url(
@@ -450,8 +449,7 @@ def _resolve_url(
     var_limits: Mapping[str, int] | None = None,
 ) -> list[tuple[str, str]]:
     unwrapped = unwrap_parens(cur)
-    # Bound recursive expression/variable resolution depth.
-    if unwrapped is None or depth > 5:
+    if unwrapped is None or depth > _MAX_URL_DEPTH:
         return []
     src = ctx.file_ctx.src
     config_names = ctx.file_ctx.config_names

@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 
 from codefacts.languages.python.ast_utils import ImportMap
 
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
+
 
 @dataclass(slots=True)
 class DjangoModelInfo:
@@ -23,6 +26,10 @@ class DjangoModelInfo:
     m2m_target_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
     custom_managers: set[str] = field(default_factory=set)
     manager_classes: set[str] = field(default_factory=set)
+
+
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
 
 
 @dataclass(slots=True)
@@ -70,6 +77,7 @@ class SdkFactorySpec:
 class DispatchWrapperSpec:
     obj_param_idx: int
     method_param_idx: int
+    terminal_method: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +134,10 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
     return count
 
 
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
+
+
 @dataclass(slots=True)
 class OrmIndex:
     django_models_by_file: dict[tuple[str, str], DjangoModelInfo] = field(default_factory=dict)
@@ -147,6 +159,10 @@ class OrmIndex:
     sa_default_schema: str = ""
 
 
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
+
+
 @dataclass(slots=True)
 class ConfigIndex:
     vars_by_file: dict[str, set[str]] = field(default_factory=dict)
@@ -158,6 +174,10 @@ class ConfigIndex:
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
     starlette_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
     environs_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
+
+
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
 
 
 @dataclass(slots=True)
@@ -183,6 +203,10 @@ class OutboundIndex:
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     called_http_wrappers: set[tuple[str, str]] = field(default_factory=set)
     called_class_http_wrappers: set[tuple[str, str, str]] = field(default_factory=set)
+
+
+_MAX_IMPORT_DEPTH = 3
+_MAX_MRO_NODES = 24
 
 
 @dataclass(slots=True)
@@ -311,7 +335,7 @@ class RepoIndex:
         depth: int = 0,
         visited: set[tuple[str, str]] | None = None,
     ) -> tuple[str, str] | None:
-        if depth > 3 or not mod or not orig:
+        if depth > _MAX_IMPORT_DEPTH or not mod or not orig:
             return None
         seen = visited if visited is not None else set()
         target_file = self.resolve_module_file(from_rel, mod)
@@ -436,7 +460,7 @@ class RepoIndex:
         queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
         # Cap BFS depth to guard against pathological or cyclic class hierarchies.
-        while queue and len(seen) < 24:
+        while queue and len(seen) < _MAX_MRO_NODES:
             cur = queue.popleft()
             if cur in seen:
                 continue

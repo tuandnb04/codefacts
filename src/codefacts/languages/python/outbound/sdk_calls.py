@@ -14,7 +14,7 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.client_specs import (
     DEFAULT_PYTHON_DENY_METHODS,
     iter_untyped_dispatch_sdks,
-    resolve_sdk_symbol_name,
+    match_sdk_client_type,
     sdk_subresource_allow_methods,
 )
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
@@ -56,7 +56,12 @@ def _resolve_method_arg(arg_node: Node, file_ctx: OutboundFileCtx) -> str:
 
 
 def _dispatch_call_target(
-    obj_arg: Node, method_name: str, file_ctx: OutboundFileCtx, site: CallSite
+    obj_arg: Node,
+    method_name: str,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
+    *,
+    wrapper_terminal: str = "",
 ) -> OutboundCall | None:
     inner_root, inner_steps = unwind_call_chain(obj_arg, file_ctx.src)
     if not inner_steps:
@@ -67,6 +72,9 @@ def _dispatch_call_target(
         sdk_name, service = site.bindings.sdk_vars[inner_root_name]
         return _make_sdk_call(file_ctx, site, sdk_name, service, resource, method_name)
     for sdk_name in iter_untyped_dispatch_sdks(file_ctx.active_specs):
+        spec = file_ctx.active_specs[sdk_name]
+        if spec.terminal_method and spec.terminal_method != wrapper_terminal:
+            continue
         service = next(
             (val[1] for val in site.bindings.sdk_vars.values() if val[0] == sdk_name and val[1]),
             "",
@@ -96,10 +104,9 @@ def _dispatch_ref_target(
     )
     if not attr_type:
         return None
-    resolved_attr_type = resolve_sdk_symbol_name(attr_type, file_ctx.imap).split(".")[-1]
-    for sdk_name, spec in file_ctx.specs.items():
-        if attr_type in spec.client_classes or resolved_attr_type in spec.client_classes:
-            return _make_sdk_call(file_ctx, site, sdk_name, method_name)
+    matched_sdk = match_sdk_client_type(attr_type, file_ctx.specs, file_ctx.imap)
+    if matched_sdk is not None:
+        return _make_sdk_call(file_ctx, site, matched_sdk, method_name)
     return None
 
 
@@ -124,7 +131,13 @@ def try_dispatch_wrapper(
     if not method_name:
         return None
     if obj_arg.type == "call":
-        return _dispatch_call_target(obj_arg, method_name, file_ctx, site)
+        return _dispatch_call_target(
+            obj_arg,
+            method_name,
+            file_ctx,
+            site,
+            wrapper_terminal=wrapper_spec.terminal_method,
+        )
     return _dispatch_ref_target(obj_arg, method_name, file_ctx, site)
 
 
@@ -156,16 +169,9 @@ def try_sdk_var_call(
                 file_ctx.index.class_attr_types_by_file,
             )
             if attr_type:
-                resolved_attr_type = resolve_sdk_symbol_name(attr_type, file_ctx.imap).split(
-                    "."
-                )[-1]
-                for cand_sdk, cand_spec in file_ctx.specs.items():
-                    if (
-                        attr_type in cand_spec.client_classes
-                        or resolved_attr_type in cand_spec.client_classes
-                    ):
-                        matched = (cand_sdk, "")
-                        break
+                cand_sdk = match_sdk_client_type(attr_type, file_ctx.specs, file_ctx.imap)
+                if cand_sdk is not None:
+                    matched = (cand_sdk, "")
         if matched is None:
             return False
         sdk_name, service_hint = matched
@@ -186,9 +192,7 @@ def try_sdk_var_call(
         return True
 
     call_attr = last_attr if spec.chained_resource_style else steps[0][0]
-    subresource_allow = (
-        sdk_subresource_allow_methods(spec, service_hint) if service_hint else None
-    )
+    subresource_allow = sdk_subresource_allow_methods(spec, service_hint) if service_hint else None
     if subresource_allow is not None:
         if subresource_allow and call_attr not in subresource_allow:
             return True
@@ -222,8 +226,7 @@ def try_module_sdk_call(
     resolved_base = resolve_imported_module(root_base, file_ctx.imap)
     for sdk_name, spec in file_ctx.active_specs.items():
         if not (
-            spec.module_call_style
-            and (root_base in spec.imports or resolved_base in spec.imports)
+            spec.module_call_style and (root_base in spec.imports or resolved_base in spec.imports)
         ):
             continue
         deny = spec.deny_methods or (

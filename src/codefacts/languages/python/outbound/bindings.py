@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
+    ImportMap,
     alias_target_name,
     call_args,
     callee_text,
@@ -17,9 +18,9 @@ from codefacts.languages.python.ast_utils import (
     walk_scope,
 )
 from codefacts.languages.python.client_specs import (
+    match_sdk_client_type,
     match_sdk_ctor,
     resolve_sdk_ctor_pair,
-    resolve_sdk_symbol_name,
     sdk_is_subresource,
 )
 from codefacts.languages.python.constants import AMQP_PACKAGES, KAFKA_PACKAGES, REDIS_PACKAGES
@@ -30,11 +31,14 @@ from codefacts.languages.python.indexing.wrappers import (
 from codefacts.languages.python.outbound.context import OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
 from codefacts.languages.python.patterns import (
-    has_grpc_context,
+    extract_grpc_stub_service,
+    extract_http_client_base_node,
     is_grpc_channel_ctor,
     is_http_client_ctor,
     resolve_imported_module,
 )
+
+_MAX_AMQP_CHAIN_DEPTH = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +50,21 @@ class _MessagingBindSpec:
     kw_first: bool
     target_map: Callable[[ScopeBindings], dict[str, str]]
 
+
+_AMQP_BIND_SPEC = _MessagingBindSpec(
+    packages=AMQP_PACKAGES,
+    full_ctors=(
+        "pika.BlockingConnection",
+        "pika.SelectConnection",
+        "pika.URLParameters",
+        "aio_pika.connect",
+        "aio_pika.connect_robust",
+    ),
+    short_ctors=(),
+    kw_keys=("url",),
+    kw_first=False,
+    target_map=lambda b: b.amqp_vars,
+)
 
 _MESSAGING_BIND_SPECS: tuple[_MessagingBindSpec, ...] = (
     _MessagingBindSpec(
@@ -77,21 +96,37 @@ _MESSAGING_BIND_SPECS: tuple[_MessagingBindSpec, ...] = (
         kw_first=True,
         target_map=lambda b: b.kafka_vars,
     ),
-    _MessagingBindSpec(
-        packages=AMQP_PACKAGES,
-        full_ctors=(
-            "pika.BlockingConnection",
-            "pika.SelectConnection",
-            "pika.URLParameters",
-            "aio_pika.connect",
-            "aio_pika.connect_robust",
-        ),
-        short_ctors=(),
-        kw_keys=("url",),
-        kw_first=False,
-        target_map=lambda b: b.amqp_vars,
-    ),
+    _AMQP_BIND_SPEC,
 )
+
+
+def _match_messaging_spec(
+    spec: _MessagingBindSpec,
+    callee_name: str,
+    resolved_callee: str,
+    callee_short: str,
+    resolved_short: str,
+    imap: ImportMap,
+) -> bool:
+    return imap.has_any_package(spec.packages) and (
+        callee_name in spec.full_ctors
+        or resolved_callee in spec.full_ctors
+        or callee_short in spec.short_ctors
+        or resolved_short in spec.short_ctors
+    )
+
+
+def _extract_messaging_base(
+    spec: _MessagingBindSpec,
+    pos_args: list[Node],
+    kw_args: dict[str, Node],
+    file_ctx: OutboundFileCtx,
+    merged_cfg_objs: dict[str, set[str]],
+) -> str:
+    kw_node = next((kw_args[k] for k in spec.kw_keys if k in kw_args), None)
+    pos_node = pos_args[0] if pos_args else None
+    base_node = (kw_node or pos_node) if spec.kw_first else (pos_node or kw_node)
+    return _extract_config_base_from_node(base_node, file_ctx, merged_cfg_objs)
 
 
 def _extract_grpc_channel_base(
@@ -148,11 +183,7 @@ def _bind_http_or_grpc_ctor(
 ) -> bool:
     if is_http_client_ctor(callee_name, file_ctx.imap):
         call_pos, call_kwargs = call_args(call_node)
-        base_node = call_kwargs.get("base_url")
-        if base_node is None and call_pos:
-            callee_short = callee_name.split(".")[-1]
-            if callee_short in ("ClientSession", "HTTPConnectionPool", "HTTPSConnectionPool"):
-                base_node = call_pos[0]
+        base_node = extract_http_client_base_node(callee_name.split(".")[-1], call_pos, call_kwargs)
         base_pair = ("", "")
         if base_node is not None:
             merged_cfg = {**file_ctx.config_objects, **bindings.local_config_objects}
@@ -180,13 +211,10 @@ def _bind_param_clients(
                 bindings.sdk_vars[param_name] = (matched_sdk_name, "")
                 matched_sdk = True
             else:
-                resolved_type = resolve_sdk_symbol_name(type_name, file_ctx.imap).split(".")[-1]
-                matched_sdk = False
-                for sdk_name, spec in file_ctx.specs.items():
-                    if type_name in spec.client_classes or resolved_type in spec.client_classes:
-                        bindings.sdk_vars[param_name] = (sdk_name, "")
-                        matched_sdk = True
-                        break
+                sdk_name = match_sdk_client_type(type_name, file_ctx.specs, file_ctx.imap)
+                matched_sdk = sdk_name is not None
+                if sdk_name is not None:
+                    bindings.sdk_vars[param_name] = (sdk_name, "")
             if not matched_sdk and is_http_client_ctor(type_name, file_ctx.imap):
                 bindings.local_http_clients[param_name] = ("", "")
             cfg_hit = file_ctx.index.resolve_from_map(
@@ -228,7 +256,7 @@ def _resolve_amqp_expr_base(
     merged_cfg_objs: dict[str, set[str]],
     depth: int = 0,
 ) -> str | None:
-    if expr_node is None or depth > 4:
+    if expr_node is None or depth > _MAX_AMQP_CHAIN_DEPTH:
         return None
     cur = unwrap_await(expr_node)
     if cur is None:
@@ -249,18 +277,18 @@ def _resolve_amqp_expr_base(
     callee_short = callee_name.split(".")[-1]
     resolved_callee = resolve_imported_module(callee_name, file_ctx.imap)
     resolved_short = resolved_callee.split(".")[-1]
-    amqp_spec = _MESSAGING_BIND_SPECS[2]
-    if file_ctx.imap.has_any_package(amqp_spec.packages) and (
-        callee_name in amqp_spec.full_ctors
-        or resolved_callee in amqp_spec.full_ctors
-        or callee_short in amqp_spec.short_ctors
-        or resolved_short in amqp_spec.short_ctors
+    if _match_messaging_spec(
+        _AMQP_BIND_SPEC,
+        callee_name,
+        resolved_callee,
+        callee_short,
+        resolved_short,
+        file_ctx.imap,
     ):
         pos_args, kw_args = call_args(cur)
-        kw_node = next((kw_args[k] for k in amqp_spec.kw_keys if k in kw_args), None)
-        pos_node = pos_args[0] if pos_args else None
-        base_node = (kw_node or pos_node) if amqp_spec.kw_first else (pos_node or kw_node)
-        return _extract_config_base_from_node(base_node, file_ctx, merged_cfg_objs)
+        return _extract_messaging_base(
+            _AMQP_BIND_SPEC, pos_args, kw_args, file_ctx, merged_cfg_objs
+        )
     fn_node = cur.child_by_field_name("function")
     if fn_node is not None and fn_node.type == "attribute":
         attr = field_text(fn_node, "attribute", file_ctx.src)
@@ -289,17 +317,11 @@ def _bind_messaging_client(
     resolved_callee = resolve_imported_module(callee_name, file_ctx.imap)
     resolved_short = resolved_callee.split(".")[-1]
     for spec in _MESSAGING_BIND_SPECS:
-        if file_ctx.imap.has_any_package(spec.packages) and (
-            callee_name in spec.full_ctors
-            or resolved_callee in spec.full_ctors
-            or callee_short in spec.short_ctors
-            or resolved_short in spec.short_ctors
+        if _match_messaging_spec(
+            spec, callee_name, resolved_callee, callee_short, resolved_short, file_ctx.imap
         ):
-            kw_node = next((right_kwargs[k] for k in spec.kw_keys if k in right_kwargs), None)
-            pos_node = pos_args[0] if pos_args else None
-            base_node = (kw_node or pos_node) if spec.kw_first else (pos_node or kw_node)
-            spec.target_map(bindings)[target_name] = _extract_config_base_from_node(
-                base_node, file_ctx, merged_cfg_objs
+            spec.target_map(bindings)[target_name] = _extract_messaging_base(
+                spec, pos_args, right_kwargs, file_ctx, merged_cfg_objs
             )
             return True
 
@@ -324,7 +346,6 @@ def _bind_sdk_client(
     target_name: str,
     right: Node,
     callee_name: str,
-    callee_short: str,
     pos_args: list[Node],
     file_ctx: OutboundFileCtx,
     bindings: ScopeBindings,
@@ -416,8 +437,8 @@ def _bind_assignment_client(
     if _bind_http_or_grpc_ctor(target_name, right, callee_name, file_ctx, bindings, grpc_channels):
         return
 
-    if has_grpc_context(file_ctx.imap) and callee_short.endswith("Stub") and len(callee_short) > 4:
-        svc = callee_short[:-4]
+    svc = extract_grpc_stub_service(callee_name, file_ctx.imap)
+    if svc is not None:
         base_addr = ""
         if pos_args:
             if pos_args[0].type == "call":
@@ -443,7 +464,7 @@ def _bind_assignment_client(
     ):
         return
 
-    _bind_sdk_client(target_name, right, callee_name, callee_short, pos_args, file_ctx, bindings)
+    _bind_sdk_client(target_name, right, callee_name, pos_args, file_ctx, bindings)
 
 
 def bind_scope_vars(scope_node: Node, fn_name: str, file_ctx: OutboundFileCtx) -> ScopeBindings:

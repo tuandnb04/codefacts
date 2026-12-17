@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from codefacts.analyzer import AnalyzerContext, FileEntry, FileFacts
-from codefacts.languages.python.ast_utils import PY_LANGUAGE
+from codefacts.languages.python.ast_utils import PY_LANGUAGE, clean_type_annotation
 from codefacts.llm.snippets import (
     SnippetCutter,
     SnippetLanguageSpec,
@@ -12,6 +12,7 @@ from codefacts.llm.snippets import (
 )
 from codefacts.pipeline import extract_repo
 from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregister_sdk_spec
+from codefacts.scanner import collect_files, load_tables
 from codefacts.sql_extract import extract_sql_facts
 from codefacts.ts_utils import (
     TreeCache,
@@ -155,22 +156,26 @@ def test_pipeline_skips_unused_and_unchanged_analyzers(
 
 
 def test_scanner_skips_django_tests_py(tmp_path: Path) -> None:
-    from codefacts.scanner import collect_files
-
     (tmp_path / "app").mkdir()
     (tmp_path / "app" / "views.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "app" / "tests.py").write_text("x = 2\n", encoding="utf-8")
     assert [rel for rel, _, _ in collect_files(tmp_path)] == ["app/views.py"]
 
 
-def test_deep_string_concat_and_tables_bom(tmp_path: Path) -> None:
-    from codefacts.pipeline import extract_repo
-    from codefacts.scanner import load_tables
-
+def test_deep_string_concat_no_recursion_error(tmp_path: Path) -> None:
     deep_add = " + ".join(['"a"'] * 1200)
     (tmp_path / "deep.py").write_text(f"S = {deep_add}\n", encoding="utf-8")
+    report = extract_repo(tmp_path)
+    assert report.complete is True
+
+
+def test_load_tables_utf8_bom(tmp_path: Path) -> None:
     tables_file = tmp_path / "tables.txt"
     tables_file.write_bytes(b"\xef\xbb\xbfpublic.orders\r\npublic.items\r\n")
     assert load_tables(tables_file) == ["public.orders", "public.items"]
-    report = extract_repo(tmp_path, tables_path=tables_file)
-    assert report.complete is True
+
+
+def test_clean_type_annotation_unwrapping() -> None:
+    assert clean_type_annotation("Union[None, Order]") == "Order"
+    assert clean_type_annotation("Optional[list[Order]]") == "Order"
+    assert clean_type_annotation("list[Order] | None") == "Order"

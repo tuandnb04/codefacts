@@ -1,6 +1,7 @@
 """Output JSON schema dataclasses for codefacts."""
 
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Self, cast
 
@@ -105,6 +106,20 @@ class LogField:
             name=_req_str(raw, "name"),
             from_=from_val,
         )
+
+
+def dedupe_log_fields(fields: Iterable[LogField]) -> list[LogField]:
+    """Deduplicate log fields by name, preserving order and preferring non-empty lineage."""
+    deduped: list[LogField] = []
+    idx_by_name: dict[str, int] = {}
+    for entry in fields:
+        idx = idx_by_name.get(entry.name)
+        if idx is None:
+            idx_by_name[entry.name] = len(deduped)
+            deduped.append(entry)
+        elif not deduped[idx].from_ and entry.from_:
+            deduped[idx] = entry
+    return deduped
 
 
 @dataclass(slots=True)

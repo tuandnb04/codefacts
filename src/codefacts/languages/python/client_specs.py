@@ -361,6 +361,19 @@ def resolve_sdk_ctor_pair(
     return match_sdk_ctor_with_hint(callee_name, active_specs, imap)
 
 
+def match_sdk_client_type(
+    type_name: str,
+    specs: Mapping[str, SdkSpec],
+    imap: ImportMap | None = None,
+) -> str | None:
+    """Return sdk_name if type_name matches a client_classes entry in specs."""
+    resolved_short = resolve_sdk_symbol_name(type_name, imap).split(".")[-1]
+    for sdk_name, spec in specs.items():
+        if type_name in spec.client_classes or resolved_short in spec.client_classes:
+            return sdk_name
+    return None
+
+
 def sdk_is_subresource(spec: SdkSpec, attr: str) -> bool:
     return isinstance(spec, PythonSdkSpec) and attr in spec.subresource_attrs
 

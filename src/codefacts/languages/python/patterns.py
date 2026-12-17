@@ -25,6 +25,8 @@ from codefacts.languages.python.constants import (
     CONFIG_LIB_MODULES,
     DJANGO_URL_CONFIG_FUNCS,
     HTTP_LIBS,
+    HTTP_POSITIONAL_BASE_CTORS,
+    URL_SCHEME_PREFIXES,
 )
 from codefacts.ts_utils import HTTP_METHODS, MOUNTED_CONFIG_PREFIXES, split_url_base_path
 
@@ -80,9 +82,7 @@ def has_grpc_context(imap: ImportMap) -> bool:
     return any(orig.endswith("_pb2_grpc") for _, orig in imap.symbols.values())
 
 
-def is_http_lib_module(
-    name: str, imap: ImportMap, *, libs: Collection[str] = HTTP_LIBS
-) -> bool:
+def is_http_lib_module(name: str, imap: ImportMap, *, libs: Collection[str] = HTTP_LIBS) -> bool:
     return name in libs or resolve_imported_module(name, imap) in libs
 
 
@@ -299,11 +299,7 @@ def resolve_mounted_path_chain(
             break
         if parent.type == "binary_operator":
             op = parent.child_by_field_name("operator")
-            if (
-                op is None
-                or node_text(op, src) != "/"
-                or parent.child_by_field_name("left") != cur
-            ):
+            if op is None or node_text(op, src) != "/" or parent.child_by_field_name("left") != cur:
                 break
             seg = eval_string_expr(parent.child_by_field_name("right"), src, consts)
             if seg is None:
@@ -394,9 +390,7 @@ def is_mounted_config_open(
     *,
     consts: Mapping[str, str] | None = None,
 ) -> str | None:
-    resolved_path, _ = resolve_mounted_config_open(
-        call_node, func_text, imap, src, consts=consts
-    )
+    resolved_path, _ = resolve_mounted_config_open(call_node, func_text, imap, src, consts=consts)
     return resolved_path
 
 
@@ -415,7 +409,99 @@ def is_dynamic_mounted_config_open(
     return dyn_node if resolved_path is None else None
 
 
-_URL_SCHEME_PREFIXES = ("http://", "https://", "ws://", "wss://")
+_MAX_BASE_EXPR_DEPTH = 16
+
+
+def extract_http_client_base_node(
+    callee_short: str, pos_args: list[Node], kw_args: dict[str, Node]
+) -> Node | None:
+    """Return the base_url AST node from an HTTP client constructor call."""
+    base_node = kw_args.get("base_url")
+    if base_node is None and pos_args and callee_short in HTTP_POSITIONAL_BASE_CTORS:
+        return pos_args[0]
+    return base_node
+
+
+def extract_grpc_stub_service(callee_name: str, imap: ImportMap) -> str | None:
+    """Return gRPC service name if callee_name is a *Stub constructor in a gRPC file."""
+    if not has_grpc_context(imap):
+        return None
+    short = callee_name.split(".")[-1]
+    if short.endswith("Stub") and len(short) > 4:
+        return short[:-4]
+    return None
+
+
+def _extract_fstring_base_expr(
+    cur: Node,
+    src: bytes,
+    consts: Mapping[str, str],
+    cfg_names: Container[str],
+    cfg_objects: Mapping[str, set[str]],
+    depth: int,
+) -> tuple[str, str]:
+    leading_text = ""
+    found_base = ""
+    prefix_parts: list[str] = []
+    for ch in cur.children:
+        if ch.type == "string_content":
+            txt = node_text(ch, src)
+            if found_base:
+                prefix_parts.append(txt)
+            else:
+                leading_text += txt
+        elif ch.type == "interpolation":
+            if found_base:
+                break
+            if leading_text and leading_text not in URL_SCHEME_PREFIXES:
+                return "", ""
+            expr = unwrap_parens(ch.child_by_field_name("expression"))
+            if expr is None:
+                return "", ""
+            base_cfg, sub_pfx = extract_client_base_expr(
+                expr, src, consts, cfg_names, cfg_objects, _depth=depth + 1
+            )
+            if base_cfg:
+                found_base = base_cfg
+            elif sub_pfx:
+                leading_text += sub_pfx
+            else:
+                return "", ""
+    if found_base:
+        return found_base, "".join(prefix_parts)
+    if leading_text.startswith(URL_SCHEME_PREFIXES):
+        return split_url_base_path(leading_text, cfg_names)
+    return "", ""
+
+
+def _extract_plus_base_expr(
+    cur: Node,
+    src: bytes,
+    consts: Mapping[str, str],
+    cfg_names: Container[str],
+    cfg_objects: Mapping[str, set[str]],
+    depth: int,
+) -> tuple[str, str]:
+    right_nodes: list[Node | None] = []
+    head: Node | None = cur
+    while head is not None and head.type == "binary_operator":
+        cur_op = head.child_by_field_name("operator")
+        if cur_op is None or node_text(cur_op, src) != "+":
+            break
+        right_nodes.append(head.child_by_field_name("right"))
+        head = unwrap_parens(head.child_by_field_name("left"))
+    l_base, l_pfx = extract_client_base_expr(
+        head, src, consts, cfg_names, cfg_objects, _depth=depth + 1
+    )
+    if not l_base and not l_pfx:
+        return "", ""
+    suffix_parts = [
+        r_str for rn in reversed(right_nodes) if (r_str := eval_string_expr(rn, src, consts))
+    ]
+    combined_pfx = l_pfx + "".join(suffix_parts)
+    if l_base:
+        return l_base, combined_pfx
+    return split_url_base_path(combined_pfx, cfg_names)
 
 
 def extract_client_base_expr(
@@ -428,7 +514,7 @@ def extract_client_base_expr(
     _depth: int = 0,
 ) -> tuple[str, str]:
     """Resolve a client base_url/target expression into (config_name, static_prefix)."""
-    if _depth > 16:
+    if _depth > _MAX_BASE_EXPR_DEPTH:
         return "", ""
     cur = unwrap_parens(node)
     if cur is None:
@@ -451,62 +537,11 @@ def extract_client_base_expr(
     if cur.type == "string":
         if not is_fstring(cur):
             return split_url_base_path(quoted_text(cur, src), cfg_names)
-        leading_text = ""
-        found_base = ""
-        prefix_parts: list[str] = []
-        for ch in cur.children:
-            if ch.type == "string_content":
-                txt = node_text(ch, src)
-                if found_base:
-                    prefix_parts.append(txt)
-                else:
-                    leading_text += txt
-            elif ch.type == "interpolation":
-                if found_base:
-                    break
-                if leading_text and leading_text not in _URL_SCHEME_PREFIXES:
-                    return "", ""
-                expr = unwrap_parens(ch.child_by_field_name("expression"))
-                if expr is None:
-                    return "", ""
-                base_cfg, sub_pfx = extract_client_base_expr(
-                    expr, src, consts, cfg_names, cfg_objects, _depth=_depth + 1
-                )
-                if base_cfg:
-                    found_base = base_cfg
-                elif sub_pfx:
-                    leading_text += sub_pfx
-                else:
-                    return "", ""
-        if found_base:
-            return found_base, "".join(prefix_parts)
-        if leading_text.startswith(_URL_SCHEME_PREFIXES):
-            return split_url_base_path(leading_text, cfg_names)
-        return "", ""
+        return _extract_fstring_base_expr(cur, src, consts, cfg_names, cfg_objects, _depth)
     if cur.type == "binary_operator":
         op = cur.child_by_field_name("operator")
         if op is not None and node_text(op, src) == "+":
-            right_nodes: list[Node | None] = []
-            while cur is not None and cur.type == "binary_operator":
-                cur_op = cur.child_by_field_name("operator")
-                if cur_op is None or node_text(cur_op, src) != "+":
-                    break
-                right_nodes.append(cur.child_by_field_name("right"))
-                cur = unwrap_parens(cur.child_by_field_name("left"))
-            l_base, l_pfx = extract_client_base_expr(
-                cur, src, consts, cfg_names, cfg_objects, _depth=_depth + 1
-            )
-            if not l_base and not l_pfx:
-                return "", ""
-            suffix_parts = [
-                r_str
-                for rn in reversed(right_nodes)
-                if (r_str := eval_string_expr(rn, src, consts))
-            ]
-            combined_pfx = l_pfx + "".join(suffix_parts)
-            if l_base:
-                return l_base, combined_pfx
-            return split_url_base_path(combined_pfx, cfg_names)
+            return _extract_plus_base_expr(cur, src, consts, cfg_names, cfg_objects, _depth)
         return "", ""
     if cur.type == "call":
         fn_node = cur.child_by_field_name("function")

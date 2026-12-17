@@ -33,8 +33,9 @@ from codefacts.languages.python.indexing.models import (
     SqlAlchemyModelInfo,
 )
 from codefacts.languages.python.patterns import resolve_imported_module
-from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem
+from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem, dedupe_log_fields
 
+_MAX_BIND_CHAIN_DEPTH = 32
 _LOG_LEVELS = frozenset(
     {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
 )
@@ -214,10 +215,9 @@ def _is_logger_adapter_call(call_node: Node, ctx: _LogFileCtx) -> bool:
     if call_node.type != "call":
         return False
     callee_name = callee_text(call_node, ctx.src)
-    if (
-        resolve_imported_module(callee_name, ctx.imap) == "logging.LoggerAdapter"
-        and ctx.imap.has_package("logging")
-    ):
+    if resolve_imported_module(
+        callee_name, ctx.imap
+    ) == "logging.LoggerAdapter" and ctx.imap.has_package("logging"):
         return True
     return ctx.has_log_ctx and callee_name.split(".")[-1] == "LoggerAdapter"
 
@@ -268,7 +268,7 @@ def _extract_inline_bind_fields(
     bound_fields: list[LogField] = []
     is_bound = False
     cur = obj_node
-    for _ in range(32):
+    for _ in range(_MAX_BIND_CHAIN_DEPTH):
         if cur is None:
             break
         extracted = _extract_bind_call(cur, ctx, scope)
@@ -442,8 +442,7 @@ def _extract_extra_var_fields(
         if rhs.type == "dictionary":
             fields.extend(_extract_dict_fields(rhs, ctx, scope))
         elif (
-            rhs.type == "binary_operator"
-            and _collect_dict_merge_operands(rhs, ctx.src) is not None
+            rhs.type == "binary_operator" and _collect_dict_merge_operands(rhs, ctx.src) is not None
         ):
             _collect_dict_or_var_fields(rhs, node, ctx, scope, fields)
         elif rhs.type == "call":
@@ -584,10 +583,9 @@ def _handle_formatter_call(
     if _is_log_formatter_call(func_text, ctx):
         pos_args, kw_args = call_args(node)
         fmt_node = pos_args[0] if pos_args else kw_args.get("fmt")
-    elif (
-        resolve_imported_module(func_text, ctx.imap) == "logging.basicConfig"
-        and ctx.imap.has_package("logging")
-    ):
+    elif resolve_imported_module(
+        func_text, ctx.imap
+    ) == "logging.basicConfig" and ctx.imap.has_package("logging"):
         _, kw_args = call_args(node)
         fmt_node = kw_args.get("format")
     else:
@@ -666,14 +664,7 @@ def _handle_log_call(
             fields.append(LogField(name=kw_name, from_=lineage))
 
     if fields:
-        deduped: list[LogField] = []
-        idx_by_name: dict[str, int] = {}
-        for f in fields:
-            if f.name not in idx_by_name:
-                idx_by_name[f.name] = len(deduped)
-                deduped.append(f)
-            elif not deduped[idx_by_name[f.name]].from_ and f.from_:
-                deduped[idx_by_name[f.name]] = f
+        deduped = dedupe_log_fields(fields)
         func_name = enclosing_function(node, ctx.src)
         log_writes.append(
             LogWrite(file=ctx.rel_path, line=line, function=func_name, fields=deduped)

@@ -50,8 +50,9 @@ from codefacts.languages.python.outbound.url_resolver import resolve_url_candida
 from codefacts.languages.python.patterns import (
     HTTP_REQUEST_METHODS,
     direct_http_func_method,
+    extract_grpc_stub_service,
+    extract_http_client_base_node,
     extract_http_method_and_url,
-    has_grpc_context,
     is_framework_http_client,
     is_http_client_ctor,
     is_http_lib_module,
@@ -115,8 +116,7 @@ def _describe_unresolved_url(
     if url_node is None:
         base_msg = "Missing URL argument"
     elif (
-        url_node.type == "identifier"
-        and node_text(url_node, file_ctx.src) in site.scope.var_exprs
+        url_node.type == "identifier" and node_text(url_node, file_ctx.src) in site.scope.var_exprs
     ):
         base_msg = f"URL built from dynamic variable '{node_text(url_node, file_ctx.src)}'"
     else:
@@ -392,13 +392,7 @@ def _extract_inline_http_client_base(
         call_pos, call_kwargs = steps[0][2], steps[0][3]
     else:
         return None
-    base_node = call_kwargs.get("base_url")
-    if (
-        base_node is None
-        and call_pos
-        and callee_short in ("ClientSession", "HTTPConnectionPool", "HTTPSConnectionPool")
-    ):
-        base_node = call_pos[0]
+    base_node = extract_http_client_base_node(callee_short, call_pos, call_kwargs)
     if base_node is None:
         return ("", "")
     cands = resolve_url_candidates(
@@ -570,19 +564,15 @@ def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex
     return syms
 
 
-def _dispatch_chain_call(
-    node: Node,
+def _handle_grpc_chain_call(
+    root: Node,
+    root_text: str,
+    steps: list[CallStep],
     file_ctx: OutboundFileCtx,
     site: CallSite,
-) -> None:
-    root, steps = unwind_call_chain(node, file_ctx.src)
-    if not steps:
-        _handle_standalone_call(node, file_ctx, site)
-        return
-
-    root_text = node_text(root, file_ctx.src)
-    last_attr, _, last_pos, last_kw = steps[-1]
-
+) -> bool:
+    if len(steps) > 2 or (len(steps) == 2 and steps[1][0] not in ("with_call", "future")):
+        return False
     grpc_stub = site.bindings.grpc_stubs.get(root_text)
     grpc_method = steps[0][0]
     if grpc_stub is None and root_text.startswith("self.") and site.cls_name:
@@ -607,7 +597,7 @@ def _dispatch_chain_call(
                 stub_obj.split(".", 1)[1],
                 file_ctx.index.outbound.class_grpc_stubs_by_file,
             )
-    if grpc_stub is None and has_grpc_context(file_ctx.imap):
+    if grpc_stub is None:
         stub_call = root if root.type == "call" else None
         if (
             stub_call is None
@@ -622,8 +612,8 @@ def _dispatch_chain_call(
                 if attr_n is not None:
                     grpc_method = node_text(attr_n, file_ctx.src) or grpc_method
         if stub_call is not None:
-            stub_short = callee_text(stub_call, file_ctx.src).split(".")[-1]
-            if stub_short.endswith("Stub") and len(stub_short) > 4:
+            svc = extract_grpc_stub_service(callee_text(stub_call, file_ctx.src), file_ctx.imap)
+            if svc is not None:
                 stub_pos, _ = call_args(stub_call)
                 base_addr = ""
                 if stub_pos:
@@ -639,12 +629,29 @@ def _dispatch_chain_call(
                         base_addr = site.bindings.grpc_channels.get(
                             ch_var, ch_var if ch_var in file_ctx.config_names else ""
                         )
-                grpc_stub = (stub_short[:-4], base_addr)
-    if grpc_stub is not None and (
-        len(steps) == 1 or (len(steps) == 2 and steps[1][0] in ("with_call", "future"))
-    ):
-        svc, base_addr = grpc_stub
-        file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{grpc_method}")
+                grpc_stub = (svc, base_addr)
+    if grpc_stub is None:
+        return False
+    svc, base_addr = grpc_stub
+    file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{grpc_method}")
+    return True
+
+
+def _dispatch_chain_call(
+    node: Node,
+    file_ctx: OutboundFileCtx,
+    site: CallSite,
+) -> None:
+    root, steps = unwind_call_chain(node, file_ctx.src)
+    if not steps:
+        _handle_standalone_call(node, file_ctx, site)
+        return
+
+    root_text = node_text(root, file_ctx.src)
+    last_attr, _, last_pos, last_kw = steps[-1]
+
+    # Precedence: gRPC -> SDK -> class HTTP wrapper -> HTTP -> urllib -> messaging.
+    if _handle_grpc_chain_call(root, root_text, steps, file_ctx, site):
         return
 
     if try_sdk_var_call(root_text, steps, last_attr, file_ctx, site):

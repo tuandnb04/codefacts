@@ -203,8 +203,7 @@ def _map_django_field(
     )
     if field_name in model.m2m_targets or is_reverse:
         if is_reverse and (
-            lookup == "isnull"
-            or (rhs_node is not None and node_text(rhs_node, call.src) == "None")
+            lookup == "isnull" or (rhs_node is not None and node_text(rhs_node, call.src) == "None")
         ):
             target_model = call.index.resolve_django_relation_target(model, field_name)
             if target_model is not None and not target_model.abstract:
@@ -279,6 +278,82 @@ def _step_has_raw_sql(arg_nodes: list[Node], call: DbCallContext) -> bool:
     return False
 
 
+def _process_django_filter_step(
+    dj_model: DjangoModelInfo,
+    method_name: str,
+    pos_args: list[Node],
+    kw_args: dict[str, Node],
+    call: DbCallContext,
+    state: _DjangoChainState,
+) -> None:
+    is_exclude = method_name == "exclude"
+    for key, value_node in kw_args.items():
+        _map_django_field(dj_model, key, value_node, call, state, negated=is_exclude)
+    for pos_arg in pos_args:
+        for q_node, q_negated in iter_q_calls(pos_arg, call.src):
+            q_pos, q_kwargs = call_args(q_node)
+            for q_arg in q_pos:
+                if q_arg.type != "tuple" or len(q_arg.named_children) != 2:
+                    continue
+                k_node, v_node = q_arg.named_children
+                if k_node.type == "string":
+                    tuple_key = eval_string_expr(k_node, call.src, call.consts)
+                    if tuple_key:
+                        _map_django_field(
+                            dj_model,
+                            tuple_key,
+                            v_node,
+                            call,
+                            state,
+                            negated=is_exclude ^ q_negated,
+                        )
+            for key, value_node in q_kwargs.items():
+                _map_django_field(
+                    dj_model,
+                    key,
+                    value_node,
+                    call,
+                    state,
+                    negated=is_exclude ^ q_negated,
+                )
+
+
+def _emit_django_extra_accesses(
+    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    call: DbCallContext,
+) -> None:
+    merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
+    for extra_table, extra_fc, extra_jc, extra_conds in extra_accesses:
+        resolved_table = call.ctx.resolve_table(extra_table)
+        if resolved_table:
+            fc_acc, jc_acc, cond_acc = merged_extra.setdefault(resolved_table, ([], [], []))
+            fc_acc.extend(extra_fc)
+            jc_acc.extend(extra_jc)
+            cond_acc.extend(extra_conds)
+    for resolved_table, (fc_acc, jc_acc, cond_acc) in merged_extra.items():
+        call.add_access(
+            "read",
+            resolved_table,
+            filter_columns=fc_acc,
+            join_columns=jc_acc,
+            conditions=cond_acc,
+        )
+
+
+_DJANGO_FILTER_METHODS = frozenset(
+    {
+        "filter",
+        "exclude",
+        "get",
+        "aget",
+        "get_or_create",
+        "update_or_create",
+        "aget_or_create",
+        "aupdate_or_create",
+    }
+)
+
+
 def extract_django_chain(
     dj_model: DjangoModelInfo,
     steps: list[CallStep],
@@ -309,56 +384,10 @@ def extract_django_chain(
             has_extra = True
         if not has_raw_sql and _step_has_raw_sql(list(pos_args) + list(kw_args.values()), call):
             has_raw_sql = True
-        if method_name in (
-            "filter",
-            "exclude",
-            "get",
-            "aget",
-            "get_or_create",
-            "update_or_create",
-            "aget_or_create",
-            "aupdate_or_create",
-        ):
-            is_exclude = method_name == "exclude"
-            for key, value_node in kw_args.items():
-                _map_django_field(
-                    dj_model,
-                    key,
-                    value_node,
-                    call,
-                    state,
-                    negated=is_exclude,
-                )
-            for pos_arg in pos_args:
-                for q_node, q_negated in iter_q_calls(pos_arg, call.src):
-                    q_pos, q_kwargs = call_args(q_node)
-                    for q_arg in q_pos:
-                        if q_arg.type == "tuple" and len(q_arg.named_children) == 2:
-                            k_node, v_node = q_arg.named_children
-                            if k_node.type == "string":
-                                tuple_key = eval_string_expr(k_node, call.src, call.consts)
-                                if tuple_key:
-                                    _map_django_field(
-                                        dj_model,
-                                        tuple_key,
-                                        v_node,
-                                        call,
-                                        state,
-                                        negated=is_exclude ^ q_negated,
-                                    )
-                    for key, value_node in q_kwargs.items():
-                        _map_django_field(
-                            dj_model,
-                            key,
-                            value_node,
-                            call,
-                            state,
-                            negated=is_exclude ^ q_negated,
-                        )
+        if method_name in _DJANGO_FILTER_METHODS:
+            _process_django_filter_step(dj_model, method_name, pos_args, kw_args, call, state)
         elif method_name in ("select_related", "prefetch_related"):
-            for lookup_path in extract_lookup_strings(
-                pos_args, call.src, call.scope, call.consts
-            ):
+            for lookup_path in extract_lookup_strings(pos_args, call.src, call.scope, call.consts):
                 for rel_model in resolve_relation_path_models(dj_model, lookup_path, call.index):
                     state.extra_accesses.append((rel_model.table, [], [], []))
         elif method_name in ("values", "values_list", "annotate"):
@@ -392,22 +421,7 @@ def extract_django_chain(
             conditions=state.conditions,
         )
 
-    merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
-    for extra_table, extra_fc, extra_jc, extra_conds in state.extra_accesses:
-        resolved_table = call.ctx.resolve_table(extra_table)
-        if resolved_table:
-            fc_acc, jc_acc, cond_acc = merged_extra.setdefault(resolved_table, ([], [], []))
-            fc_acc.extend(extra_fc)
-            jc_acc.extend(extra_jc)
-            cond_acc.extend(extra_conds)
-    for resolved_table, (fc_acc, jc_acc, cond_acc) in merged_extra.items():
-        call.add_access(
-            "read",
-            resolved_table,
-            filter_columns=fc_acc,
-            join_columns=jc_acc,
-            conditions=cond_acc,
-        )
+    _emit_django_extra_accesses(state.extra_accesses, call)
     if has_extra:
         call.add_unresolved(
             "Django QuerySet .extra(...) SQL fragment could not be statically resolved"

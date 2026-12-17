@@ -117,11 +117,7 @@ def _build_forwarded_wrapper_spec(
         call_pos_args[callee_spec.url_param_idx]
         if callee_spec.url_param_idx < len(call_pos_args)
         else (
-            (
-                call_kwargs.get(callee_spec.url_param_name)
-                if callee_spec.url_param_name
-                else None
-            )
+            (call_kwargs.get(callee_spec.url_param_name) if callee_spec.url_param_name else None)
             or call_kwargs.get("url")
         )
     )
@@ -278,12 +274,10 @@ def _index_http_wrappers[K](
             break
 
 
-def index_http_wrappers(
+def _collect_class_wrapper_entries(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
-    trees: dict[str, tuple[bytes, Tree]],
     index: RepoIndex,
-) -> None:
-    """Index class-level and module-level HTTP wrapper functions via transitive closure."""
+) -> list[_WrapperEntry[tuple[str, str, str]]]:
     class_entries: list[_WrapperEntry[tuple[str, str, str]]] = []
     for rel_path, cls_node, src, _bases in raw_classes:
         imap = index.imports_by_file.get(rel_path) or ImportMap()
@@ -315,29 +309,13 @@ def index_http_wrappers(
                     class_name=class_name,
                 )
             )
+    return class_entries
 
-    def _resolve_self_callee(
-        rel_path: str, _imap: ImportMap, class_name: str, src: bytes, call_node: Node
-    ) -> HttpWrapperSpec | None:
-        callee_node = call_node.child_by_field_name("function")
-        if (
-            callee_node is None
-            or callee_node.type != "attribute"
-            or field_text(callee_node, "object", src) != "self"
-        ):
-            return None
-        callee_name = field_text(callee_node, "attribute", src)
-        return index.resolve_class_member(
-            rel_path, class_name, callee_name, index.outbound.class_http_wrappers_by_file
-        )
 
-    _index_http_wrappers(
-        class_entries,
-        index.outbound.class_http_wrappers_by_file,
-        index,
-        resolve_callee=_resolve_self_callee,
-    )
-
+def _collect_module_wrapper_entries(
+    trees: dict[str, tuple[bytes, Tree]],
+    index: RepoIndex,
+) -> list[_WrapperEntry[tuple[str, str]]]:
     mod_entries: list[_WrapperEntry[tuple[str, str]]] = []
     for rel_path, (src, tree) in trees.items():
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
@@ -362,6 +340,93 @@ def index_http_wrappers(
                     scan_direct=scan_direct,
                 )
             )
+    return mod_entries
+
+
+def _record_called_http_wrappers(
+    trees: dict[str, tuple[bytes, Tree]],
+    index: RepoIndex,
+) -> None:
+    # Track wrappers with in-repo callers so their forwarded URL param does not emit
+    # redundant unresolved entries inside the wrapper body itself.
+    cls_wrapper_methods = {m for (_, _, m) in index.outbound.class_http_wrappers_by_file}
+    if not index.outbound.http_wrappers_by_file and not cls_wrapper_methods:
+        return
+    for rel_path, (src, tree) in trees.items():
+        imap = index.imports_by_file.get(rel_path) or ImportMap()
+        scopes: ScopeCache | None = None
+        for node in walk(tree.root_node):
+            if not is_outermost_chain_call(node):
+                continue
+            root, steps = unwind_call_chain(node, src)
+            if not steps:
+                if index.outbound.http_wrappers_by_file:
+                    fn_ref = callee_text(node, src)
+                    hit = index.resolve_from_map(
+                        rel_path, fn_ref, index.outbound.http_wrappers_by_file, imap
+                    )
+                    if hit is not None:
+                        caller_fn = enclosing_function(node, src).split(".")[-1]
+                        if hit[0] != (rel_path, caller_fn):
+                            index.outbound.called_http_wrappers.add(hit[0])
+                continue
+            if steps[0][0] not in cls_wrapper_methods:
+                continue
+            if scopes is None:
+                scopes = ScopeCache(tree, src, {})
+            cls_name = enclosing_class_name(node, src)
+            caller_fn = enclosing_function(node, src).split(".")[-1]
+            cls_key = resolve_receiver_class(
+                root,
+                node_text(root, src),
+                rel_path,
+                cls_name,
+                scopes.get(node),
+                imap,
+                index,
+                src,
+            )
+            if cls_key is None:
+                continue
+            for base_rel, base_cls in index.iter_class_mro(cls_key[0], cls_key[1]):
+                w_key = (base_rel, base_cls, steps[0][0])
+                if w_key in index.outbound.class_http_wrappers_by_file:
+                    if w_key != (rel_path, cls_name, caller_fn):
+                        index.outbound.called_class_http_wrappers.add(w_key)
+                    break
+
+
+def index_http_wrappers(
+    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    trees: dict[str, tuple[bytes, Tree]],
+    index: RepoIndex,
+) -> None:
+    """Index class-level and module-level HTTP wrapper functions via transitive closure."""
+    class_entries = _collect_class_wrapper_entries(raw_classes, index)
+
+    def _resolve_self_callee(
+        rel_path: str, _imap: ImportMap, class_name: str, src: bytes, call_node: Node
+    ) -> HttpWrapperSpec | None:
+        callee_node = call_node.child_by_field_name("function")
+        if (
+            callee_node is None
+            or callee_node.type != "attribute"
+            or field_text(callee_node, "object", src) != "self"
+        ):
+            return None
+        callee_name = field_text(callee_node, "attribute", src)
+        return index.resolve_class_member(
+            rel_path, class_name, callee_name, index.outbound.class_http_wrappers_by_file
+        )
+
+    _index_http_wrappers(
+        class_entries,
+        index.outbound.class_http_wrappers_by_file,
+        index,
+        resolve_callee=_resolve_self_callee,
+    )
+
+    mod_entries = _collect_module_wrapper_entries(trees, index)
 
     def _resolve_mod_callee(
         rel_path: str, imap: ImportMap, _class_name: str, src: bytes, call_node: Node
@@ -379,47 +444,4 @@ def index_http_wrappers(
         resolve_callee=_resolve_mod_callee,
     )
 
-    cls_wrapper_methods = {m for (_, _, m) in index.outbound.class_http_wrappers_by_file}
-    if index.outbound.http_wrappers_by_file or cls_wrapper_methods:
-        for rel_path, (src, tree) in trees.items():
-            imap = index.imports_by_file.get(rel_path) or ImportMap()
-            scopes: ScopeCache | None = None
-            for node in walk(tree.root_node):
-                if not is_outermost_chain_call(node):
-                    continue
-                root, steps = unwind_call_chain(node, src)
-                if not steps:
-                    if index.outbound.http_wrappers_by_file:
-                        fn_ref = callee_text(node, src)
-                        hit = index.resolve_from_map(
-                            rel_path, fn_ref, index.outbound.http_wrappers_by_file, imap
-                        )
-                        if hit is not None:
-                            caller_fn = enclosing_function(node, src).split(".")[-1]
-                            if hit[0] != (rel_path, caller_fn):
-                                index.outbound.called_http_wrappers.add(hit[0])
-                    continue
-                if steps[0][0] not in cls_wrapper_methods:
-                    continue
-                if scopes is None:
-                    scopes = ScopeCache(tree, src, {})
-                cls_name = enclosing_class_name(node, src)
-                caller_fn = enclosing_function(node, src).split(".")[-1]
-                cls_key = resolve_receiver_class(
-                    root,
-                    node_text(root, src),
-                    rel_path,
-                    cls_name,
-                    scopes.get(node),
-                    imap,
-                    index,
-                    src,
-                )
-                if cls_key is None:
-                    continue
-                for base_rel, base_cls in index.iter_class_mro(cls_key[0], cls_key[1]):
-                    w_key = (base_rel, base_cls, steps[0][0])
-                    if w_key in index.outbound.class_http_wrappers_by_file:
-                        if w_key != (rel_path, cls_name, caller_fn):
-                            index.outbound.called_class_http_wrappers.add(w_key)
-                        break
+    _record_called_http_wrappers(trees, index)

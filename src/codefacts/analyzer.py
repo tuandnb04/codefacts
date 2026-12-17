@@ -2,7 +2,7 @@
 
 import hashlib
 import importlib.metadata
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -109,6 +109,46 @@ class AnalyzerContext:
         self._wl_by_norm = by_norm
         self._wl_by_norm_lower = by_norm_lower
 
+    def _match_whitelist_pass(
+        self,
+        raw_table: str,
+        raw_bare: str,
+        exact: Collection[str],
+        by_bare: Mapping[str, list[str]],
+        by_norm: Mapping[str, list[str]],
+        *,
+        strict_whitelist: bool,
+        case_insensitive: bool = False,
+    ) -> tuple[bool, str | None]:
+        if isinstance(exact, dict):
+            if raw_table in exact:
+                return True, exact[raw_table]
+        elif raw_table in exact:
+            return True, raw_table
+
+        matches = by_bare.get(raw_bare, [])
+        if len(matches) == 1:
+            return True, matches[0]
+        if len(matches) > 1:
+            raw_schema = raw_table.split(".", maxsplit=1)[0] if "." in raw_table else ""
+            if raw_schema:
+                for m in matches:
+                    cand = m.lower() if case_insensitive else m
+                    if cand.startswith(raw_schema + "."):
+                        return True, m
+            public_key = f"public.{raw_bare}"
+            if isinstance(exact, dict):
+                if public_key in exact:
+                    return True, exact[public_key]
+            elif public_key in exact:
+                return True, public_key
+            return True, None if strict_whitelist else raw_table
+
+        norm_matches = by_norm.get(raw_bare.replace("_", ""), [])
+        if len(norm_matches) == 1:
+            return True, norm_matches[0]
+        return False, None
+
     def resolve_table(self, raw_table: str, *, strict_whitelist: bool = True) -> str | None:
         """Resolve a table name against the --tables whitelist when provided.
 
@@ -118,45 +158,28 @@ class AnalyzerContext:
         if not self.tables:
             return raw_table
         self._ensure_table_cache()
-        if raw_table in self._wl_exact:
-            return raw_table
         raw_bare = raw_table.rsplit(".", maxsplit=1)[-1]
-        matches = self._wl_by_bare.get(raw_bare, [])
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raw_schema = raw_table.split(".", maxsplit=1)[0] if "." in raw_table else ""
-            if raw_schema:
-                for m in matches:
-                    if m.startswith(raw_schema + "."):
-                        return m
-            public_match = f"public.{raw_bare}"
-            if public_match in self._wl_exact:
-                return public_match
-            return None if strict_whitelist else raw_table
-        raw_norm = raw_bare.replace("_", "")
-        norm_matches = self._wl_by_norm.get(raw_norm, [])
-        if len(norm_matches) == 1:
-            return norm_matches[0]
-        raw_low = raw_table.lower()
-        if raw_low in self._wl_exact_lower:
-            return self._wl_exact_lower[raw_low]
-        bare_low = raw_bare.lower()
-        low_matches = self._wl_by_bare_lower.get(bare_low, [])
-        if len(low_matches) == 1:
-            return low_matches[0]
-        if len(low_matches) > 1:
-            raw_schema_low = raw_table.split(".", maxsplit=1)[0].lower() if "." in raw_table else ""
-            if raw_schema_low:
-                for m in low_matches:
-                    if m.lower().startswith(raw_schema_low + "."):
-                        return m
-            if f"public.{bare_low}" in self._wl_exact_lower:
-                return self._wl_exact_lower[f"public.{bare_low}"]
-            return None if strict_whitelist else raw_table
-        norm_low_matches = self._wl_by_norm_lower.get(raw_norm.lower(), [])
-        if len(norm_low_matches) == 1:
-            return norm_low_matches[0]
+        done, resolved = self._match_whitelist_pass(
+            raw_table,
+            raw_bare,
+            self._wl_exact,
+            self._wl_by_bare,
+            self._wl_by_norm,
+            strict_whitelist=strict_whitelist,
+        )
+        if done:
+            return resolved
+        done, resolved = self._match_whitelist_pass(
+            raw_table.lower(),
+            raw_bare.lower(),
+            self._wl_exact_lower,
+            self._wl_by_bare_lower,
+            self._wl_by_norm_lower,
+            strict_whitelist=strict_whitelist,
+            case_insensitive=True,
+        )
+        if done:
+            return resolved
         return None if strict_whitelist else raw_table
 
     def register_table_schema(

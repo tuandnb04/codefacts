@@ -40,6 +40,7 @@ from codefacts.languages.python.patterns import (
 )
 from codefacts.schema import ConfigRead, UnresolvedItem
 
+_MAX_ASSIGN_WALK_DEPTH = 10
 _SCALAR_CONFIG_COERCIONS = frozenset(
     {"Path", "Decimal", "UUID", "URL", "Secret", "CommaSeparatedStrings", "PositiveInt"}
 )
@@ -48,7 +49,7 @@ _SCALAR_CONFIG_COERCIONS = frozenset(
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
     cur = node
-    for _ in range(10):
+    for _ in range(_MAX_ASSIGN_WALK_DEPTH):
         parent = cur.parent
         if parent is None:
             break
@@ -77,9 +78,8 @@ def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = No
             if key_text:
                 return key_text
         if parent.type == "argument_list":
-            arg_calls = sum(
-                1 for ch in parent.named_children if ch.type in ("call", "subscript")
-            )
+            # Stop when a call passes multiple env lookups or constructs a non-coercion class.
+            arg_calls = sum(1 for ch in parent.named_children if ch.type in ("call", "subscript"))
             if arg_calls >= 2:
                 break
             gp = parent.parent
@@ -283,9 +283,7 @@ def _parse_pydantic_field(
         right, var_name, src, consts
     )
     if not has_alias and ann_field is not None:
-        ann_vars, _, _, ann_has_alias = _extract_field_call_meta(
-            ann_field, var_name, src, consts
-        )
+        ann_vars, _, _, ann_has_alias = _extract_field_call_meta(ann_field, var_name, src, consts)
         if ann_has_alias:
             var_names = ann_vars
 
@@ -319,9 +317,7 @@ class _ConfigCtx:
     def consts_for(self, node: Node) -> Mapping[str, str]:
         scope = self.scopes.get(node)
         local_strs = {
-            k: v
-            for k, v in scope.var_strings.items()
-            if len(scope.var_exprs.get(k, ())) <= 1
+            k: v for k, v in scope.var_strings.items() if len(scope.var_exprs.get(k, ())) <= 1
         }
         return ChainMap(local_strs, *self.consts.maps) if local_strs else self.consts
 
@@ -436,9 +432,7 @@ def _handle_subscript(node: Node, line: int, state: _ConfigCtx) -> None:
     subscript_node = node.child_by_field_name("subscript")
     var = eval_string_expr(subscript_node, state.src, consts)
     if var:
-        _record(
-            state, line, _assigned_name(node, state.src, consts) or var, var, required=True
-        )
+        _record(state, line, _assigned_name(node, state.src, consts) or var, var, required=True)
     else:
         _record_unresolved_config(state, node, line, subscript_node)
 
@@ -453,10 +447,9 @@ def _handle_comparison(node: Node, line: int, state: _ConfigCtx) -> None:
         return
     consts = state.consts_for(node)
     var = eval_string_expr(lhs, state.src, consts)
+    # Skip bare `if "VAR" in os.environ:` guards when the body immediately reads the same key.
     if var and not _if_body_reads_var(node, var, state.src, state.imap, consts):
-        _record(
-            state, line, _assigned_name(node, state.src, consts) or var, var, required=False
-        )
+        _record(state, line, _assigned_name(node, state.src, consts) or var, var, required=False)
 
 
 def _handle_env_wrapper_call(
@@ -530,10 +523,7 @@ def _handle_environs_attr_call(
         return True
     if attr_text in DJANGO_ENVIRON_URL_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
-        var = (
-            eval_string_expr(var_node, state.src, consts)
-            or DJANGO_ENVIRON_URL_METHODS[attr_text]
-        )
+        var = eval_string_expr(var_node, state.src, consts) or DJANGO_ENVIRON_URL_METHODS[attr_text]
         _record_env(
             state, node, line, var, kw_args.get("default"), default_required=True, consts=consts
         )

@@ -18,6 +18,8 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.sql_extract import extract_sql_facts
 
+_MAX_SQL_RESOLVE_DEPTH = 4
+
 
 def describe_unresolved_sql(expr_node: Node, call: DbCallContext, *, label: str = "SQL") -> str:
     return describe_dynamic_expr(
@@ -95,7 +97,7 @@ def _substitute_sql_format(
 
 def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str | None:
     """Resolve a SQL string expression across constants, locals, f-strings, and sql_builders."""
-    if depth > 4:
+    if depth > _MAX_SQL_RESOLVE_DEPTH:
         return None
     cur = unwrap_parens(node)
     if cur is None:

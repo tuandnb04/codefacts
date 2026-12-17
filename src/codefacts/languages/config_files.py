@@ -97,12 +97,8 @@ class ConfigFileAnalyzer:
         def _add_pattern(raw: str | None) -> None:
             pat = raw.strip() if raw else ""
             if pat:
-                line_no = self._find_line(
-                    lines, pat, unescape_xml=True, used_lines=used_lines
-                )
-                facts.log_formats.append(
-                    LogFormat(file=rel_path, line=line_no, format=pat)
-                )
+                line_no = self._find_line(lines, pat, unescape_xml=True, used_lines=used_lines)
+                facts.log_formats.append(LogFormat(file=rel_path, line=line_no, format=pat))
 
         has_json_layout = False
         for elem in root.iter():
@@ -138,8 +134,10 @@ class ConfigFileAnalyzer:
             if skip_hash_comments and line.lstrip().startswith("#"):
                 continue
             haystack = html.unescape(line) if unescape_xml else line
-            if needle in line or needle in haystack or (
-                first_line and (first_line in line or first_line in haystack)
+            if (
+                needle in line
+                or needle in haystack
+                or (first_line and (first_line in line or first_line in haystack))
             ):
                 if first_match is None:
                     first_match = idx

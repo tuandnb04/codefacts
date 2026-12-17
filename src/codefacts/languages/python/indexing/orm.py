@@ -211,13 +211,10 @@ def _parse_django_fields(
         pos, kw = call_args(right)
 
         fn_target = right.child_by_field_name("function")
-        is_from_queryset = (
-            short_fn == "from_queryset"
-            or (
-                fn_target is not None
-                and fn_target.type == "call"
-                and callee_text(fn_target, src).split(".")[-1] == "from_queryset"
-            )
+        is_from_queryset = short_fn == "from_queryset" or (
+            fn_target is not None
+            and fn_target.type == "call"
+            and callee_text(fn_target, src).split(".")[-1] == "from_queryset"
         )
         if (
             fname == "objects"
@@ -488,6 +485,17 @@ def _extract_sa_foreign_keys(col_pos_args: list[Node], src: bytes) -> list[str]:
     return fk_tables
 
 
+def _parse_sa_column_call(right: Node, field_name: str, src: bytes) -> tuple[bool, str, list[str]]:
+    col_pos_args, col_kw_args = call_args(right)
+    col_name = (
+        quoted_text(col_pos_args[0], src)
+        if (col_pos_args and col_pos_args[0].type == "string" and not is_fstring(col_pos_args[0]))
+        else field_name
+    )
+    is_pk = "primary_key" in col_kw_args and node_text(col_kw_args["primary_key"], src) == "True"
+    return is_pk, col_name, _extract_sa_foreign_keys(col_pos_args, src)
+
+
 def _parse_sa_model_body(
     body: Node, src: bytes
 ) -> tuple[str, str, str, dict[str, str], dict[str, str], bool]:
@@ -507,22 +515,10 @@ def _parse_sa_model_body(
         elif right.type == "call":
             fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
-                col_pos_args, col_kw_args = call_args(right)
-                col_name = (
-                    quoted_text(col_pos_args[0], src)
-                    if (
-                        col_pos_args
-                        and col_pos_args[0].type == "string"
-                        and not is_fstring(col_pos_args[0])
-                    )
-                    else field_name
-                )
-                if (
-                    "primary_key" in col_kw_args
-                    and node_text(col_kw_args["primary_key"], src) == "True"
-                ):
+                is_pk, col_name, fk_tables = _parse_sa_column_call(right, field_name, src)
+                if is_pk:
                     pk_col = col_name
-                for fk_tbl in _extract_sa_foreign_keys(col_pos_args, src):
+                for fk_tbl in fk_tables:
                     fk_cols[fk_tbl] = col_name
             elif fn_short == "relationship":
                 rel_pos_args, _ = call_args(right)
@@ -613,9 +609,7 @@ def _index_querysets_and_bindings(
             or "QuerySet[" in super_txt
             or "Manager[" in super_txt
         ):
-            target_model_name = extract_generic_type_arg(
-                super_node, ("QuerySet", "Manager"), src
-            )
+            target_model_name = extract_generic_type_arg(super_node, ("QuerySet", "Manager"), src)
             if target_model_name:
                 model_info = index.resolve_django_model(target_model_name, rel_path, qs_imap)
                 if model_info is not None:

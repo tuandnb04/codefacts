@@ -1,3 +1,5 @@
+"""Shared call-site context and literal formatting helpers for Python DB extractors."""
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 

@@ -49,14 +49,14 @@ from logs.models import Order
 
 logger = logging.getLogger(__name__)
 
-class TruncationError(Exception):
+class PayloadTooLargeError(Exception):
     def __init__(self, limit: int) -> None:
         self.extra = {"bytes_limit": limit}
 
 def handle(order: Order) -> None:
     try:
         pass
-    except TruncationError as err:
+    except PayloadTooLargeError as err:
         logger.warning("dropped", extra=err.extra)
     logger.info(json.dumps({"event": "paid", "order_status": order.status}))
 """,
@@ -375,8 +375,8 @@ def test_django_backing_field_lineage(extract: ExtractFn) -> None:
             "app/models.py": """from django.db import models
 
 class Order(models.Model):
-    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
-    total = models.Field(net_amount_field="total_net_amount")
+    subtotal_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    total = models.Field(amount_field="subtotal_amount")
 """,
             "app/views.py": """import logging
 from app.models import Order
@@ -384,12 +384,12 @@ from app.models import Order
 logger = logging.getLogger(__name__)
 
 def run(order: Order) -> None:
-    logger.info("total", extra={"amt": order.total_net_amount})
+    logger.info("total", extra={"amt": order.subtotal_amount})
 """,
         }
     )
     assert data["log_writes"][0]["fields"] == [
-        {"name": "amt", "from": "public.app_order.total_net_amount"}
+        {"name": "amt", "from": "public.app_order.subtotal_amount"}
     ]
 
 
@@ -427,19 +427,35 @@ def run(order_id: int) -> None:
     assert data["log_writes"][0]["fields"] == [{"name": "order_id", "from": ""}]
 
 
-def test_multidoc_yaml_xml_doctype_and_dedup_log_fields(extract: ExtractFn) -> None:
+def test_multidoc_yaml_log_format(extract: ExtractFn) -> None:
     data = extract(
         {
-            "app/models.py": _ORDER_MODEL,
             "application.yml": (
                 "server:\n  port: 8080\n---\n"
                 "logging:\n  formatters:\n    simple:\n"
                 "      format: '%(levelname)s %(message)s'\n"
             ),
+        }
+    )
+    assert "%(levelname)s %(message)s" in {f["format"] for f in data["log_formats"]}
+
+
+def test_xml_doctype_sanitized(extract: ExtractFn) -> None:
+    data = extract(
+        {
             "logback.xml": (
                 '<!DOCTYPE configuration [ <!ENTITY x "y"> ]>\n'
                 "<configuration><encoder><pattern>%d %msg%n</pattern></encoder></configuration>\n"
             ),
+        }
+    )
+    assert "%d %msg%n" in {f["format"] for f in data["log_formats"]}
+
+
+def test_structlog_bind_and_call_dedup_prefers_lineage(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": _ORDER_MODEL,
             "svc.py": """import structlog as sl
 from app.models import Order
 
@@ -451,9 +467,6 @@ def f(order: Order) -> None:
 """,
         }
     )
-    fmts = {f["format"] for f in data["log_formats"]}
-    assert "%(levelname)s %(message)s" in fmts
-    assert "%d %msg%n" in fmts
     assert len(data["log_writes"]) == 1
     assert data["log_writes"][0]["fields"] == [
         {"name": "order_id", "from": "public.app_order.status"}
@@ -485,7 +498,7 @@ def handle(order: Order) -> None:
     assert by_line[10] == [{"name": "tenant", "from": "public.app_order.status"}]
 
 
-def test_dict_call_extra_xml_entity_line_and_spring_yaml_pattern(extract: ExtractFn) -> None:
+def test_dict_call_extra_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": _ORDER_MODEL,
@@ -497,6 +510,18 @@ logger = logging.getLogger(__name__)
 def handle(order: Order) -> None:
     logger.info("hi", extra=dict(order_status=order.status, tag="v1"))
 """,
+        }
+    )
+    assert data["log_writes"][0]["fields"] == [
+        {"name": "order_status", "from": "public.app_order.status"},
+        {"name": "tag", "from": ""},
+    ]
+    assert data["unresolved"] == []
+
+
+def test_xml_entity_line_number_and_spring_yaml_pattern(extract: ExtractFn) -> None:
+    data = extract(
+        {
             "logback.xml": (
                 "<configuration>\n"
                 '  <appender name="A">\n'
@@ -507,11 +532,6 @@ def handle(order: Order) -> None:
             "application.yml": "logging:\n  pattern:\n    console: '%d{ISO8601} %msg%n'\n",
         }
     )
-    assert data["log_writes"][0]["fields"] == [
-        {"name": "order_status", "from": "public.app_order.status"},
-        {"name": "tag", "from": ""},
-    ]
-    assert data["unresolved"] == []
     fmts = {(f["file"], f["line"], f["format"]) for f in data["log_formats"]}
     assert ("logback.xml", 3, "<%d> %msg%n") in fmts
     assert ("application.yml", 3, "%d{ISO8601} %msg%n") in fmts
@@ -521,7 +541,7 @@ def test_dict_merge_pipe_in_log_extra(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": _ORDER_MODEL,
-            "l.py": """import logging
+            "service.py": """import logging
 from app.models import Order
 
 logger = logging.getLogger(__name__)
@@ -548,7 +568,7 @@ def f(order: Order) -> None:
 def test_loguru_bind_opt_chain(extract: ExtractFn) -> None:
     data = extract(
         {
-            "l.py": """from loguru import logger
+            "service.py": """from loguru import logger
 
 def f() -> None:
     logger.bind(user_id=1).opt(exception=True).info("err", extra_k=2)

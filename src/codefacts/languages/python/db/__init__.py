@@ -110,9 +110,7 @@ def _extract_prefetch_related_objects(node: Node, call: DbCallContext) -> None:
     base_model = resolve_expr_model(obj_node, call, allow_guess=False)
     if base_model is None:
         return
-    for lookup_path in extract_lookup_strings(
-        pos_args[1:], call.src, call.scope, call.consts
-    ):
+    for lookup_path in extract_lookup_strings(pos_args[1:], call.src, call.scope, call.consts):
         for rel_model in resolve_relation_path_models(base_model, lookup_path, call.index):
             call.emit_table(rel_model.table, "read", emit_unresolved=False)
 
