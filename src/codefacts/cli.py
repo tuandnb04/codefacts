@@ -27,7 +27,8 @@ _SCORE_KINDS = (
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "version":
-        return _cmd_version()
+        print(get_analyzer_version())
+        return 0
     if args.command == "extract":
         return _cmd_extract(args)
     if args.command == "score":
@@ -52,11 +53,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("facts", type=Path, help="Generated facts.json")
     p_score.add_argument("--truth", type=Path, required=True, help="Ground-truth JSON")
     return parser
-
-
-def _cmd_version() -> int:
-    print(get_analyzer_version())
-    return 0
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:

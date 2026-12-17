@@ -283,7 +283,7 @@ def test_xml_log_formats(
         assert sub in text
 
 
-def test_nested_function_extra_subscript_does_not_leak(extract: ExtractFn) -> None:
+def test_nested_extra_subscript_isolated(extract: ExtractFn) -> None:
     data = extract(
         {
             "svc.py": """import logging

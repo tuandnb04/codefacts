@@ -28,7 +28,6 @@ def describe_unresolved_sql(expr_node: Node, call: DbCallContext, *, label: str 
 
 def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str | None:
     """Resolve a SQL string expression across constants, locals, f-strings, and sql_builders."""
-    # Cap recursion depth to avoid cycles in self-referential local assignments.
     if depth > 4:
         return None
     lookup = ChainMap(call.scope.var_strings, dict(call.consts))

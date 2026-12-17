@@ -96,7 +96,7 @@ def _build_forwarded_wrapper_spec(
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _WrapperEntry[K]:
     key: K
     params: list[str]

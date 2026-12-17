@@ -37,7 +37,7 @@ class SqlAlchemyModelInfo:
     fk_columns: dict[str, str] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HttpWrapperSpec:
     method: str = ""
     method_param_idx: int | None = None
@@ -45,7 +45,7 @@ class HttpWrapperSpec:
     base_config: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EnvWrapperSpec:
     var_param_idx: int
     var_param_name: str
@@ -56,20 +56,20 @@ class EnvWrapperSpec:
     required_when_omitted: bool = True
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SdkFactorySpec:
     sdk_name: str
     service_hint: str = ""
     service_param_idx: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DispatchWrapperSpec:
     obj_param_idx: int
     method_param_idx: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogFieldTemplate:
     name: str
     obj_hint: str
@@ -84,7 +84,6 @@ def is_django_manager_attr(model: DjangoModelInfo | None, attr: str) -> bool:
 
 
 def _snake_to_model(var_name: str, models: Mapping[str, object]) -> str | None:
-    """Map a snake_case variable name to a matching ORM model name if present."""
     parts = var_name.strip("_").split("_")
     cand = "".join(p.capitalize() for p in parts if p)
     if cand in models:
@@ -163,6 +162,12 @@ class OutboundIndex:
         default_factory=dict
     )
     class_http_clients_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    class_sdk_clients_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    class_grpc_stubs_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
         default_factory=dict
     )
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
@@ -418,7 +423,6 @@ class RepoIndex:
         result: list[tuple[str, str]] = []
         queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
-        # Cap BFS traversal to guard against pathological or cyclic inheritance graphs.
         while queue and len(seen) < 24:
             cur = queue.popleft()
             if cur in seen:

@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Self, cast
 
 
-@dataclass
+@dataclass(slots=True)
 class DbAccess:
     file: str
     line: int
@@ -37,7 +37,7 @@ class DbAccess:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogField:
     name: str
     # 'from' is a Python keyword; serialized as "from"
@@ -54,7 +54,7 @@ class LogField:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class LogWrite:
     file: str
     line: int
@@ -82,7 +82,7 @@ class LogWrite:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogFormat:
     file: str
     line: int
@@ -97,7 +97,7 @@ class LogFormat:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ConfigRead:
     file: str
     line: int
@@ -120,7 +120,7 @@ class ConfigRead:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OutboundCall:
     file: str
     line: int
@@ -145,7 +145,7 @@ class OutboundCall:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnresolvedItem:
     file: str
     line: int
@@ -162,7 +162,7 @@ class UnresolvedItem:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class CodeFactsReport:
     analyzer_version: str
     complete: bool = True
@@ -223,16 +223,12 @@ class CodeFactsReport:
 def _dedup_sort(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     unique: dict[str, dict[str, Any]] = {}
     for item in items:
-        unique.setdefault(_canonical_json(item), item)
+        unique.setdefault(json.dumps(item, sort_keys=True, ensure_ascii=False), item)
     ordered = sorted(
         unique.items(),
         key=lambda kv: (str(kv[1].get("file", "")), int(kv[1].get("line", 0)), kv[0]),
     )
     return [item for _, item in ordered]
-
-
-def _canonical_json(item: dict[str, Any]) -> str:
-    return json.dumps(item, sort_keys=True, ensure_ascii=False)
 
 
 def _validate_files(raw: object) -> dict[str, str]:

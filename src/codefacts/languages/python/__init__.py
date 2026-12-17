@@ -57,7 +57,7 @@ class PythonAnalyzer:
         scopes = ScopeCache(tree, src, consts)
         local_config_names: set[str] = set()
 
-        config_reads = extract_config_reads(
+        config_reads, cfg_unres = extract_config_reads(
             rel_path, tree, src, imap, self._index, local_config_names
         )
         db_accesses, db_unres = extract_db_accesses(
@@ -76,5 +76,5 @@ class PythonAnalyzer:
             log_formats=log_formats,
             config_reads=config_reads,
             outbound_calls=outbound_calls,
-            unresolved=db_unres + out_unres + log_unres,
+            unresolved=cfg_unres + db_unres + out_unres + log_unres,
         )

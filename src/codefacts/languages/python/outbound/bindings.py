@@ -27,17 +27,10 @@ from codefacts.languages.python.indexing.wrappers import (
 )
 from codefacts.languages.python.outbound.context import OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
-from codefacts.languages.python.patterns import is_http_client_ctor
-
-_GRPC_CHANNEL_CTORS = (
-    "grpc.insecure_channel",
-    "grpc.secure_channel",
-    "grpc.aio.insecure_channel",
-    "grpc.aio.secure_channel",
-)
+from codefacts.languages.python.patterns import is_grpc_channel_ctor, is_http_client_ctor
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _MessagingBindSpec:
     packages: tuple[str, ...]
     full_ctors: tuple[str, ...]
@@ -88,16 +81,17 @@ _MESSAGING_BIND_SPECS: tuple[_MessagingBindSpec, ...] = (
 )
 
 
-def _extract_grpc_channel_base(call_node: Node, src: bytes, config_names: set[str]) -> str:
-    callee_name = callee_text(call_node, src)
-    if callee_name not in _GRPC_CHANNEL_CTORS:
+def _extract_grpc_channel_base(
+    call_node: Node,
+    file_ctx: OutboundFileCtx,
+    config_objects: Mapping[str, set[str]],
+) -> str:
+    callee_name = callee_text(call_node, file_ctx.src)
+    if not is_grpc_channel_ctor(callee_name, file_ctx.imap):
         return ""
-    pos_args, _ = call_args(call_node)
-    if pos_args and pos_args[0].type == "identifier":
-        arg0_text = node_text(pos_args[0], src)
-        if arg0_text in config_names:
-            return arg0_text
-    return ""
+    pos_args, kw_args = call_args(call_node)
+    arg_node = pos_args[0] if pos_args else kw_args.get("target")
+    return _extract_config_base_from_node(arg_node, file_ctx, config_objects)
 
 
 def _extract_config_base_from_node(
@@ -133,10 +127,9 @@ def _bind_http_or_grpc_ctor(
                 base_pair = base_candidates[0]
         bindings.local_http_clients[target_name] = base_pair
         return True
-    if callee_name in _GRPC_CHANNEL_CTORS:
-        grpc_channels[target_name] = _extract_grpc_channel_base(
-            call_node, file_ctx.src, file_ctx.config_names
-        )
+    if is_grpc_channel_ctor(callee_name, file_ctx.imap):
+        merged_cfg = {**file_ctx.config_objects, **bindings.local_config_objects}
+        grpc_channels[target_name] = _extract_grpc_channel_base(call_node, file_ctx, merged_cfg)
         return True
     return False
 
@@ -188,14 +181,6 @@ def _bind_sdk_subresource(
     return False
 
 
-def _pick_messaging_base_node(
-    spec: _MessagingBindSpec, pos_args: list[Node], right_kwargs: dict[str, Node]
-) -> Node | None:
-    kw_node = next((right_kwargs[k] for k in spec.kw_keys if k in right_kwargs), None)
-    pos_node = pos_args[0] if pos_args else None
-    return (kw_node or pos_node) if spec.kw_first else (pos_node or kw_node)
-
-
 def _bind_messaging_client(
     target_name: str,
     callee_name: str,
@@ -210,7 +195,9 @@ def _bind_messaging_client(
         if file_ctx.imap.has_any_package(spec.packages) and (
             callee_name in spec.full_ctors or callee_short in spec.short_ctors
         ):
-            base_node = _pick_messaging_base_node(spec, pos_args, right_kwargs)
+            kw_node = next((right_kwargs[k] for k in spec.kw_keys if k in right_kwargs), None)
+            pos_node = pos_args[0] if pos_args else None
+            base_node = (kw_node or pos_node) if spec.kw_first else (pos_node or kw_node)
             spec.target_map(bindings)[target_name] = _extract_config_base_from_node(
                 base_node, file_ctx, merged_cfg_objs
             )
@@ -321,9 +308,7 @@ def _bind_assignment_client(
         base_addr = ""
         if pos_args:
             if pos_args[0].type == "call":
-                base_addr = _extract_grpc_channel_base(
-                    pos_args[0], file_ctx.src, file_ctx.config_names
-                )
+                base_addr = _extract_grpc_channel_base(pos_args[0], file_ctx, merged_cfg_objs)
             elif pos_args[0].type == "identifier":
                 ch_var = node_text(pos_args[0], file_ctx.src)
                 base_addr = grpc_channels.get(

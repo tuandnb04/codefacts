@@ -21,7 +21,7 @@ _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _COND_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
-@dataclass
+@dataclass(slots=True)
 class LlmStats:
     prompts_sent: int = 0
     estimated_input_tokens: int = 0
@@ -48,7 +48,11 @@ def resolve_with_llm(
     """Resolve db_access/log_write unresolved items and missing log_write lineage via LLM."""
     stats = LlmStats()
     scope_files = set(report.files) if changed_files is None else changed_files
-    allowed = _build_allowed_schema(ctx)
+    allowed = (
+        {tbl: set(ctx.table_schemas.get(tbl, set())) for tbl in ctx.tables}
+        if ctx.tables
+        else {tbl: set(cols) for tbl, cols in ctx.table_schemas.items()}
+    )
     schema_ctx = AnalyzerContext(root=ctx.root, tables=sorted(allowed))
     cutter = SnippetCutter(ctx.root)
 
@@ -142,24 +146,18 @@ def estimate_tokens(text: str) -> int:
     return (len(text) + 2) // 3
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _UnresolvedTask:
     item: UnresolvedItem
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LineageTask:
     index: int
     log_write: LogWrite
 
 
 _Task = _UnresolvedTask | _LineageTask
-
-
-def _task_sort_key(task: _Task) -> tuple[str, int, str]:
-    if isinstance(task, _UnresolvedTask):
-        return (task.item.file, task.item.line, task.item.kind)
-    return (task.log_write.file, task.log_write.line, "log_lineage")
 
 
 def _collect_tasks(report: CodeFactsReport, scope_files: set[str]) -> list[_Task]:
@@ -170,7 +168,13 @@ def _collect_tasks(report: CodeFactsReport, scope_files: set[str]) -> list[_Task
     for idx, lw in enumerate(report.log_writes):
         if lw.file in scope_files and any(not f.from_ for f in lw.fields):
             tasks.append(_LineageTask(index=idx, log_write=lw))
-    tasks.sort(key=_task_sort_key)
+    tasks.sort(
+        key=lambda t: (
+            (t.item.file, t.item.line, t.item.kind)
+            if isinstance(t, _UnresolvedTask)
+            else (t.log_write.file, t.log_write.line, "log_lineage")
+        )
+    )
     return tasks
 
 
@@ -206,12 +210,6 @@ def _build_user_prompt(task: _Task, fn_name: str, snippet: str, schema_str: str)
         schema=schema_str,
         snippet=snippet,
     )
-
-
-def _build_allowed_schema(ctx: AnalyzerContext) -> dict[str, set[str]]:
-    if ctx.tables:
-        return {tbl: set(ctx.table_schemas.get(tbl, set())) for tbl in ctx.tables}
-    return {tbl: set(cols) for tbl, cols in ctx.table_schemas.items()}
 
 
 def _format_relevant_schema(

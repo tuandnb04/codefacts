@@ -982,6 +982,16 @@
       "found_by": "rule"
     },
     {
+      "file": "src/emailservice/email_client.py",
+      "line": 29,
+      "function": "send_confirmation_email",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "",
+      "path": "EmailService/SendOrderConfirmation",
+      "found_by": "rule"
+    },
+    {
       "file": "src/frontend/deployment_details.go",
       "line": 45,
       "function": "loadDeploymentDetails",
@@ -1229,6 +1239,16 @@
       "method": "CALL",
       "base": "",
       "path": "secretmanager/AccessSecretVersion",
+      "found_by": "rule"
+    },
+    {
+      "file": "src/recommendationservice/client.py",
+      "line": 38,
+      "function": "<module>",
+      "protocol": "grpc",
+      "method": "CALL",
+      "base": "",
+      "path": "RecommendationService/ListRecommendations",
       "found_by": "rule"
     },
     {

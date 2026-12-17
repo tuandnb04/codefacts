@@ -28,7 +28,6 @@ SUPPORTED_EXTS = frozenset({".py", ".go", ".java", ".yml", ".yaml", ".xml"})
 
 
 def _is_skipped_filename(name: str) -> bool:
-    """Return True for hidden, test, conftest, or generated files."""
     return (
         name.startswith(".")
         or name.endswith(("_pb2.py", "_pb2_grpc.py", ".pb.go", "_test.go", "_test.py"))

@@ -1,13 +1,16 @@
 """Python-specific config, mounted-file, and HTTP client detection patterns."""
 
-from tree_sitter import Node
+from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
+    callee_text,
     field_text,
+    named_assignment,
     node_text,
     quoted_text,
+    walk,
 )
 from codefacts.languages.python.constants import CONFIG_LIB_MODULES
 from codefacts.ts_utils import MOUNTED_CONFIG_PREFIXES
@@ -28,6 +31,23 @@ _DIRECT_HTTP_CLIENT_CTORS = frozenset(
     }
 )
 _FRAMEWORK_HTTP_CLIENT_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (("locust", ("client",)),)
+GRPC_CHANNEL_CTORS = frozenset(
+    {
+        "grpc.insecure_channel",
+        "grpc.secure_channel",
+        "grpc.aio.insecure_channel",
+        "grpc.aio.secure_channel",
+    }
+)
+
+
+def is_grpc_channel_ctor(callee_name: str, imap: ImportMap) -> bool:
+    if callee_name in GRPC_CHANNEL_CTORS:
+        return True
+    if callee_name in ("insecure_channel", "secure_channel"):
+        mod, _ = imap.symbols.get(callee_name, ("", ""))
+        return mod in ("grpc", "grpc.aio")
+    return False
 
 
 def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
@@ -89,6 +109,27 @@ def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
     if fn_text == "Env":
         return imap.has_package("environs") or "environ" in imap.all_modules
     return False
+
+
+def collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[set[str], set[str]]:
+    starlette_vars: set[str] = set()
+    environs_vars: set[str] = set()
+    for node in walk(tree.root_node):
+        if node.type != "assignment":
+            continue
+        pair = named_assignment(node, src)
+        if pair is None or pair[1].type != "call":
+            continue
+        lname, right = pair
+        fn_text = callee_text(right, src)
+        if is_starlette_or_decouple_ctor(fn_text, imap):
+            starlette_vars.add(lname)
+        elif is_environs_ctor(fn_text, imap):
+            environs_vars.add(lname)
+    for local_name, (mod, orig) in imap.symbols.items():
+        if mod in CONFIG_LIB_MODULES and orig == "config":
+            starlette_vars.add(local_name)
+    return starlette_vars, environs_vars
 
 
 def is_os_env_call(

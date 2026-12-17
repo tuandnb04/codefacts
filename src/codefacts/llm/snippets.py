@@ -12,7 +12,7 @@ MAX_SNIPPET_LINES = 120
 MAX_IMPORT_LINES = 30
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SnippetLanguageSpec:
     language: Language
     func_types: frozenset[str]

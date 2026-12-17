@@ -95,14 +95,6 @@ def _placeholder_hint(rhs_node: Node | None, src: bytes) -> str:
     return node_text(cur, src).split(".")[-1] or "param"
 
 
-def _apply_strip(text: str, method: str, chars: str | None) -> str:
-    if method == "rstrip":
-        return text.rstrip(chars)
-    if method == "lstrip":
-        return text.lstrip(chars)
-    return text.strip(chars)
-
-
 def _is_from_sdk_packages(obj_text: str, packages: tuple[str, ...], imap: ImportMap) -> bool:
     if not obj_text:
         return False
@@ -157,6 +149,30 @@ def _append_url_segments(
     return out
 
 
+_URL_SCHEMES = ("http://", "https://", "ws://", "wss://")
+
+
+def _set_leading_config_base(
+    states: list[tuple[str, str]], config_name: str
+) -> list[tuple[str, str]] | None:
+    if not any(not b and (not p or p in _URL_SCHEMES) for b, p in states):
+        return None
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for base_val, path_val in states:
+        next_state = (
+            (config_name, "")
+            if (not base_val and (not path_val or path_val in _URL_SCHEMES))
+            else (base_val, f"{path_val}{{{config_name}}}")
+        )
+        if next_state not in seen:
+            seen.add(next_state)
+            out.append(next_state)
+            if len(out) >= 16:
+                break
+    return out
+
+
 def _resolve_fstring(
     url_ctx: _UrlCtx, fstring_node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
@@ -175,9 +191,12 @@ def _resolve_fstring(
             continue
         if expr.type == "identifier":
             identifier = node_text(expr, src)
-            if identifier in config_names and any(not p and not b for b, p in states):
-                states = _append_url_segments(states, [(identifier, "")])
-            elif (
+            if identifier in config_names:
+                led = _set_leading_config_base(states, identifier)
+                if led is not None:
+                    states = led
+                    continue
+            if (
                 identifier in url_ctx.scope.var_strings
                 and len(url_ctx.scope.var_exprs.get(identifier, ())) <= 1
             ):
@@ -193,13 +212,18 @@ def _resolve_fstring(
         elif expr.type == "attribute":
             obj_text, attr = attr_parts(expr, src)
             cfg_base, self_val = _lookup_config_or_self_attr(url_ctx, obj_text, attr)
-            if cfg_base and any(not p and not b for b, p in states):
-                states = _append_url_segments(states, [(cfg_base, "")])
-            elif self_val is not None:
-                if self_val in config_names and any(not p and not b for b, p in states):
-                    states = _append_url_segments(states, [(self_val, "")])
-                else:
-                    states = _append_url_segments(states, [("", self_val)])
+            if cfg_base:
+                led = _set_leading_config_base(states, cfg_base)
+                if led is not None:
+                    states = led
+                    continue
+            if self_val is not None:
+                if self_val in config_names:
+                    led = _set_leading_config_base(states, self_val)
+                    if led is not None:
+                        states = led
+                        continue
+                states = _append_url_segments(states, [("", self_val)])
             else:
                 states = _append_url_segments(states, [("", f"{{{attr}}}")])
         elif expr.type == "call":
@@ -259,7 +283,11 @@ def _resolve_call(
                     if call_pos_args and call_pos_args[0].type == "string"
                     else None
                 )
-                return [(b, _apply_strip(p, attr, chars) if p else "") for b, p in obj_cands]
+                if attr == "rstrip":
+                    return [(b, p.rstrip(chars) if p else "") for b, p in obj_cands]
+                if attr == "lstrip":
+                    return [(b, p.lstrip(chars) if p else "") for b, p in obj_cands]
+                return [(b, p.strip(chars) if p else "") for b, p in obj_cands]
         if attr == "format" and obj_node is not None and obj_node.type == "string":
             template = quoted_text(obj_node, src)
             resolved_pos = _resolve_template_args(
@@ -308,13 +336,13 @@ def _concat_node(
 
 
 def _resolve_binary(
-    ctx: _UrlCtx, bnode: Node, depth: int, var_limits: Mapping[str, int]
+    ctx: _UrlCtx, bin_node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
     src = ctx.file_ctx.src
-    operator_node = bnode.child_by_field_name("operator")
+    operator_node = bin_node.child_by_field_name("operator")
     operator_text = node_text(operator_node, src) if operator_node is not None else ""
-    left_node = bnode.child_by_field_name("left")
-    right_node = bnode.child_by_field_name("right")
+    left_node = bin_node.child_by_field_name("left")
+    right_node = bin_node.child_by_field_name("right")
 
     if operator_text == "%":
         if left_node is None or left_node.type != "string" or right_node is None:
@@ -371,13 +399,31 @@ def _resolve_identifier(
     return []
 
 
+def _resolve_concatenated_string(
+    url_ctx: _UrlCtx, node: Node, depth: int, var_limits: Mapping[str, int]
+) -> list[tuple[str, str]]:
+    states: list[tuple[str, str]] = [("", "")]
+    for ch in node.named_children:
+        part = _resolve_url(url_ctx, ch, depth + 1, var_limits)
+        if not part:
+            return []
+        states = _append_url_segments(states, part)
+    config_names = url_ctx.file_ctx.config_names
+    results: list[tuple[str, str]] = []
+    for base_found, joined_raw in states:
+        joined = joined_raw.split("?", 1)[0]
+        item = (base_found, joined) if base_found else split_url_base_path(joined, config_names)
+        if item not in results:
+            results.append(item)
+    return results
+
+
 def _resolve_url(
     ctx: _UrlCtx,
     cur: Node | None,
     depth: int = 0,
     var_limits: Mapping[str, int] | None = None,
 ) -> list[tuple[str, str]]:
-    # Bound recursion to prevent cycles across mutually referencing local variables.
     unwrapped = unwrap_parens(cur)
     if unwrapped is None or depth > 5:
         return []
@@ -388,6 +434,8 @@ def _resolve_url(
         if not is_fstring(unwrapped):
             return [split_url_base_path(quoted_text(unwrapped, src), config_names)]
         return _resolve_fstring(ctx, unwrapped, depth, limits)
+    if unwrapped.type == "concatenated_string":
+        return _resolve_concatenated_string(ctx, unwrapped, depth, limits)
     if unwrapped.type == "identifier":
         return _resolve_identifier(ctx, node_text(unwrapped, src), depth, limits)
     if unwrapped.type == "attribute":

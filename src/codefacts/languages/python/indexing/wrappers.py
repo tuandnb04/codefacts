@@ -18,6 +18,7 @@ from codefacts.languages.python.ast_utils import (
     field_text,
     iter_assignments,
     iter_dict_literal_entries,
+    iter_params,
     named_assignment,
     node_text,
     param_names,
@@ -33,6 +34,7 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.client_specs import (
     active_sdk_specs,
     match_sdk_ctor,
+    match_sdk_ctor_with_hint,
     sdk_dispatch_methods,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
@@ -44,6 +46,7 @@ from codefacts.languages.python.indexing.models import (
     SdkFactorySpec,
 )
 from codefacts.languages.python.patterns import (
+    is_grpc_channel_ctor,
     is_http_client_ctor,
     is_os_env_call,
     is_os_environ,
@@ -543,24 +546,55 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> N
                 _index_function(ctx, node)
 
 
+def _extract_init_grpc_base(
+    call_node: Node,
+    src: bytes,
+    cfg_names: set[str],
+    cfg_objects: dict[str, set[str]],
+) -> str:
+    pos_args, kw_args = call_args(call_node)
+    arg_node = pos_args[0] if pos_args else kw_args.get("target")
+    if arg_node is None:
+        return ""
+    if arg_node.type == "identifier":
+        ident = node_text(arg_node, src)
+        return ident if ident in cfg_names else ""
+    if arg_node.type == "attribute":
+        obj_text, attr_name = attr_parts(arg_node, src)
+        if attr_name in cfg_objects.get(obj_text, ()):
+            return attr_name
+    return ""
+
+
 def _index_init_assignments(
     rel_path: str,
     class_name: str,
+    init_fn_node: Node,
     method_body: Node,
     imap: ImportMap,
     src: bytes,
     index: RepoIndex,
 ) -> None:
     file_consts = index.resolve_consts_for_file(rel_path, imap)
-    cfg_names, _ = index.resolve_config_scope(rel_path, imap, set())
+    cfg_names, cfg_objects = index.resolve_config_scope(rel_path, imap, set())
+    all_specs = get_sdk_specs("python")
+    active_specs = active_sdk_specs(all_specs, imap)
+    param_types = dict(iter_params(init_fn_node, src))
+    grpc_channels: dict[str, str] = {}
     for sub in walk_scope(method_body):
         if sub.type != "assignment":
             continue
         assign_left = sub.child_by_field_name("left")
         assign_right = sub.child_by_field_name("right")
-        if assign_left is None or assign_left.type != "attribute" or assign_right is None:
+        if assign_left is None or assign_right is None:
             continue
-        if field_text(assign_left, "object", src) != "self":
+        if assign_left.type == "identifier" and assign_right.type == "call":
+            if is_grpc_channel_ctor(callee_text(assign_right, src), imap):
+                grpc_channels[node_text(assign_left, src)] = _extract_init_grpc_base(
+                    assign_right, src, cfg_names, cfg_objects
+                )
+            continue
+        if assign_left.type != "attribute" or field_text(assign_left, "object", src) != "self":
             continue
         attr_name = field_text(assign_left, "attribute", src)
         if attr_name == "extra" and assign_right.type == "dictionary":
@@ -570,7 +604,11 @@ def _index_init_assignments(
         elif assign_right.type == "call":
             callee_name = callee_text(assign_right, src)
             callee_short = callee_name.split(".")[-1]
-            if is_http_client_ctor(callee_name, imap):
+            if is_grpc_channel_ctor(callee_name, imap):
+                grpc_channels[f"self.{attr_name}"] = _extract_init_grpc_base(
+                    assign_right, src, cfg_names, cfg_objects
+                )
+            elif is_http_client_ctor(callee_name, imap):
                 _, call_kwargs = call_args(assign_right)
                 base_cfg, base_pfx = "", ""
                 base_node = call_kwargs.get("base_url")
@@ -584,16 +622,76 @@ def _index_init_assignments(
                     base_cfg,
                     base_pfx,
                 )
-            elif callee_short and callee_short[0].isupper():
-                index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
+            elif callee_short.endswith("Stub") and len(callee_short) > 4:
+                stub_pos, _ = call_args(assign_right)
+                base_addr = ""
+                if stub_pos:
+                    ch_arg = stub_pos[0]
+                    if ch_arg.type == "call" and is_grpc_channel_ctor(
+                        callee_text(ch_arg, src), imap
+                    ):
+                        base_addr = _extract_init_grpc_base(ch_arg, src, cfg_names, cfg_objects)
+                    else:
+                        ch_ref = node_text(ch_arg, src)
+                        base_addr = grpc_channels.get(
+                            ch_ref, ch_ref if ch_ref in cfg_names else ""
+                        )
+                index.outbound.class_grpc_stubs_by_file[(rel_path, class_name, attr_name)] = (
+                    callee_short[:-4],
+                    base_addr,
+                )
+            else:
+                direct_factory = resolve_direct_sdk_factory(
+                    assign_right, rel_path, imap, src, index
+                )
+                chained_factory = (
+                    resolve_chained_sdk_factory(assign_right, rel_path, imap, src, index)
+                    if direct_factory is None
+                    else None
+                )
+                sdk_pair = direct_factory or chained_factory
+                if sdk_pair is None and active_specs:
+                    matched_sdk = match_sdk_ctor(callee_name, active_specs)
+                    if matched_sdk is not None:
+                        call_pos, _ = call_args(assign_right)
+                        svc_idx = active_specs[matched_sdk].service_arg_idx
+                        svc_hint = (
+                            quoted_text(call_pos[svc_idx], src)
+                            if (
+                                svc_idx is not None
+                                and svc_idx < len(call_pos)
+                                and call_pos[svc_idx].type == "string"
+                            )
+                            else ""
+                        )
+                        sdk_pair = (matched_sdk, svc_hint)
+                    else:
+                        sdk_pair = match_sdk_ctor_with_hint(callee_name, active_specs)
+                if sdk_pair is not None:
+                    index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = (
+                        sdk_pair
+                    )
+                elif callee_short and callee_short[0].isupper():
+                    index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
+        elif assign_right.type == "identifier":
+            ident = node_text(assign_right, src)
+            if ident in param_types:
+                p_type = param_types[ident]
+                for sdk_name, spec in all_specs.items():
+                    if p_type in spec.client_classes:
+                        index.outbound.class_sdk_clients_by_file[
+                            (rel_path, class_name, attr_name)
+                        ] = (sdk_name, "")
+                        break
+            str_val = eval_string_expr(assign_right, src, file_consts)
+            if str_val is not None:
+                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
+            elif ident in cfg_names:
+                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = ident
         else:
             str_val = eval_string_expr(assign_right, src, file_consts)
             if str_val is not None:
                 index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
-            elif assign_right.type == "identifier" and node_text(assign_right, src) in cfg_names:
-                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = node_text(
-                    assign_right, src
-                )
 
 
 def _index_class_field(
@@ -658,7 +756,7 @@ def index_class_attributes(
             if method_body is None:
                 continue
             if method_name == "__init__":
-                _index_init_assignments(rel_path, class_name, method_body, imap, src, index)
+                _index_init_assignments(rel_path, class_name, target, method_body, imap, src, index)
             elif method_name == "extra":
                 _index_class_extra(method_body, rel_path, class_name, src, index)
 

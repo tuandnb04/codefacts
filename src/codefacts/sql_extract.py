@@ -111,6 +111,16 @@ def _resolve_where_scope_table(
     return unique_local[0] if len(unique_local) == 1 else fallback_single
 
 
+def _is_negated_in_where(node: sql_exp.Expr, where: sql_exp.Where) -> bool:
+    neg_count = 0
+    cur: sql_exp.Expr | None = node.parent
+    while cur is not None and cur is not where:
+        if isinstance(cur, sql_exp.Not):
+            neg_count += 1
+        cur = cur.parent
+    return neg_count % 2 == 1
+
+
 def _extract_where_clauses(
     parsed: sql_exp.Expr,
     cte_names: set[str],
@@ -144,6 +154,8 @@ def _extract_where_clauses(
                     lit_sql = lit_exp.sql()
                     if "__param__" in lit_sql:
                         continue
+                if _is_negated_in_where(eq, where):
+                    continue
                 target_t = (
                     alias_to_table.get(col_exp.table, "") if col_exp.table else scope_single_tbl
                 )
@@ -184,6 +196,22 @@ def _extract_join_clauses(
                 joins_by_table[from_tbl].append(using_col.name)
 
 
+def _collect_write_tables(
+    parsed: sql_exp.Expr, cte_names: set[str], ctx: AnalyzerContext
+) -> set[str]:
+    if not isinstance(parsed, (sql_exp.Insert, sql_exp.Update, sql_exp.Delete, sql_exp.Merge)):
+        return set()
+    target = parsed.this
+    if isinstance(target, sql_exp.Schema):
+        target = target.this
+    if isinstance(target, sql_exp.Table) and target.name and target.name not in cte_names:
+        raw = f"{target.db}.{target.name}" if target.db else target.name
+        resolved = ctx.resolve_table(raw)
+        if resolved:
+            return {resolved}
+    return set()
+
+
 def extract_sql_facts(
     sql_text: str,
     *,
@@ -200,10 +228,8 @@ def extract_sql_facts(
     if parsed is None:
         return accesses, unresolved
 
-    op = (
-        "read"
-        if isinstance(parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except))
-        else "write"
+    is_write_stmt = not isinstance(
+        parsed, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)
     )
     # Skip CTE names so synthetic aliases are not emitted as real tables.
     cte_names = {cte.alias_or_name for cte in parsed.find_all(sql_exp.CTE) if cte.alias_or_name}
@@ -212,6 +238,7 @@ def extract_sql_facts(
     )
     if not tables_in_query:
         return accesses, unresolved
+    write_tables = _collect_write_tables(parsed, cte_names, ctx) if is_write_stmt else set()
 
     single_tbl = tables_in_query[0][1] if len(tables_in_query) == 1 else ""
     filters_by_table: dict[str, list[str]] = {t: [] for _, t in tables_in_query}
@@ -228,12 +255,15 @@ def extract_sql_facts(
         if t_name in seen_tbls:
             continue
         seen_tbls.add(t_name)
+        table_op = (
+            "write" if (is_write_stmt and (not write_tables or t_name in write_tables)) else "read"
+        )
         accesses.append(
             DbAccess(
                 file=file,
                 line=line,
                 function=function,
-                op=op,
+                op=table_op,
                 table=t_name,
                 filter_columns=filters_by_table.get(t_name, []),
                 join_columns=joins_by_table.get(t_name, []),

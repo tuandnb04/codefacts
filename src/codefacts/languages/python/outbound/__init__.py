@@ -399,11 +399,35 @@ def _dispatch_chain_call(
     root_text = node_text(root, file_ctx.src)
     last_attr, _, last_pos, last_kw = steps[-1]
 
-    # Precedence: gRPC -> SDK vars -> module SDKs -> class wrappers -> HTTP -> messaging,
-    # avoiding double-counting SDKs built on top of HTTP libraries.
-    if len(steps) == 1 and root_text in site.bindings.grpc_stubs:
-        svc, base_addr = site.bindings.grpc_stubs[root_text]
-        file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{last_attr}")
+    grpc_stub = site.bindings.grpc_stubs.get(root_text)
+    grpc_method = steps[0][0]
+    if grpc_stub is None and root_text.startswith("self.") and site.cls_name:
+        grpc_stub = file_ctx.index.resolve_class_member(
+            file_ctx.rel_path,
+            site.cls_name,
+            root_text.split(".", 1)[1],
+            file_ctx.index.outbound.class_grpc_stubs_by_file,
+        )
+    if (
+        grpc_stub is None
+        and len(steps) == 1
+        and steps[0][0] in ("with_call", "future")
+        and "." in root_text
+    ):
+        stub_obj, grpc_method = root_text.rsplit(".", 1)
+        grpc_stub = site.bindings.grpc_stubs.get(stub_obj)
+        if grpc_stub is None and stub_obj.startswith("self.") and site.cls_name:
+            grpc_stub = file_ctx.index.resolve_class_member(
+                file_ctx.rel_path,
+                site.cls_name,
+                stub_obj.split(".", 1)[1],
+                file_ctx.index.outbound.class_grpc_stubs_by_file,
+            )
+    if grpc_stub is not None and (
+        len(steps) == 1 or (len(steps) == 2 and steps[1][0] in ("with_call", "future"))
+    ):
+        svc, base_addr = grpc_stub
+        file_ctx.add_call(site, "grpc", "CALL", base_addr, f"{svc}/{grpc_method}")
         return
 
     if try_sdk_var_call(root_text, steps, last_attr, file_ctx, site):

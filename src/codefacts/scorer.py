@@ -71,12 +71,12 @@ def _score_fact_kinds(
         tp = 0
         for p in preds:
             if out_key == "db_accesses":
-                p_cols = set(p.get("filter_columns", []))
+                pred_cols = set(p.get("filter_columns", []))
                 best_idx = -1
                 best_overlap = -1
                 for idx, g in enumerate(golds):
                     if idx not in matched_g and _match_fact(out_key, p, g):
-                        overlap = len(p_cols & set(g.get("filter_columns", [])))
+                        overlap = len(pred_cols & set(g.get("filter_columns", [])))
                         if overlap > best_overlap:
                             best_overlap = overlap
                             best_idx = idx
@@ -210,13 +210,13 @@ def _match_fact(kind: str, pred: dict[str, Any], gold: dict[str, Any]) -> bool:
 
 
 def _has_unresolved(kind: str, gold: dict[str, Any], unresolved: list[dict[str, Any]]) -> bool:
-    g_file = gold.get("file")
-    g_line = int(gold.get("line", 0))
-    u_kind = _KIND_TO_UNRESOLVED.get(kind)
+    gold_file = gold.get("file")
+    gold_line = int(gold.get("line", 0))
+    unresolved_kind = _KIND_TO_UNRESOLVED.get(kind)
     return any(
-        u.get("file") == g_file
-        and abs(int(u.get("line", 0)) - g_line) <= 2
-        and (u_kind is None or u.get("kind") == u_kind)
+        u.get("file") == gold_file
+        and abs(int(u.get("line", 0)) - gold_line) <= 2
+        and (unresolved_kind is None or u.get("kind") == unresolved_kind)
         for u in unresolved
     )
 

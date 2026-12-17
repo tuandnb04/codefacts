@@ -27,7 +27,7 @@ DEFAULT_PYTHON_DENY_METHODS: frozenset[str] = frozenset(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PythonSdkSpec(SdkSpec):
     """Python-specific SdkSpec with optional controller, subresource, and dispatch knobs."""
 

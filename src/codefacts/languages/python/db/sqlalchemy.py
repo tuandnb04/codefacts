@@ -87,8 +87,9 @@ def _is_sqlalchemy_session_var(
     scope: FunctionScope,
     imap: ImportMap,
     src: bytes,
+    *,
+    has_sa_models: bool = False,
 ) -> bool:
-    """Return True if root_text is a SQLAlchemy Session/Connection variable."""
     rhs_list = scope.var_exprs.get(root_text, [])
     if any(_is_non_sa_binding(rhs, imap, src) for rhs in rhs_list):
         return False
@@ -112,7 +113,7 @@ def _is_sqlalchemy_session_var(
             return True
     leaf_name = root_text.rsplit(".", 1)[-1]
     if leaf_name in _EXPLICIT_SA_SESSION_VARS:
-        return True
+        return imap.has_package("sqlalchemy") or has_sa_models
     if root_text in _CONTEXTUAL_SA_SESSION_VARS:
         return imap.has_package("sqlalchemy")
     return False
@@ -286,21 +287,23 @@ def _emit_joined_accesses(
     call: DbCallContext,
 ) -> None:
     for joined_model in joined_models:
-        j_fc: list[str] = []
-        j_jc: list[str] = []
-        j_conds: list[str] = []
+        joined_filters: list[str] = []
+        joined_joins: list[str] = []
+        joined_conds: list[str] = []
         for step_name, _, pos_args, _ in steps:
             if step_name in filter_step_names:
                 for pos_arg in pos_args:
-                    _extract_sa_filter(pos_arg, call.src, joined_model, j_fc, j_conds)
+                    _extract_sa_filter(
+                        pos_arg, call.src, joined_model, joined_filters, joined_conds
+                    )
             elif step_name in ("join", "outerjoin") and len(pos_args) >= 2:
-                _extract_sa_join_cols(pos_args[1], call.src, joined_model, j_jc)
+                _extract_sa_join_cols(pos_args[1], call.src, joined_model, joined_joins)
         call.emit_table(
             joined_model.table,
             "read",
-            filter_columns=j_fc,
-            join_columns=j_jc,
-            conditions=j_conds,
+            filter_columns=joined_filters,
+            join_columns=joined_joins,
+            conditions=joined_conds,
             emit_unresolved=False,
         )
 
@@ -377,7 +380,6 @@ def _collect_sa2_chain(
     var_limits: Mapping[str, int] | None = None,
 ) -> tuple[Node, list[CallStep]] | None:
     """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
-    # Bound recursion depth across chained statement reassignments.
     if depth > 6:
         return None
     limits = var_limits if var_limits is not None else {}
@@ -492,10 +494,6 @@ def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
     return True
 
 
-def _add_dynamic_model_unresolved(node: Node, call: DbCallContext) -> None:
-    call.add_unresolved(f"SQLAlchemy model '{node_text(node, call.src)}' could not be resolved")
-
-
 def _handle_sa_query(
     first_pos: list[Node],
     steps: list[CallStep],
@@ -511,7 +509,9 @@ def _handle_sa_query(
             sa_models_in_query.append(resolved)
 
     if not sa_models_in_query:
-        _add_dynamic_model_unresolved(first_pos[0], call)
+        call.add_unresolved(
+            f"SQLAlchemy model '{node_text(first_pos[0], call.src)}' could not be resolved"
+        )
         return
 
     primary = sa_models_in_query[0]
@@ -527,14 +527,6 @@ def _handle_sa_query(
     )
 
 
-def _handle_sa_session_write(first_pos: list[Node], call: DbCallContext) -> None:
-    model_info = _resolve_sa_expr_model(first_pos[0], call)
-    if model_info is not None:
-        call.emit_table(model_info.table, "write")
-    else:
-        _add_dynamic_model_unresolved(first_pos[0], call)
-
-
 def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
     model_ref = node_text(first_pos[0], call.src)
     model_info = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
@@ -545,7 +537,9 @@ def _handle_sa_get(first_pos: list[Node], call: DbCallContext) -> None:
         and call.imap.has_package("sqlalchemy")
         and first_pos[0].type in ("identifier", "attribute")
     ):
-        _add_dynamic_model_unresolved(first_pos[0], call)
+        call.add_unresolved(
+            f"SQLAlchemy model '{node_text(first_pos[0], call.src)}' could not be resolved"
+        )
 
 
 def _handle_sa_bulk(first_method: str, first_pos: list[Node], call: DbCallContext) -> None:
@@ -579,7 +573,13 @@ def try_sqlalchemy_chain(
     call: DbCallContext,
 ) -> bool:
     """Handle SQLAlchemy session query, write, bulk, and execute chains."""
-    if not _is_sqlalchemy_session_var(root_text, call.scope, call.imap, call.src):
+    if not _is_sqlalchemy_session_var(
+        root_text,
+        call.scope,
+        call.imap,
+        call.src,
+        has_sa_models=bool(call.index.orm.sa_models_by_file),
+    ):
         return False
 
     first_method, _, first_pos, _ = steps[0]
@@ -589,7 +589,13 @@ def try_sqlalchemy_chain(
         _handle_sa_query(first_pos, steps, step_names, call)
         return True
     if first_method in ("add", "merge", "delete"):
-        _handle_sa_session_write(first_pos, call)
+        model_info = _resolve_sa_expr_model(first_pos[0], call)
+        if model_info is not None:
+            call.emit_table(model_info.table, "write")
+        else:
+            call.add_unresolved(
+                f"SQLAlchemy model '{node_text(first_pos[0], call.src)}' could not be resolved"
+            )
         return True
     if first_method == "get":
         _handle_sa_get(first_pos, call)

@@ -8,7 +8,7 @@ from codefacts.analyzer import LanguageAnalyzer
 AnalyzerFactory = Callable[[], LanguageAnalyzer]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SdkSpec:
     """Declarative specification for an outbound client SDK."""
 

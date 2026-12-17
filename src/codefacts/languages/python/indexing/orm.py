@@ -515,7 +515,7 @@ def _build_sqlalchemy_models(
     for (rel_path, cname), (cls_node, src, _bases) in sa_candidates.items():
         body = cls_node.child_by_field_name("body")
         cols = set(sa_mixin_cols.get((rel_path, cname), ()))
-        for base_rel, base_name in index.class_bases_by_file.get((rel_path, cname), ()):
+        for base_rel, base_name in index.iter_class_mro(rel_path, cname)[1:]:
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
         if body is not None:
             explicit_tbl, explicit_schema, pk_col, rels, fk_cols = _parse_sa_model_body(body, src)

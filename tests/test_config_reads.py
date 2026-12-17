@@ -334,7 +334,7 @@ C = config(option="DECOUPLE_OPT", default="c")
     assert by_var["DECOUPLE_OPT"]["default"] == "c"
 
 
-def test_env_wrapper_signature_defaults_and_optional_getenv(extract: ExtractFn) -> None:
+def test_env_wrapper_defaults_and_optional_getenv(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os
@@ -359,3 +359,45 @@ REQ = get_req_env("REQ_VAR")
     assert by_var["FEATURE_FLAG"]["default"] == "False"
     assert by_var["OPT_VAR"]["required"] is False
     assert by_var["REQ_VAR"]["required"] is True
+
+
+def test_environs_does_not_pollute_other_calls(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import logging
+from environs import Env
+
+env = Env()
+logger = logging.getLogger(__name__)
+TIMEOUT = env.int("TIMEOUT", default=10)
+""",
+            "caller.py": """import requests
+from cfg import logger
+
+def send() -> None:
+    requests.get(f"{logger}/health")
+""",
+        }
+    )
+    assert [c["variable"] for c in data["config_reads"]] == ["TIMEOUT"]
+    assert data["outbound_calls"][0]["base"] == ""
+
+
+def test_dynamic_config_keys_emit_unresolved(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+
+def get_env(name: str) -> str | None:
+    return os.getenv(name)
+
+def read_dynamic(keys: list[str], idx: int) -> None:
+    _ = os.getenv(keys[0])
+    _ = os.environ[f"PREFIX_{idx}"]
+    _ = get_env("STATIC_OK")
+"""
+        }
+    )
+    assert [c["variable"] for c in data["config_reads"]] == ["STATIC_OK"]
+    cfg_unres = [u for u in data["unresolved"] if u["kind"] == "config_read"]
+    assert [u["line"] for u in cfg_unres] == [7, 8]

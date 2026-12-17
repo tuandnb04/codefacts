@@ -82,7 +82,6 @@ _NON_QS_RETURNING_METHODS = frozenset(
     }
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
-# Guard against generic base-class lookups fanning out across dozens of unrelated models.
 _MAX_INHERITED_MODEL_BINDINGS = 20
 
 
@@ -104,7 +103,6 @@ def iter_q_calls(node: Node, src: bytes) -> list[tuple[Node, bool]]:
 
 
 def _is_non_queryset_rhs(rhs: Node, src: bytes) -> bool:
-    """Return True if rhs clearly evaluates to a dict/list/scalar rather than a QuerySet."""
     if rhs.type in (
         "dictionary",
         "dictionary_comprehension",
@@ -458,7 +456,6 @@ def resolve_expr_model(
     _visited: frozenset[str] = frozenset(),
 ) -> DjangoModelInfo | None:
     """Resolve an AST expression to its DjangoModelInfo if statically known."""
-    # Bound recursion depth across chained relation/attribute lookups.
     unwrapped = unwrap_parens(expr_node)
     if unwrapped is None or _depth > 5:
         return None
@@ -629,9 +626,10 @@ def _resolve_manager_target(
             and all(s in ("add", "remove", "set", "clear") for s in step_names)
         ):
             return [_make_m2m_model(base_model, root_attr, call.ctx)], False
-        rel_target = index.resolve_django_relation_target(base_model, root_attr)
-        if rel_target is not None:
-            return [rel_target], False
+        if root_attr not in base_model.fk_targets:
+            rel_target = index.resolve_django_relation_target(base_model, root_attr)
+            if rel_target is not None:
+                return [rel_target], False
     return [], False
 
 
@@ -662,7 +660,6 @@ def resolve_django_target(
     """Resolve a chained call's root to Django model(s) or emit an unresolved/instance write."""
     rel_path, src, index = call.rel_path, call.src, call.index
 
-    # Resolution order: manager/relation roots -> instance writes -> queryset factories -> vars.
     if root.type == "attribute":
         dj_models, handled = _resolve_manager_target(root, step_names, node, call)
         if handled:

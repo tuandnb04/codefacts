@@ -11,69 +11,33 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
+    enclosing_function,
     eval_string_expr,
     field_text,
     iter_assignments,
     iter_dict_literal_entries,
-    named_assignment,
     node_text,
     quoted_text,
     unwrap_assignment,
     walk,
 )
 from codefacts.languages.python.constants import (
-    CONFIG_LIB_MODULES,
+    DJANGO_ENVIRON_URL_METHODS,
     DJANGO_URL_CONFIG_FUNCS,
+    ENVIRONS_METHODS,
 )
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import EnvWrapperSpec
 from codefacts.languages.python.patterns import (
-    is_environs_ctor,
+    collect_config_clients,
     is_mounted_config_open,
     is_os_env_call,
     is_os_environ,
-    is_starlette_or_decouple_ctor,
 )
-from codefacts.schema import ConfigRead
-
-_ENVIRONS_METHODS = frozenset(
-    {
-        "str",
-        "int",
-        "bool",
-        "float",
-        "list",
-        "dict",
-        "tuple",
-        "bytes",
-        "json",
-        "url",
-        "path",
-        "uuid",
-        "decimal",
-        "datetime",
-        "date",
-        "time",
-        "timedelta",
-        "enum",
-        "log_level",
-        "raw",
-        "get_value",
-    }
-)
-_DJANGO_ENVIRON_URL_METHODS: dict[str, str] = {
-    "db": "DATABASE_URL",
-    "db_url": "DATABASE_URL",
-    "cache": "CACHE_URL",
-    "cache_url": "CACHE_URL",
-    "email": "EMAIL_URL",
-    "email_url": "EMAIL_URL",
-    "search_url": "SEARCH_URL",
-}
+from codefacts.schema import ConfigRead, UnresolvedItem
 
 
 def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str]) -> str:
-    """Extract a clean string representation for literal/constant config defaults."""
     if node is None:
         return ""
     static_val = eval_string_expr(node, src, consts)
@@ -93,7 +57,6 @@ def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str
 def _assigned_name(node: Node, src: bytes, consts: Mapping[str, str] | None = None) -> str:
     """Walk up through wrappers, type annotations, and dict pairs to find target name."""
     cur = node
-    # Cap ancestor walk so deeply nested expressions do not scan indefinitely.
     for _ in range(10):
         parent = cur.parent
         if parent is None:
@@ -187,27 +150,6 @@ def _if_body_reads_var(
                 if arg_node is not None and eval_string_expr(arg_node, src, consts) == var_name:
                     return True
     return False
-
-
-def _collect_config_clients(tree: Tree, src: bytes, imap: ImportMap) -> tuple[set[str], set[str]]:
-    starlette_vars: set[str] = set()
-    environs_vars: set[str] = set()
-    for node in walk(tree.root_node):
-        if node.type != "assignment":
-            continue
-        pair = named_assignment(node, src)
-        if pair is None or pair[1].type != "call":
-            continue
-        lname, right = pair
-        fn_text = callee_text(right, src)
-        if is_starlette_or_decouple_ctor(fn_text, imap):
-            starlette_vars.add(lname)
-        elif is_environs_ctor(fn_text, imap):
-            environs_vars.add(lname)
-    for local_name, (mod, orig) in imap.symbols.items():
-        if mod in CONFIG_LIB_MODULES and orig == "config":
-            starlette_vars.add(local_name)
-    return starlette_vars, environs_vars
 
 
 def _extract_model_config_env_prefix(
@@ -328,6 +270,7 @@ class _ConfigCtx:
     environs_vars: set[str]
     local_config_names: set[str]
     out: list[ConfigRead] = field(default_factory=list)
+    unresolved: list[UnresolvedItem] = field(default_factory=list)
 
 
 def _handle_pydantic_class(node: Node, state: _ConfigCtx) -> None:
@@ -392,6 +335,29 @@ def _record_env(
     _record(state, line, name, var, required=required, default=default)
 
 
+def _in_env_wrapper(node: Node, state: _ConfigCtx) -> bool:
+    fn_short = enclosing_function(node, state.src).split(".")[-1]
+    return (state.rel_path, fn_short) in state.index.config.env_wrappers_by_file
+
+
+def _record_unresolved_config(
+    state: _ConfigCtx, node: Node, line: int, var_node: Node | None
+) -> None:
+    if var_node is None or _in_env_wrapper(node, state):
+        return
+    if var_node.type == "identifier":
+        reason = f"Dynamic config key from variable '{node_text(var_node, state.src)}'"
+    elif var_node.type == "attribute":
+        reason = f"Dynamic config key from attribute '{node_text(var_node, state.src)}'"
+    elif var_node.type == "call":
+        reason = f"Dynamic config key returned by '{callee_text(var_node, state.src)}(...)'"
+    else:
+        reason = "Dynamic config key expression"
+    state.unresolved.append(
+        UnresolvedItem(file=state.rel_path, line=line, kind="config_read", reason=reason)
+    )
+
+
 def _handle_subscript(node: Node, line: int, state: _ConfigCtx) -> None:
     target_text = field_text(node, "value", state.src)
     if not is_os_environ(target_text, state.imap) or _is_env_write(node):
@@ -402,6 +368,8 @@ def _handle_subscript(node: Node, line: int, state: _ConfigCtx) -> None:
         _record(
             state, line, _assigned_name(node, state.src, state.consts) or var, var, required=True
         )
+    else:
+        _record_unresolved_config(state, node, line, subscript_node)
 
 
 def _handle_comparison(node: Node, line: int, state: _ConfigCtx) -> None:
@@ -460,6 +428,8 @@ def _handle_env_wrapper_call(
         else:
             name = _assigned_name(node, state.src, state.consts) or var
             _record(state, line, name, var, required=spec.required_when_omitted)
+    else:
+        _record_unresolved_config(state, node, line, var_node)
     return True
 
 
@@ -474,18 +444,20 @@ def _handle_environs_attr_call(
     obj_text, attr_text = attr_parts(func_node, state.src)
     if obj_text not in state.environs_vars:
         return False
-    if attr_text in _ENVIRONS_METHODS:
+    if attr_text in ENVIRONS_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
         var = eval_string_expr(var_node, state.src, state.consts)
         if var:
             default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
             _record_env(state, node, line, var, default_node, default_required=True)
+        else:
+            _record_unresolved_config(state, node, line, var_node)
         return True
-    if attr_text in _DJANGO_ENVIRON_URL_METHODS:
+    if attr_text in DJANGO_ENVIRON_URL_METHODS:
         var_node = pos_args[0] if pos_args else kw_args.get("var")
         var = (
             eval_string_expr(var_node, state.src, state.consts)
-            or _DJANGO_ENVIRON_URL_METHODS[attr_text]
+            or DJANGO_ENVIRON_URL_METHODS[attr_text]
         )
         _record_env(state, node, line, var, kw_args.get("default"), default_required=True)
         return True
@@ -521,6 +493,8 @@ def _handle_call(node: Node, line: int, state: _ConfigCtx) -> None:
                 default_node,
                 default_required=is_config_callable or is_environs_call,
             )
+        else:
+            _record_unresolved_config(state, node, line, var_node)
         return
 
     if _handle_env_wrapper_call(node, line, func_text, pos_args, kw_args, state):
@@ -552,8 +526,8 @@ def extract_config_reads(
     imap: ImportMap,
     index: RepoIndex,
     local_config_names: set[str],
-) -> list[ConfigRead]:
-    starlette_vars, environs_vars = _collect_config_clients(tree, src, imap)
+) -> tuple[list[ConfigRead], list[UnresolvedItem]]:
+    starlette_vars, environs_vars = collect_config_clients(tree, src, imap)
     state = _ConfigCtx(
         rel_path=rel_path,
         src=src,
@@ -574,4 +548,4 @@ def extract_config_reads(
             _handle_comparison(node, line, state)
         elif node.type == "call":
             _handle_call(node, line, state)
-    return state.out
+    return state.out, state.unresolved

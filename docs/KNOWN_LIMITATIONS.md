@@ -24,10 +24,6 @@ Calls whose URL comes from an untyped parameter, a database record (such as webh
 
 Helpers that take an unannotated `model_cls` parameter (e.g. `model_cls.objects.count()`) cannot be tied to a table statically and are recorded in `unresolved` (`kind: "db_access"`).
 
-## Standalone scripts in monorepos
-
-Manual test scripts (such as `email_client.py` or `client.py` in `microservices-demo`) that open gRPC channels to `localhost:8080` or `[::]:8080` are still reported under `outbound_calls` because they are `.py` files outside `tests/`.
-
 ## Incremental cache (`--previous`)
 
 `--previous` skips Pass 2 extraction for files whose `sha256` hash has not changed. If a callee or model definition changes in one file while a caller is unchanged, run without `--previous` for a full re-extraction.

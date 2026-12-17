@@ -110,12 +110,23 @@ def _map_django_relation_field(
     if first_seg in model.fk_columns:
         state.join_cols.append(model.fk_columns[first_seg])
     cur_model: DjangoModelInfo | None = model
-    for rel_seg in segments[:-1]:
+    prev_model: DjangoModelInfo | None = None
+    prev_seg = ""
+    for idx, rel_seg in enumerate(segments[:-1]):
         if cur_model is None:
             break
-        cur_model = call.index.resolve_django_relation_target(cur_model, rel_seg)
-        if cur_model is not None and not cur_model.abstract and rel_seg != segments[-2]:
-            state.extra_accesses.append((cur_model.table, [], [], []))
+        next_model = call.index.resolve_django_relation_target(cur_model, rel_seg)
+        if next_model is not None and not next_model.abstract and idx < len(segments) - 2:
+            inter_joins: list[str] = []
+            if rel_seg in cur_model.fk_columns:
+                inter_joins.append(next_model.pk_column)
+            next_seg = segments[idx + 1]
+            if next_seg in next_model.fk_columns:
+                inter_joins.append(next_model.fk_columns[next_seg])
+            state.extra_accesses.append((next_model.table, [], inter_joins, []))
+        prev_model = cur_model
+        prev_seg = rel_seg
+        cur_model = next_model
 
     if cur_model is not None and not cur_model.abstract:
         leaf = segments[-1]
@@ -123,7 +134,11 @@ def _map_django_relation_field(
         target_conds: list[str] = []
         if not negated:
             _append_literal_condition(target_col, lookup, rhs_node, call.src, target_conds)
-        target_join_cols = [cur_model.pk_column] if first_seg in model.fk_columns else []
+        target_join_cols = (
+            [cur_model.pk_column]
+            if (prev_model is not None and prev_seg in prev_model.fk_columns)
+            else []
+        )
         state.extra_accesses.append((cur_model.table, [target_col], target_join_cols, target_conds))
 
 

@@ -837,7 +837,7 @@ def call_svc(use_sandbox: bool) -> None:
     }
 
 
-def test_non_enum_lowercase_class_attr_not_indexed_as_enum(extract: ExtractFn) -> None:
+def test_non_enum_lowercase_attr_ignored(extract: ExtractFn) -> None:
     data = extract(
         {
             "app.py": """from enum import Enum
@@ -883,3 +883,50 @@ def fetch(url_param: str, cfg, make_url) -> None:
     assert any("parameter 'url_param'" in r for r in reasons)
     assert any("attribute 'cfg.endpoint'" in r for r in reasons)
     assert any("call 'make_url(...)'" in r for r in reasons)
+
+
+def test_concatenated_and_scheme_fstring_urls(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "net.py": """import os
+import requests
+
+API_HOST = os.getenv("API_HOST", "api.example.com")
+
+def run() -> None:
+    requests.get(
+        "https://api.example.com"
+        "/v1/items"
+    )
+    requests.post(f"https://{API_HOST}/v1/orders")
+"""
+        }
+    )
+    calls = {(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("GET", "", "https://api.example.com/v1/items") in calls
+    assert ("POST", "API_HOST", "/v1/orders") in calls
+
+
+def test_self_sdk_and_grpc_variants(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "clients.py": """import os
+import grpc
+from openai import OpenAI
+
+GRPC_ADDR = os.getenv("GRPC_ADDR", "localhost:50051")
+
+class Gateway:
+    def __init__(self) -> None:
+        self.ai = OpenAI()
+        self.stub = OrderServiceStub(grpc.insecure_channel(target=GRPC_ADDR))
+
+    def ask(self) -> None:
+        self.ai.chat.completions.create(model="gpt-4", messages=[])
+        self.stub.GetOrder.with_call(None)
+"""
+        }
+    )
+    calls = {(c["protocol"], c["base"], c["path"]) for c in data["outbound_calls"]}
+    assert ("http", "", "openai/chat.completions.create") in calls
+    assert ("grpc", "GRPC_ADDR", "OrderService/GetOrder") in calls

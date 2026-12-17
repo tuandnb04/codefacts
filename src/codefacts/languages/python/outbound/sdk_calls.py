@@ -20,14 +20,10 @@ from codefacts.languages.python.outbound.context import CallSite, OutboundFileCt
 from codefacts.schema import OutboundCall
 
 
-def _format_sdk_path(sdk_name: str, *parts: str) -> str:
-    joined = ".".join(p for p in parts if p)
-    return f"{sdk_name}/{joined}" if joined else sdk_name
-
-
 def _make_sdk_call(
     file_ctx: OutboundFileCtx, site: CallSite, sdk_name: str, *parts: str
 ) -> OutboundCall:
+    joined = ".".join(p for p in parts if p)
     return OutboundCall(
         file=file_ctx.rel_path,
         line=site.line,
@@ -35,7 +31,7 @@ def _make_sdk_call(
         protocol="http",
         method="CALL",
         base="",
-        path=_format_sdk_path(sdk_name, *parts),
+        path=f"{sdk_name}/{joined}" if joined else sdk_name,
     )
 
 
@@ -139,10 +135,34 @@ def try_sdk_var_call(
     """Handle calls on bound SDK client variables (returns True if handled)."""
     root_parts = root_text.split(".")
     root_base, root_attrs = root_parts[0], root_parts[1:]
-    if root_base not in site.bindings.sdk_vars:
+    if root_base in site.bindings.sdk_vars:
+        sdk_name, service_hint = site.bindings.sdk_vars[root_base]
+    elif root_base == "self" and len(root_parts) >= 2 and site.cls_name:
+        self_attr = root_parts[1]
+        matched = file_ctx.index.resolve_class_member(
+            file_ctx.rel_path,
+            site.cls_name,
+            self_attr,
+            file_ctx.index.outbound.class_sdk_clients_by_file,
+        )
+        if matched is None:
+            attr_type = file_ctx.index.resolve_class_member(
+                file_ctx.rel_path,
+                site.cls_name,
+                self_attr,
+                file_ctx.index.class_attr_types_by_file,
+            )
+            if attr_type:
+                for cand_sdk, cand_spec in file_ctx.specs.items():
+                    if attr_type in cand_spec.client_classes:
+                        matched = (cand_sdk, "")
+                        break
+        if matched is None:
+            return False
+        sdk_name, service_hint = matched
+        root_attrs = root_parts[2:]
+    else:
         return False
-
-    sdk_name, service_hint = site.bindings.sdk_vars[root_base]
     spec = file_ctx.specs[sdk_name]
     if (file_ctx.rel_path, site.fn_short) in file_ctx.index.outbound.dispatch_wrappers_by_file:
         return True

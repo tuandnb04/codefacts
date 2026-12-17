@@ -1049,7 +1049,7 @@ def run(order: Order) -> None:
     assert view_writes[0]["line"] == 4
 
 
-def test_django_manager_substring_field_and_custom_pk_column(extract: ExtractFn) -> None:
+def test_django_manager_and_custom_pk(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": """from django.db import models
@@ -1091,7 +1091,7 @@ def test_raw_sql_boolean_condition_normalized(extract: ExtractFn) -> None:
     assert data["db_accesses"][0]["conditions"] == ["active = true", "deleted = false"]
 
 
-def test_django_meta_classes_do_not_collide_in_model_bindings(extract: ExtractFn) -> None:
+def test_django_meta_model_bindings(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": """from django.db import models
@@ -1115,3 +1115,91 @@ class BetaType:
         }
     )
     assert data["db_accesses"] == []
+
+
+def test_django_fk_instance_methods_and_multihop_joins(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "shop/models.py": """from django.db import models
+
+class User(models.Model):
+    email = models.EmailField()
+
+class Product(models.Model):
+    owner = models.ForeignKey(User, on_delete=models.CASCADE)
+
+class Variant(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE)
+    def is_shipping_required(self) -> bool:
+        return True
+
+class Line(models.Model):
+    variant = models.ForeignKey(Variant, on_delete=models.CASCADE)
+    def check(self) -> None:
+        self.variant.is_shipping_required()
+        self.variant.save()
+""",
+            "shop/views.py": """from shop.models import Line
+
+def run() -> None:
+    Line.objects.filter(variant__product__owner__email="a@b.com").first()
+""",
+        }
+    )
+    dbs = data["db_accesses"]
+    assert not any(
+        d["function"] == "Line.check" and d["table"] == "public.shop_variant" and d["op"] == "read"
+        for d in dbs
+    )
+    assert any(
+        d["function"] == "Line.check" and d["table"] == "public.shop_variant" and d["op"] == "write"
+        for d in dbs
+    )
+    by_tbl = {d["table"]: d for d in dbs if d["file"] == "shop/views.py"}
+    assert by_tbl["public.shop_product"]["join_columns"] == ["id", "owner_id"]
+    assert by_tbl["public.shop_user"]["join_columns"] == ["id"]
+
+
+def test_sql_insert_select_and_negated_where(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "ops.py": """def run(cursor) -> None:
+    cursor.execute("INSERT INTO archive SELECT * FROM orders WHERE status = 'old'")
+    cursor.execute("SELECT id FROM users WHERE NOT status = 'deleted'")
+"""
+        }
+    )
+    by_tbl = {(d["table"], d["op"]): d for d in data["db_accesses"]}
+    assert ("archive", "write") in by_tbl
+    assert ("orders", "read") in by_tbl
+    assert by_tbl[("orders", "read")]["conditions"] == ["status = 'old'"]
+    assert by_tbl[("users", "read")]["filter_columns"] == ["status"]
+    assert by_tbl[("users", "read")]["conditions"] == []
+
+
+def test_non_sa_db_session_ignored_and_mro_mixins(extract: ExtractFn) -> None:
+    no_sa = extract({"plain.py": "def f(db_session):\n    return db_session.query('x')\n"})
+    assert no_sa["db_accesses"] == []
+    assert no_sa["unresolved"] == []
+
+    with_sa = extract(
+        {
+            "sa.py": """from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class TimestampMixin:
+    created_at = Column(String)
+
+class AuditMixin(TimestampMixin):
+    updated_by = Column(String)
+
+class Item(AuditMixin, Base):
+    __tablename__ = "items"
+    id = Column(Integer, primary_key=True)
+"""
+        }
+    )
+    assert with_sa["db_accesses"] == []

@@ -30,7 +30,9 @@ from codefacts.languages.python.ast_utils import (
     walk_scope,
 )
 from codefacts.languages.python.constants import (
+    DJANGO_ENVIRON_URL_METHODS,
     DJANGO_URL_CONFIG_FUNCS,
+    ENVIRONS_METHODS,
     LOGGER_FACTORY_NAMES,
 )
 from codefacts.languages.python.indexing.http_wrappers import index_http_wrappers
@@ -50,6 +52,7 @@ from codefacts.languages.python.indexing.wrappers import (
     index_functions,
 )
 from codefacts.languages.python.patterns import (
+    collect_config_clients,
     is_http_client_ctor,
     is_mounted_config_open,
     is_os_env_call,
@@ -67,8 +70,14 @@ __all__ = [
 _LOGGING_PKG_HINTS = ("logging", "pythonjsonlogger", "structlog", "loguru", "colorlog")
 
 
-def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
-    """Return True if an AST expression reads env vars, config libs, or mounted secret files."""
+def _expr_reads_config(
+    expr: Node,
+    src: bytes,
+    imap: ImportMap,
+    *,
+    starlette_vars: Collection[str] = (),
+    environs_vars: Collection[str] = (),
+) -> bool:
     for sub in walk(expr):
         if sub.type == "subscript":
             val_text = field_text(sub, "value", src)
@@ -83,8 +92,14 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
                 return True
             if is_starlette_or_decouple_ctor(callee, imap, include_callable=True):
                 return True
-            if (imap.has_package("environs") or "environ" in imap.all_modules) and "." in callee:
+            if callee in starlette_vars or callee in environs_vars:
                 return True
+            if "." in callee:
+                obj, attr = callee.rsplit(".", 1)
+                if obj in environs_vars and (
+                    attr in ENVIRONS_METHODS or attr in DJANGO_ENVIRON_URL_METHODS
+                ):
+                    return True
             if is_mounted_config_open(sub, callee, imap, src) is not None:
                 return True
     return False
@@ -324,6 +339,8 @@ def _index_module_assignments(
     index: RepoIndex,
     ctx: AnalyzerContext,
     raw_var_instantiations: list[tuple[str, str, str]],
+    starlette_vars: Collection[str],
+    environs_vars: Collection[str],
 ) -> None:
     imports = index.imports_by_file[rel_path]
     local_consts = dict(index.constants_by_file.get(rel_path, {}))
@@ -344,7 +361,9 @@ def _index_module_assignments(
             local_consts[var_name] = str_val
             index.constants_by_file.setdefault(rel_path, {})[var_name] = str_val
 
-        if _expr_reads_config(right, src, imports):
+        if _expr_reads_config(
+            right, src, imports, starlette_vars=starlette_vars, environs_vars=environs_vars
+        ):
             _record_config_var(rel_path, var_name, index)
         if right.type == "call":
             callee_name = callee_text(right, src)
@@ -378,6 +397,8 @@ def _index_class_definitions(
     raw_class_strings: dict[tuple[str, str, str], str],
     sa_mixin_cols: dict[tuple[str, str], set[str]],
     index: RepoIndex,
+    starlette_vars: Collection[str],
+    environs_vars: Collection[str],
 ) -> None:
     imap = index.imports_by_file.get(rel_path) or ImportMap()
     has_logging_pkg = imap.has_any_package(_LOGGING_PKG_HINTS)
@@ -431,7 +452,9 @@ def _index_class_definitions(
                 index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
-            elif attr_right is not None and _expr_reads_config(attr_right, src, imap):
+            elif attr_right is not None and _expr_reads_config(
+                attr_right, src, imap, starlette_vars=starlette_vars, environs_vars=environs_vars
+            ):
                 index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
@@ -565,7 +588,18 @@ def build_repo_index(
 
     # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
     for rel_path, (src, tree) in trees.items():
-        _index_module_assignments(rel_path, tree, src, index, ctx, raw_var_instantiations)
+        imap = index.imports_by_file[rel_path]
+        starlette_vars, environs_vars = collect_config_clients(tree, src, imap)
+        _index_module_assignments(
+            rel_path,
+            tree,
+            src,
+            index,
+            ctx,
+            raw_var_instantiations,
+            starlette_vars,
+            environs_vars,
+        )
         _index_class_definitions(
             rel_path,
             tree,
@@ -577,6 +611,8 @@ def build_repo_index(
             raw_class_strings,
             sa_mixin_cols,
             index,
+            starlette_vars,
+            environs_vars,
         )
 
     # Re-evaluate module constants once all files' constants are populated (for cross-file imports)
