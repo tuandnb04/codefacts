@@ -20,7 +20,6 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.db.django import extract_django_chain
 from codefacts.languages.python.db.django_resolve import (
@@ -32,6 +31,7 @@ from codefacts.languages.python.db.django_resolve import (
 from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
 from codefacts.languages.python.indexing import RepoIndex
+from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.schema import DbAccess, UnresolvedItem
 from codefacts.sql_extract import SQL_KEYWORDS
 
@@ -55,14 +55,14 @@ _VECTORSTORE_WRITE_METHODS = frozenset(
 _VECTORSTORE_METHODS = _VECTORSTORE_READ_METHODS | _VECTORSTORE_WRITE_METHODS
 _VECTORSTORE_PACKAGES = frozenset(
     {
-        "langchain_google_alloydb_pg",
-        "langchain_postgres",
+        "chromadb",
         "langchain_chroma",
-        "langchain_qdrant",
+        "langchain_google_alloydb_pg",
         "langchain_pinecone",
+        "langchain_postgres",
+        "langchain_qdrant",
         "pgvector",
         "qdrant_client",
-        "chromadb",
     }
 )
 

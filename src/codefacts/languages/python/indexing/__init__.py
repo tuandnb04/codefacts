@@ -1,6 +1,6 @@
 """Pass 1 repository index for Python: ORM models, schemas, wrappers, and helpers."""
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from tree_sitter import Node, Tree
@@ -23,13 +23,7 @@ from codefacts.languages.python.ast_utils import (
     strip_quotes,
     unwrap_assignment,
     walk,
-)
-from codefacts.languages.python.client_specs import (
-    is_http_client_ctor,
-    is_mounted_config_open,
-    is_os_env_call,
-    is_os_environ,
-    is_starlette_or_decouple_ctor,
+    walk_scope,
 )
 from codefacts.languages.python.constants import (
     DJANGO_URL_CONFIG_FUNCS,
@@ -50,6 +44,13 @@ from codefacts.languages.python.indexing.wrappers import (
     index_class_attributes,
     index_fn_param_sdks,
     index_functions,
+)
+from codefacts.languages.python.patterns import (
+    is_http_client_ctor,
+    is_mounted_config_open,
+    is_os_env_call,
+    is_os_environ,
+    is_starlette_or_decouple_ctor,
 )
 
 __all__ = [
@@ -95,7 +96,19 @@ def _expr_creates_http_client(expr: Node, src: bytes, imap: ImportMap) -> bool:
     return False
 
 
-def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
+def _match_schema_from_tables(
+    prefix: str, suffix: str, tables: Sequence[str]
+) -> str | None:
+    if not tables:
+        return None
+    schemas = sorted({t.split(".", 1)[0] for t in tables if "." in t})
+    matches = [s for s in schemas if s.startswith(prefix) and s.endswith(suffix)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _extract_sa_default_schema(
+    tree: Tree, src: bytes, tables: Sequence[str] = ()
+) -> str:
     """Extract default schema from AST `schema_translate_map={None: ...}` if present."""
     for node in walk(tree.root_node):
         dict_node: Node | None = None
@@ -119,7 +132,17 @@ def _extract_sa_default_schema(tree: Tree, src: bytes) -> str:
             if pair_val.type == "string":
                 if not is_fstring(pair_val):
                     return quoted_text(pair_val, src)
-                # Replace dynamic template segments (e.g. org_{slug}) with "default"
+                # Prefer an unambiguous schema from --tables; otherwise substitute "default".
+                text_parts = [
+                    node_text(ch, src)
+                    for ch in pair_val.children
+                    if ch.type == "string_content"
+                ]
+                prefix = text_parts[0] if text_parts else ""
+                suffix = text_parts[-1] if len(text_parts) > 1 else ""
+                matched = _match_schema_from_tables(prefix, suffix, tables)
+                if matched:
+                    return matched
                 parts = [
                     "default" if ch.type == "interpolation" else node_text(ch, src)
                     for ch in pair_val.children
@@ -303,7 +326,7 @@ def _index_class_definitions(
         if body is None:
             continue
         cols = sa_mixin_cols.setdefault((rel_path, class_name), set())
-        for class_stmt in walk(body):
+        for class_stmt in walk_scope(body):
             if class_stmt.type != "assignment":
                 continue
             attr_left = class_stmt.child_by_field_name("left")
@@ -445,7 +468,7 @@ def build_repo_index(
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)
         if not index.orm.sa_default_schema:
-            index.orm.sa_default_schema = _extract_sa_default_schema(tree, src)
+            index.orm.sa_default_schema = _extract_sa_default_schema(tree, src, ctx.tables)
 
     # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
     for rel_path, (src, tree) in trees.items():

@@ -1,3 +1,5 @@
+"""Prompt templates for optional LLM resolution of db_access and log_write items."""
+
 from pathlib import Path
 
 SYSTEM_PROMPT = (

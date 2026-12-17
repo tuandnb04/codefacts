@@ -1,3 +1,5 @@
+"""Static URL expression resolver for Python outbound_calls."""
+
 import re
 from collections.abc import Mapping
 
@@ -74,6 +76,21 @@ def _substitute_format_template(
 
     built = re.sub(r"\{([^}]*)\}", _replace, template).split("?", 1)[0]
     return [(base_out, built)] if base_out else [split_url_base_path(built, config_names)]
+
+
+def _placeholder_hint(rhs_node: Node | None, src: bytes) -> str:
+    if rhs_node is None:
+        return "param"
+    cur = unwrap_parens(rhs_node)
+    if cur is None:
+        return "param"
+    if cur.type == "call":
+        fn = cur.child_by_field_name("function")
+        if fn is not None:
+            return node_text(fn, src).split(".")[-1] or "param"
+    if cur.type == "attribute":
+        return field_text(cur, "attribute", src) or "param"
+    return node_text(cur, src).split(".")[-1] or "param"
 
 
 def _apply_strip(text: str, method: str, chars: str | None) -> str:
@@ -255,9 +272,7 @@ class _UrlResolver:
                 for left_base, left_path in base_cands
                 for _right_base, right_path in right
             ]
-        right_hint = (
-            node_text(rhs_node, self.src).split("(")[0].split(".")[-1] if rhs_node else "param"
-        )
+        right_hint = _placeholder_hint(rhs_node, self.src)
         return [(left_base, f"{left_path}{{{right_hint}}}") for left_base, left_path in base_cands]
 
     def _resolve_binary(

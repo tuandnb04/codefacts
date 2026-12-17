@@ -1,4 +1,6 @@
-from collections import ChainMap
+"""Data models and cross-file symbol resolution for the Python Pass 1 index."""
+
+from collections import ChainMap, deque
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -20,6 +22,7 @@ class DjangoModelInfo:
     fk_target_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
     m2m_target_keys: dict[str, tuple[str, str]] = field(default_factory=dict)
     custom_managers: set[str] = field(default_factory=set)
+    manager_classes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -410,10 +413,10 @@ class RepoIndex:
         if not class_name:
             return []
         result: list[tuple[str, str]] = []
-        queue: list[tuple[str, str]] = [(rel_path, class_name)]
+        queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
         while queue and len(seen) < 24:
-            cur = queue.pop(0)
+            cur = queue.popleft()
             if cur in seen:
                 continue
             seen.add(cur)
@@ -690,6 +693,9 @@ class RepoIndex:
         return names | local_config_names, objects
 
     def resolve_django_write_methods(self, model: DjangoModelInfo) -> set[str]:
-        if model.rel_path:
-            return self.orm.django_write_methods_by_file.get((model.rel_path, model.name), set())
-        return set()
+        if not model.rel_path:
+            return set()
+        methods: set[str] = set()
+        for cls_key in self.iter_class_mro(model.rel_path, model.name):
+            methods.update(self.orm.django_write_methods_by_file.get(cls_key, ()))
+        return methods

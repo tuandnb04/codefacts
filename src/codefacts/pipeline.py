@@ -1,5 +1,6 @@
 """Extraction pipeline orchestrating repo scanning, caching, and analyzers."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from codefacts.analyzer import (
@@ -24,6 +25,7 @@ def extract_repo(
     tables_path: Path | None = None,
     previous_path: Path | None = None,
     llm_complete: CompleteFn | None = None,
+    on_extract_file: Callable[[str], None] | None = None,
 ) -> CodeFactsReport:
     """Extract code facts from a repository, reusing cached facts when --previous is valid."""
     register_builtin_analyzers()
@@ -54,6 +56,7 @@ def extract_repo(
         ctx,
         report,
         needs_schemas=llm_complete is not None and bool(changed_files),
+        on_extract_file=on_extract_file,
     )
     if llm_complete is not None:
         _run_llm(report, ctx, llm_complete, changed_files)
@@ -76,6 +79,7 @@ def _run_analyzers(
     report: CodeFactsReport,
     *,
     needs_schemas: bool = False,
+    on_extract_file: Callable[[str], None] | None = None,
 ) -> None:
     for analyzer in analyzers:
         matched_all = [(rel, p, d) for rel, p, d in files if p.suffix.lower() in analyzer.suffixes]
@@ -88,6 +92,8 @@ def _run_analyzers(
             continue
         analyzer.index_repo(matched_all, ctx)
         for rel, abs_path, _ in matched_changed:
+            if on_extract_file is not None:
+                on_extract_file(rel)
             merge_into_report(report, analyzer.extract_file(rel, abs_path, ctx))
 
 

@@ -27,6 +27,8 @@ codefacts score facts.json --truth truth.json
 
 ## Benchmarks and Demo
 
+Benchmarks expect the reference repositories (`saleor`, `dispatch`, `microservices-demo`, and `spring-petclinic-microservices` at their pinned commits) under `../demorepos`:
+
 ```bash
 make bench
 make bench-llm   # needs CODEFACTS_LLM_HOOK=module:callable

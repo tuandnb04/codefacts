@@ -1,3 +1,5 @@
+"""Pass 1 transitive indexing of Python HTTP wrapper functions and methods."""
+
 from collections.abc import Callable
 
 from tree_sitter import Node, Tree
@@ -14,10 +16,11 @@ from codefacts.languages.python.ast_utils import (
     parse_imports,
     quoted_text,
     walk,
+    walk_scope,
 )
-from codefacts.languages.python.client_specs import extract_http_method_and_url
 from codefacts.languages.python.constants import HTTP_WRAPPER_LIBS
 from codefacts.languages.python.indexing.models import HttpWrapperSpec, RepoIndex
+from codefacts.languages.python.patterns import extract_http_method_and_url
 from codefacts.ts_utils import HTTP_METHODS
 
 
@@ -201,7 +204,7 @@ def index_http_wrappers(
             call_params = raw_params[1:]
             if not call_params:
                 continue
-            calls = [n for n in walk(method_body) if n.type == "call"]
+            calls = [n for n in walk_scope(method_body) if n.type == "call"]
             class_entries.append(
                 (
                     (rel_path, class_name, method_name),
@@ -252,7 +255,7 @@ def index_http_wrappers(
             body = node.child_by_field_name("body")
             if body is None or not raw_params or raw_params[0] in ("self", "cls"):
                 continue
-            calls = [n for n in walk(body) if n.type == "call"]
+            calls = [n for n in walk_scope(body) if n.type == "call"]
             mod_entries.append(
                 ((rel_path, fn_name), raw_params, calls, rel_path, src, imap, "", scan_direct)
             )

@@ -281,3 +281,22 @@ def test_xml_log_formats(
     assert "ignored_comment" not in text
     for sub in expected_substrings:
         assert sub in text
+
+
+def test_nested_function_extra_subscript_does_not_leak(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "svc.py": """import logging
+logger = logging.getLogger(__name__)
+
+def outer() -> None:
+    extra = {"outer_key": 1}
+    def inner() -> None:
+        extra["leaked_key"] = 2
+    logger.info("msg", extra=extra)
+"""
+        }
+    )
+    names = {f["name"] for lw in data["log_writes"] for f in lw["fields"]}
+    assert "outer_key" in names
+    assert "leaked_key" not in names

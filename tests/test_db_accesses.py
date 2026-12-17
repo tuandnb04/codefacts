@@ -880,3 +880,54 @@ def run(session: Session) -> None:
     q_users = [d for d in dbs if d["table"] == "users" and d["filter_columns"] == ["id"]]
     assert q_orders and "status = 'open'" in q_orders[0]["conditions"]
     assert len(q_users) == 2
+
+
+def test_sa_func_count_and_multi_var_sa2_chain(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa_extra.py": """from sqlalchemy import Column, Integer, String, func, select
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+
+def run(session: Session) -> None:
+    _ = session.query(func.count(Order)).scalar()
+    stmt1 = select(Order).where(Order.status == "open")
+    stmt2 = stmt1.where(Order.id == 1)
+    session.execute(stmt2)
+"""
+        }
+    )
+    dbs = data["db_accesses"]
+    assert len(dbs) == 2
+    assert any(d["filter_columns"] == ["id", "status"] for d in dbs)
+
+
+def test_method_local_does_not_leak_and_non_write_prefix(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app/models.py": """from django.db import models
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
+    total_net_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    total = models.Field(net_amount_field="total_net_amount")
+
+    def create_context(self) -> dict:
+        local_val = "SHOULD_NOT_BE_ENUM"
+        return {"v": local_val}
+""",
+            "app/views.py": """from app.models import Order
+
+def run() -> None:
+    Order.objects.create_context()
+""",
+        }
+    )
+    assert not any(d["op"] == "write" for d in data["db_accesses"])

@@ -1,4 +1,5 @@
-import re
+"""Pass 1 ORM model, relation, manager, and queryset indexing for Django and SQLAlchemy."""
+
 from pathlib import Path
 
 from tree_sitter import Node
@@ -9,7 +10,10 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
     camel_to_snake,
+    extract_from_queryset_arg,
+    extract_generic_type_arg,
     field_text,
+    is_fstring,
     iter_assignments,
     iter_named_assignments,
     node_text,
@@ -31,10 +35,6 @@ SA_BASE_HINTS = frozenset({"Base", "DeclarativeBase", "DeclarativeBaseNoMeta"})
 _DJANGO_WRITE_ATTR_CALLS = frozenset(
     {"create", "bulk_create", "update", "bulk_update", "delete", "_raw_delete"}
 )
-_COMPOSITE_DJANGO_FIELDS: dict[str, tuple[str, ...]] = {
-    "MoneyField": ("_amount", "_currency"),
-    "TaxedMoneyField": ("_net_amount", "_gross_amount", "_currency"),
-}
 
 
 def _body_has_sa_markers(body: Node | None, src: bytes) -> bool:
@@ -205,7 +205,7 @@ def _parse_django_fields(
                         if qs_cls:
                             mgr_cls = qs_cls
                 if mgr_cls:
-                    info.custom_managers.add(mgr_cls)
+                    info.manager_classes.add(mgr_cls)
             continue
         if "primary_key" in kw and node_text(kw["primary_key"], src) == "True":
             info.pk_column = fname
@@ -218,11 +218,17 @@ def _parse_django_fields(
         elif short_fn == "ManyToManyField":
             info.fields.add(fname)
             _register_relation_raw(pos, kw, src, info, raw_m2m, fname, raw_reverse_specs)
-        elif short_fn in _COMPOSITE_DJANGO_FIELDS:
-            info.fields.add(fname)
-            info.fields.update(f"{fname}{suffix}" for suffix in _COMPOSITE_DJANGO_FIELDS[short_fn])
         else:
             info.fields.add(fname)
+            for kw_name, kw_val in kw.items():
+                if (
+                    kw_name.endswith("_field")
+                    and kw_val.type == "string"
+                    and not is_fstring(kw_val)
+                ):
+                    backing = quoted_text(kw_val, src)
+                    if backing:
+                        info.fields.add(backing)
 
 
 def _resolve_dj_string_target(
@@ -403,7 +409,7 @@ def _propagate_django_inheritance(index: RepoIndex) -> None:
         for (rel_path, cname), info in index.orm.django_models_by_file.items():
             for base_rel, base_name in index.class_bases_by_file.get((rel_path, cname), ()):
                 parent = index.orm.django_models_by_file.get((base_rel, base_name))
-                if parent is None:
+                if parent is None or not parent.abstract:
                     continue
                 if not parent.fields.issubset(info.fields):
                     info.fields |= parent.fields
@@ -527,39 +533,36 @@ def _index_querysets_and_bindings(
 ) -> None:
     for (m_rel, mname), info in index.orm.django_models_by_file.items():
         dj_imap = index.imports_by_file.get(m_rel)
-        for mgr in sorted(info.custom_managers):
-            if mgr != "objects":
-                mgr_target = index.resolve_symbol_target(m_rel, mgr, dj_imap)
-                key_target = mgr_target if mgr_target is not None else (m_rel, mgr)
-                index.orm.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
+        for mgr in sorted(info.manager_classes):
+            mgr_target = index.resolve_symbol_target(m_rel, mgr, dj_imap)
+            key_target = mgr_target if mgr_target is not None else (m_rel, mgr)
+            index.orm.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
     for rel_path, cls_node, src, bases in raw_classes:
         cname = field_text(cls_node, "name", src)
-        super_txt = field_text(cls_node, "superclasses", src)
+        super_node = cls_node.child_by_field_name("superclasses")
+        super_txt = node_text(super_node, src)
         qs_imap = index.imports_by_file.get(rel_path)
         if (
             any(b in ("QuerySet", "Manager") for b in bases)
             or "QuerySet[" in super_txt
             or "Manager[" in super_txt
         ):
-            m_sub = re.search(
-                r"(?:QuerySet|Manager)\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", super_txt
+            target_model_name = extract_generic_type_arg(
+                super_node, ("QuerySet", "Manager"), src
             )
-            if m_sub:
-                model_info = index.resolve_django_model(m_sub.group(1), rel_path, qs_imap)
+            if target_model_name:
+                model_info = index.resolve_django_model(target_model_name, rel_path, qs_imap)
                 if model_info is not None:
                     index.orm.queryset_models_by_file.setdefault(
                         (rel_path, cname), (model_info.rel_path, model_info.name)
                     )
-            if (
-                rel_path,
-                cname,
-            ) in index.orm.queryset_models_by_file and "from_queryset(" in super_txt:
-                m_fq = re.search(r"from_queryset\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", super_txt)
-                if m_fq:
-                    fq_target = index.resolve_symbol_target(rel_path, m_fq.group(1), qs_imap) or (
+            if (rel_path, cname) in index.orm.queryset_models_by_file:
+                fq_name = extract_from_queryset_arg(super_node, src)
+                if fq_name:
+                    fq_target = index.resolve_symbol_target(rel_path, fq_name, qs_imap) or (
                         rel_path,
-                        m_fq.group(1),
+                        fq_name,
                     )
                     index.orm.queryset_models_by_file.setdefault(
                         fq_target, index.orm.queryset_models_by_file[(rel_path, cname)]

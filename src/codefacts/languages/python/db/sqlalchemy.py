@@ -1,3 +1,7 @@
+"""SQLAlchemy 1.x and 2.0 ORM/Core query and session write extraction."""
+
+from collections.abc import Mapping
+
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
@@ -13,10 +17,10 @@ from codefacts.languages.python.ast_utils import (
     unwrap_parens,
     walk,
 )
-from codefacts.languages.python.client_specs import is_http_client_ctor
 from codefacts.languages.python.db.common import DbCallContext, literal_str
 from codefacts.languages.python.db.sql import extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import SqlAlchemyModelInfo
+from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.sql_extract import SQL_KEYWORDS
 
 _SA_WRITE_TERMINALS = frozenset({"delete", "update"})
@@ -114,11 +118,31 @@ def _is_sqlalchemy_session_var(
     return False
 
 
+def _resolve_sa_arg_model(arg: Node, call: DbCallContext) -> SqlAlchemyModelInfo | None:
+    unwrapped = unwrap_parens(arg)
+    if unwrapped is None:
+        return None
+    if unwrapped.type in ("identifier", "attribute"):
+        ref = _normalize_model_ref(node_text(unwrapped, call.src).strip(), call.imap)
+        return call.index.resolve_sa_model(ref, call.rel_path, call.imap)
+    if unwrapped.type == "call":
+        direct = call.index.resolve_sa_model(
+            callee_text(unwrapped, call.src), call.rel_path, call.imap
+        )
+        if direct is not None:
+            return direct
+        pos_args, _ = call_args(unwrapped)
+        for sub_arg in pos_args:
+            found = _resolve_sa_arg_model(sub_arg, call)
+            if found is not None:
+                return found
+    return None
+
+
 def _resolve_sa_expr_model(expr: Node, call: DbCallContext) -> SqlAlchemyModelInfo | None:
     src, scope, index, rel_path, imap = call.src, call.scope, call.index, call.rel_path, call.imap
     if expr.type == "call":
-        model_ref = callee_text(expr, src)
-        return index.resolve_sa_model(model_ref, rel_path, imap)
+        return index.resolve_sa_model(callee_text(expr, src), rel_path, imap)
     if expr.type == "identifier":
         var_name = node_text(expr, src)
         if var_name in scope.param_types:
@@ -128,17 +152,14 @@ def _resolve_sa_expr_model(expr: Node, call: DbCallContext) -> SqlAlchemyModelIn
         if var_name in scope.var_exprs:
             for raw_rhs in scope.var_exprs[var_name]:
                 rhs = unwrap_parens(raw_rhs) or raw_rhs
-                rhs_text = node_text(rhs, src)
-                model_ref = rhs_text.split("(")[0].strip()
-                resolved = index.resolve_sa_model(model_ref, rel_path, imap)
+                resolved = _resolve_sa_arg_model(rhs, call)
                 if resolved is not None:
                     return resolved
                 if rhs.type == "call":
                     _root_rhs, steps_rhs = unwind_call_chain(rhs, src)
                     for step_name, _, step_pos, _ in steps_rhs:
                         if step_name in ("query", "get", "scalars", "scalar") and step_pos:
-                            query_ref = node_text(step_pos[0], src).split("(")[0].strip()
-                            resolved = index.resolve_sa_model(query_ref, rel_path, imap)
+                            resolved = _resolve_sa_arg_model(step_pos[0], call)
                             if resolved is not None:
                                 return resolved
         return index.guess_sa_model(var_name, rel_path, imap)
@@ -353,30 +374,29 @@ def _collect_sa2_chain(
     src: bytes,
     scope: FunctionScope,
     depth: int = 0,
-    var_idx: int | None = None,
+    var_limits: Mapping[str, int] | None = None,
 ) -> tuple[Node, list[CallStep]] | None:
     """Resolve a SQLAlchemy 2.0 statement across multi-step variable reassignments."""
     if depth > 6:
         return None
+    limits = var_limits if var_limits is not None else {}
     # In SA 2.0, `stmt = select(T); stmt = stmt.where(...)` stores reassignments sequentially
-    # in `scope.var_exprs[var]`; walk backwards via `var_idx` to reconstruct the chain
+    # in `scope.var_exprs[var]`; walk backwards per variable via `var_limits`.
     if expr_node.type == "identifier":
         var_name = node_text(expr_node, src)
         rhs_list = scope.var_exprs.get(var_name, [])
-        if not rhs_list:
+        limit = limits.get(var_name, len(rhs_list))
+        if limit <= 0 or not rhs_list:
             return None
-        pos_idx = (len(rhs_list) - 1) if var_idx is None else var_idx
-        if pos_idx < 0:
-            return None
-        prev_idx = pos_idx - 1 if pos_idx > 0 else None
-        return _collect_sa2_chain(rhs_list[pos_idx], src, scope, depth + 1, var_idx=prev_idx)
+        next_limits = {**limits, var_name: limit - 1}
+        return _collect_sa2_chain(rhs_list[limit - 1], src, scope, depth + 1, next_limits)
     if expr_node.type != "call":
         return None
     root, steps = unwind_call_chain(expr_node, src)
     if root.type == "identifier":
         var_name = node_text(root, src)
         if var_name in scope.var_exprs:
-            base = _collect_sa2_chain(root, src, scope, depth + 1, var_idx=var_idx)
+            base = _collect_sa2_chain(root, src, scope, depth + 1, limits)
             if base is not None:
                 base_root, base_steps = base
                 return base_root, base_steps + steps
@@ -486,8 +506,7 @@ def _handle_sa_query(
     sa_models_in_query: list[SqlAlchemyModelInfo] = []
     seen_keys: set[tuple[str, str]] = set()
     for arg in first_pos:
-        arg_text = _normalize_model_ref(node_text(arg, call.src).split("(")[-1].strip(), call.imap)
-        resolved = call.index.resolve_sa_model(arg_text, call.rel_path, call.imap)
+        resolved = _resolve_sa_arg_model(arg, call)
         if resolved is not None and (resolved.rel_path, resolved.name) not in seen_keys:
             seen_keys.add((resolved.rel_path, resolved.name))
             sa_models_in_query.append(resolved)

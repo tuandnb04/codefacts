@@ -8,8 +8,6 @@ from codefacts.analyzer import FileEntry
 
 SKIP_DIRS = frozenset(
     {
-        ".git",
-        ".venv",
         "venv",
         "node_modules",
         "site-packages",
@@ -22,14 +20,7 @@ SKIP_DIRS = frozenset(
         "testdata",
         "migrations",
         "revisions",
-        ".semgrep",
         "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tox",
-        ".nox",
-        ".eggs",
     }
 )
 

@@ -1,3 +1,5 @@
+"""Extract config_reads from Python env vars, config libraries, and mounted secret files."""
+
 from collections.abc import Mapping
 
 from tree_sitter import Node, Tree
@@ -17,19 +19,19 @@ from codefacts.languages.python.ast_utils import (
     unwrap_assignment,
     walk,
 )
-from codefacts.languages.python.client_specs import (
-    is_environs_ctor,
-    is_mounted_config_open,
-    is_os_env_call,
-    is_os_environ,
-    is_starlette_or_decouple_ctor,
-)
 from codefacts.languages.python.constants import (
     CONFIG_LIB_MODULES,
     DJANGO_URL_CONFIG_FUNCS,
 )
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.indexing.models import EnvWrapperSpec
+from codefacts.languages.python.patterns import (
+    is_environs_ctor,
+    is_mounted_config_open,
+    is_os_env_call,
+    is_os_environ,
+    is_starlette_or_decouple_ctor,
+)
 from codefacts.schema import ConfigRead
 
 _ENVIRONS_METHODS = frozenset(
@@ -143,8 +145,14 @@ def _is_env_write(subscript_node: Node) -> bool:
     return parent.type == "delete_statement"
 
 
-def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imap: ImportMap) -> bool:
-    """Return True if an `if 'VAR' in os.environ:` body reads os.environ['VAR'] or .get('VAR')."""
+def _if_body_reads_var(
+    cmp_node: Node,
+    var_name: str,
+    src: bytes,
+    imap: ImportMap,
+    consts: Mapping[str, str],
+) -> bool:
+    """Return True if an `if 'VAR' in os.environ:` body reads os.environ['VAR'] or os.getenv."""
     cur: Node | None = cmp_node.parent
     while cur is not None and cur.type in (
         "boolean_operator",
@@ -164,22 +172,17 @@ def _if_body_reads_var(cmp_node: Node, var_name: str, src: bytes, imap: ImportMa
             if (
                 is_os_environ(target_text, imap)
                 and key_node is not None
-                and key_node.type == "string"
-                and quoted_text(key_node, src) == var_name
+                and eval_string_expr(key_node, src, consts) == var_name
             ):
                 return True
         elif sub.type == "call":
             fn_node = sub.child_by_field_name("function")
-            if fn_node is not None and fn_node.type == "attribute":
-                obj_text, attr_text = attr_parts(fn_node, src)
-                if is_os_environ(obj_text, imap) and attr_text in ("get", "setdefault"):
-                    pos_args, _ = call_args(sub)
-                    if (
-                        pos_args
-                        and pos_args[0].type == "string"
-                        and quoted_text(pos_args[0], src) == var_name
-                    ):
-                        return True
+            fn_text = node_text(fn_node, src)
+            if is_os_env_call(fn_node, fn_text, imap, src):
+                pos_args, kw_args = call_args(sub)
+                arg_node = pos_args[0] if pos_args else kw_args.get("key")
+                if arg_node is not None and eval_string_expr(arg_node, src, consts) == var_name:
+                    return True
     return False
 
 
@@ -414,11 +417,13 @@ class _ConfigExtractor:
     def _handle_comparison(self, node: Node, line: int) -> None:
         if len(node.named_children) < 2:
             return
-        lhs, rhs = node.named_children[0], node.named_children[-1]
-        if not is_os_environ(node_text(rhs, self.src), self.imap) or lhs.type != "string":
+        if not any(not ch.is_named and ch.type in ("in", "not in") for ch in node.children):
             return
-        var = quoted_text(lhs, self.src)
-        if var and not _if_body_reads_var(node, var, self.src, self.imap):
+        lhs, rhs = node.named_children[0], node.named_children[-1]
+        if not is_os_environ(node_text(rhs, self.src), self.imap):
+            return
+        var = eval_string_expr(lhs, self.src, self.consts)
+        if var and not _if_body_reads_var(node, var, self.src, self.imap, self.consts):
             self._record(
                 line, _assigned_name(node, self.src, self.consts) or var, var, required=False
             )

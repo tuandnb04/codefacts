@@ -1,3 +1,5 @@
+"""Raw SQL expression resolution and sqlglot delegation for Python DB extractors."""
+
 import re
 
 from tree_sitter import Node

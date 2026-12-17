@@ -1,4 +1,5 @@
-import re
+"""Pass 1 indexing of Python wrapper functions, class attributes, and SDK parameter bindings."""
+
 from collections import ChainMap
 
 from tree_sitter import Node, Tree
@@ -12,6 +13,7 @@ from codefacts.languages.python.ast_utils import (
     collect_scope,
     enclosing_class_name,
     eval_string_expr,
+    extract_generic_type_arg,
     field_text,
     iter_assignments,
     iter_dict_literal_entries,
@@ -24,12 +26,11 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     unwrap_assignment,
     walk,
+    walk_scope,
 )
 from codefacts.languages.python.client_specs import (
+    PythonSdkSpec,
     active_sdk_specs,
-    is_http_client_ctor,
-    is_os_env_call,
-    is_os_environ,
     match_sdk_ctor,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
@@ -39,6 +40,11 @@ from codefacts.languages.python.indexing.models import (
     LogFieldTemplate,
     RepoIndex,
     SdkFactorySpec,
+)
+from codefacts.languages.python.patterns import (
+    is_http_client_ctor,
+    is_os_env_call,
+    is_os_environ,
 )
 from codefacts.registry import SdkSpec, get_sdk_specs
 from codefacts.sql_extract import SQL_KEYWORDS
@@ -82,7 +88,7 @@ def _index_env_wrapper(
     if not valid_params:
         return
     matched_param: str | None = None
-    for sub in walk(body):
+    for sub in walk_scope(body):
         if sub.type == "call":
             fn_node = sub.child_by_field_name("function")
             fn_text = node_text(fn_node, src)
@@ -130,8 +136,13 @@ def _index_dispatch_wrapper(
     src: bytes,
     index: RepoIndex,
 ) -> None:
-    dispatch_methods = {m for spec in active_specs.values() for m in spec.dispatch_methods}
-    for call_node in walk(body):
+    dispatch_methods = {
+        m
+        for spec in active_specs.values()
+        if isinstance(spec, PythonSdkSpec)
+        for m in spec.dispatch_methods
+    }
+    for call_node in walk_scope(body):
         if call_node.type != "call":
             continue
         callee_node = call_node.child_by_field_name("function")
@@ -174,7 +185,7 @@ def _index_logger_factory(
 ) -> None:
     if not imap.has_any_package(LOGGER_IMPORT_MODULES):
         return
-    for sub in walk(body):
+    for sub in walk_scope(body):
         if sub.type != "call":
             continue
         callee_short = callee_text(sub, src).split(".")[-1]
@@ -308,12 +319,10 @@ class _FileWrapperIndexer:
         if ret_type_node is not None:
             ret_type_str = node_text(ret_type_node, self.src)
             if "QuerySet" in ret_type_str:
-                match_qs = re.search(
-                    r"QuerySet\[[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\]", ret_type_str
-                )
-                if match_qs:
+                qs_model_name = extract_generic_type_arg(ret_type_node, ("QuerySet",), self.src)
+                if qs_model_name:
                     model_info = self.index.resolve_django_model(
-                        match_qs.group(1), self.rel_path, self.imap
+                        qs_model_name, self.rel_path, self.imap
                     )
                     if model_info is not None:
                         m_key = (model_info.rel_path, model_info.name)
@@ -448,7 +457,7 @@ class _FileWrapperIndexer:
         cls_scope_name: str,
     ) -> None:
         returns = [
-            ret for ret in walk(body) if ret.type == "return_statement" and ret.named_children
+            ret for ret in walk_scope(body) if ret.type == "return_statement" and ret.named_children
         ]
         if not returns:
             return
@@ -484,7 +493,7 @@ def _index_init_assignments(
 ) -> None:
     file_consts = index.resolve_consts_for_file(rel_path, imap)
     cfg_names, _ = index.resolve_config_scope(rel_path, imap, set())
-    for sub in walk(method_body):
+    for sub in walk_scope(method_body):
         if sub.type != "assignment":
             continue
         assign_left = sub.child_by_field_name("left")
@@ -554,7 +563,7 @@ def _index_class_field(
 def _index_class_extra(
     method_body: Node, rel_path: str, class_name: str, src: bytes, index: RepoIndex
 ) -> None:
-    for sub in walk(method_body):
+    for sub in walk_scope(method_body):
         if sub.type == "return_statement" and sub.named_children:
             ret_val = sub.named_children[0]
             if ret_val.type == "dictionary":
@@ -602,7 +611,7 @@ def _collect_local_sdks(
     index: RepoIndex,
 ) -> dict[str, tuple[str, str]]:
     local_sdks: dict[str, tuple[str, str]] = {}
-    for sub in walk(body):
+    for sub in walk_scope(body):
         if sub.type != "assignment":
             continue
         pair = named_assignment(sub, src)
@@ -655,7 +664,7 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
             local_sdks = _collect_local_sdks(body, rel_path, imap, active_specs, src, index)
             if not local_sdks:
                 continue
-            for sub in walk(body):
+            for sub in walk_scope(body):
                 if sub.type != "call":
                     continue
                 callee = callee_text(sub, src).split(".")[-1]

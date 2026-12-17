@@ -4,6 +4,7 @@ from pathlib import Path
 
 from codefacts.analyzer import AnalyzerContext, FileEntry, FileFacts
 from codefacts.languages.python.ast_utils import PY_LANGUAGE, ScopeCache, parse_imports
+from codefacts.languages.python.client_specs import register_builtin_sdks
 from codefacts.languages.python.config_extractor import extract_config_reads
 from codefacts.languages.python.db import extract_db_accesses
 from codefacts.languages.python.indexing import RepoIndex, build_repo_index
@@ -12,16 +13,20 @@ from codefacts.languages.python.outbound import extract_outbound_calls
 from codefacts.llm.snippets import SnippetLanguageSpec, register_snippet_language
 from codefacts.ts_utils import TreeCache
 
-register_snippet_language(
-    (".py",),
-    SnippetLanguageSpec(
-        language=PY_LANGUAGE,
-        func_types=frozenset({"function_definition"}),
-        class_types=frozenset({"class_definition"}),
-        import_types=frozenset({"import_statement", "import_from_statement"}),
-        wrapper_types=frozenset({"decorated_definition"}),
-    ),
-)
+
+def register_python_builtins() -> None:
+    """Register built-in Python SDK specs and LLM snippet language rules."""
+    register_builtin_sdks()
+    register_snippet_language(
+        (".py",),
+        SnippetLanguageSpec(
+            language=PY_LANGUAGE,
+            func_types=frozenset({"function_definition"}),
+            class_types=frozenset({"class_definition"}),
+            import_types=frozenset({"import_statement", "import_from_statement"}),
+            wrapper_types=frozenset({"decorated_definition"}),
+        ),
+    )
 
 
 class PythonAnalyzer:
@@ -30,6 +35,7 @@ class PythonAnalyzer:
     suffixes: frozenset[str] = frozenset({".py"})
 
     def __init__(self) -> None:
+        register_python_builtins()
         self._trees = TreeCache(PY_LANGUAGE)
         self._index = RepoIndex()
 

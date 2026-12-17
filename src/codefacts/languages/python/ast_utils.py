@@ -40,6 +40,8 @@ __all__ = [
     "enclosing_function",
     "enclosing_scope_node",
     "eval_string_expr",
+    "extract_from_queryset_arg",
+    "extract_generic_type_arg",
     "field_text",
     "ident_tokens",
     "is_fstring",
@@ -491,6 +493,49 @@ def clean_type_annotation(text: str) -> str:
         inner = m.group(1).split(",")[0].strip()
         t = strip_quotes(inner)
     return t.split(".")[-1].strip()
+
+
+def extract_generic_type_arg(
+    node: Node | None,
+    container_names: Iterable[str],
+    src: bytes,
+) -> str:
+    """Extract the inner type argument name from `Container[T]` or `Container['T']` AST nodes."""
+    if node is None:
+        return ""
+    targets = set(container_names)
+    for cur in walk(node):
+        if cur.type == "subscript":
+            val = cur.child_by_field_name("value")
+            sub = cur.child_by_field_name("subscript")
+            if (
+                val is not None
+                and sub is not None
+                and node_text(val, src).split(".")[-1] in targets
+            ):
+                return strip_quotes(node_text(sub, src)).split(".")[-1].strip()
+        elif cur.type == "generic_type":
+            named = cur.named_children
+            if len(named) >= 2 and node_text(named[0], src).split(".")[-1] in targets:
+                type_param = named[1]
+                if type_param.named_children:
+                    inner = type_param.named_children[0]
+                    return strip_quotes(node_text(inner, src)).split(".")[-1].strip()
+    return ""
+
+
+def extract_from_queryset_arg(superclasses: Node | None, src: bytes) -> str:
+    """Extract `QS` from `Manager.from_queryset(QS)` in a class superclasses AST node."""
+    if superclasses is None:
+        return ""
+    for cur in walk(superclasses):
+        if cur.type != "call":
+            continue
+        if callee_text(cur, src).split(".")[-1] == "from_queryset":
+            pos_args, _ = call_args(cur)
+            if pos_args and pos_args[0].type in ("identifier", "attribute"):
+                return node_text(pos_args[0], src).strip()
+    return ""
 
 
 @dataclass

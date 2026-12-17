@@ -279,3 +279,19 @@ x = e.bool("NOT_DJANGO_ENVIRON")
     assert by_var["DATABASE_URL"]["name"] == "DATABASES.default"
     assert by_var["CUSTOM_CACHE_URL"]["name"] == "CACHES.default"
     assert "NOT_DJANGO_ENVIRON" not in by_var
+
+
+def test_environ_in_guard_with_getenv_and_non_in_comparison(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+if "FEATURE_Y" in os.environ:
+    FLAG_Y = os.getenv("FEATURE_Y", "off")
+IS_EQ = "NOT_IN_OP" == os.environ
+"""
+        }
+    )
+    by_var = [c for c in data["config_reads"] if c["variable"] == "FEATURE_Y"]
+    assert len(by_var) == 1
+    assert by_var[0]["name"] == "FLAG_Y"
+    assert not any(c["variable"] == "NOT_IN_OP" for c in data["config_reads"])

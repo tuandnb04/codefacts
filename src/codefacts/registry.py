@@ -16,40 +16,12 @@ class SdkSpec:
     imports: tuple[str, ...]
     client_classes: tuple[str, ...] = ()
     factory_funcs: tuple[str, ...] = ()
-    module_call_style: bool = False  # e.g. stripe.Customer.create(...)
-    chained_resource_style: bool = (
-        False  # e.g. gateway.transaction.sale(...) or client.chat.completions.create(...)
-    )
-    class_suffixes: tuple[str, ...] = ()
+    module_call_style: bool = False
+    chained_resource_style: bool = False
     service_arg_idx: int | None = None
-    subresource_attrs: frozenset[str] = field(default_factory=frozenset)
-    subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
-    dispatch_methods: frozenset[str] = field(default_factory=frozenset)
     terminal_method: str = ""
-    infer_untyped_dispatch: bool = False
-    url_constants: tuple[tuple[str, str], ...] = ()
     allow_methods: frozenset[str] = field(default_factory=frozenset)
-    deny_methods: frozenset[str] = field(
-        default_factory=lambda: frozenset(
-            {
-                "get",
-                "keys",
-                "items",
-                "values",
-                "update",
-                "pop",
-                "copy",
-                "append",
-                "extend",
-                "format",
-                "strip",
-                "lower",
-                "upper",
-                "close",
-                "__init__",
-            }
-        )
-    )
+    deny_methods: frozenset[str] = field(default_factory=frozenset)
     language: str = "python"
 
 

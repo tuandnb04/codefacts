@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Self, cast
 
 
-@dataclass(frozen=True)
+@dataclass
 class DbAccess:
     file: str
     line: int
@@ -18,9 +18,9 @@ class DbAccess:
     found_by: str = "rule"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "filter_columns", sorted(set(self.filter_columns)))
-        object.__setattr__(self, "join_columns", sorted(set(self.join_columns)))
-        object.__setattr__(self, "conditions", sorted(set(self.conditions)))
+        self.filter_columns = sorted(set(self.filter_columns))
+        self.join_columns = sorted(set(self.join_columns))
+        self.conditions = sorted(set(self.conditions))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -54,7 +54,7 @@ class LogField:
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class LogWrite:
     file: str
     line: int

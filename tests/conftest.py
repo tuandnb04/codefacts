@@ -5,6 +5,12 @@ from typing import Any, Protocol
 import pytest
 
 from codefacts.cli import main
+from codefacts.languages import register_builtin_analyzers
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _register_builtins() -> None:
+    register_builtin_analyzers()
 
 
 class ExtractFn(Protocol):

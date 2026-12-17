@@ -19,7 +19,7 @@ from codefacts.languages.python.ast_utils import (
     unwind_call_chain,
     walk,
 )
-from codefacts.languages.python.client_specs import active_sdk_specs, extract_http_method_and_url
+from codefacts.languages.python.client_specs import PythonSdkSpec, active_sdk_specs
 from codefacts.languages.python.constants import (
     AMQP_PACKAGES,
     HTTP_LIBS,
@@ -35,13 +35,17 @@ from codefacts.languages.python.outbound.sdk_calls import (
     try_sdk_var_call,
 )
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
+from codefacts.languages.python.patterns import (
+    HTTP_REQUEST_METHODS,
+    extract_http_method_and_url,
+    is_framework_http_client,
+)
 from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
 from codefacts.ts_utils import HTTP_METHODS
 
 __all__ = ["extract_outbound_calls"]
 
-_IMPLICIT_HTTP_CLIENT_FRAMEWORKS = frozenset({"locust"})
 _REDIS_CMDS = frozenset(
     {
         "get",
@@ -209,12 +213,6 @@ def _handle_class_http_wrapper(
     return True
 
 
-def _is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
-    return any(imap.has_package(fw) for fw in _IMPLICIT_HTTP_CLIENT_FRAMEWORKS) and (
-        root_text == "self.client" or root_text.endswith(".client")
-    )
-
-
 def _handle_http_client_call(
     root_text: str,
     steps: list[CallStep],
@@ -238,10 +236,10 @@ def _handle_http_client_call(
         or root_text in file_ctx.local_http_symbols
         or root_text in site.bindings.local_http_clients
         or is_self_http_client
-        or _is_framework_http_client(root_text, file_ctx.imap)
+        or is_framework_http_client(root_text, file_ctx.imap)
     )
     http_step = next(
-        (s for s in steps if s[0] in HTTP_METHODS or s[0] == "send_request"),
+        (s for s in steps if s[0] in HTTP_METHODS or s[0] in HTTP_REQUEST_METHODS),
         None,
     )
     if not (is_http_receiver and http_step is not None):
@@ -253,7 +251,7 @@ def _handle_http_client_call(
         step_pos_args,
         step_kwargs,
         file_ctx.src,
-        request_attrs=("request", "send_request"),
+        request_attrs=tuple(sorted(HTTP_REQUEST_METHODS)),
     )
 
     if self_client_pair is not None:
@@ -395,7 +393,10 @@ def extract_outbound_calls(
     specs = get_sdk_specs("python")
     active_specs = active_sdk_specs(specs, imap)
     sdk_url_consts: dict[str, str] = {
-        k: v for sdk_spec in active_specs.values() for k, v in sdk_spec.url_constants
+        k: v
+        for sdk_spec in active_specs.values()
+        if isinstance(sdk_spec, PythonSdkSpec)
+        for k, v in sdk_spec.url_constants
     }
 
     config_names, config_objects = index.resolve_config_scope(rel_path, imap, local_config_names)

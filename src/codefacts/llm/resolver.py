@@ -11,7 +11,7 @@ from codefacts.analyzer import AnalyzerContext, CompleteFn
 from codefacts.llm.prompts import DB_RESOLVE_PROMPT, LOG_LINEAGE_PROMPT, SYSTEM_PROMPT
 from codefacts.llm.snippets import SnippetCutter
 from codefacts.schema import CodeFactsReport, DbAccess, LogField, LogWrite, UnresolvedItem
-from codefacts.ts_utils import camel_to_snake
+from codefacts.ts_utils import ident_tokens
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
 MAX_SCHEMA_TABLES = 40
@@ -49,6 +49,7 @@ def resolve_with_llm(
     stats = LlmStats()
     scope_files = set(report.files) if changed_files is None else changed_files
     allowed = _build_allowed_schema(ctx)
+    schema_ctx = AnalyzerContext(root=ctx.root, tables=sorted(allowed))
     cutter = SnippetCutter(ctx.root)
 
     existing_db = {(d.file, d.line, d.op, d.table) for d in report.db_accesses}
@@ -90,7 +91,9 @@ def resolve_with_llm(
             # Drop anything outside the indexed schema to avoid hallucinations
             if isinstance(task, _UnresolvedTask):
                 if task.item.kind == "db_access":
-                    new_items = _build_db_items(parsed, task.item, fn_name, allowed, existing_db)
+                    new_items = _build_db_items(
+                        parsed, task.item, fn_name, allowed, schema_ctx, existing_db
+                    )
                     if new_items:
                         report.db_accesses.extend(new_items)
                         file_tables = tables_by_file.setdefault(t_file, set())
@@ -99,7 +102,7 @@ def resolve_with_llm(
                         resolved_unresolved.add(task.item)
                 elif task.item.kind == "log_write":
                     new_lw = _build_log_write(
-                        parsed, task.item, fn_name, allowed, existing_log_locs
+                        parsed, task.item, fn_name, allowed, schema_ctx, existing_log_locs
                     )
                     if new_lw is not None:
                         report.log_writes.append(new_lw)
@@ -107,7 +110,7 @@ def resolve_with_llm(
                         resolved_unresolved.add(task.item)
             else:
                 stats.enriched_log_fields += _enrich_log_lineage(
-                    parsed, task.index, task.log_write, allowed, report
+                    parsed, task.index, task.log_write, allowed, schema_ctx, report
                 )
 
     if resolved_unresolved:
@@ -221,19 +224,14 @@ def _format_relevant_schema(
 ) -> str:
     if not allowed:
         return "(no schema available)"
-    raw_tokens = _IDENT_RE.findall(rel_path + " " + snippet)
-    tokens: set[str] = set()
-    for tok in raw_tokens:
-        tokens.add(tok.lower())
-        tokens.update(p for p in camel_to_snake(tok).split("_") if p)
+    tokens = ident_tokens(rel_path + " " + snippet)
 
     co_tables = same_file_tables or set()
     scored: list[tuple[int, str]] = []
     for tbl in sorted(allowed):
         bare = tbl.split(".")[-1].lower()
         score = 4 if tbl in co_tables else 0
-        no_app = bare.split("_", 1)[-1] if "_" in bare else bare
-        if bare in tokens or bare.replace("_", "") in tokens or no_app in tokens:
+        if bare in tokens or bare.replace("_", "") in tokens:
             score += 3
         else:
             part_hits = sum(1 for p in bare.split("_") if len(p) > 2 and p in tokens)
@@ -252,20 +250,18 @@ def _format_relevant_schema(
     return "\n".join(lines)
 
 
-def _resolve_table_name(raw_table: str, allowed: dict[str, set[str]]) -> str | None:
+def _resolve_table_name(
+    raw_table: str, allowed: dict[str, set[str]], schema_ctx: AnalyzerContext
+) -> str | None:
     cleaned = raw_table.strip()
-    if not cleaned:
+    if not cleaned or not allowed:
         return None
-    if cleaned in allowed:
-        return cleaned
-    bare = cleaned.split(".")[-1]
-    matches = [t for t in allowed if t.split(".")[-1] == bare]
-    if len(matches) == 1:
-        return matches[0]
-    return None
+    return schema_ctx.resolve_table(cleaned, strict_whitelist=True)
 
 
-def _resolve_column_lineage(raw_from: str, allowed: dict[str, set[str]]) -> str:
+def _resolve_column_lineage(
+    raw_from: str, allowed: dict[str, set[str]], schema_ctx: AnalyzerContext
+) -> str:
     cleaned = raw_from.strip()
     if not cleaned or "." not in cleaned:
         return ""
@@ -273,7 +269,7 @@ def _resolve_column_lineage(raw_from: str, allowed: dict[str, set[str]]) -> str:
     col = col.strip()
     if not col:
         return ""
-    resolved_table = _resolve_table_name(raw_table, allowed)
+    resolved_table = _resolve_table_name(raw_table, allowed, schema_ctx)
     if resolved_table is None:
         return ""
     cols = allowed[resolved_table]
@@ -339,6 +335,7 @@ def _build_db_items(
     unresolved_item: UnresolvedItem,
     fn_name: str,
     allowed: dict[str, set[str]],
+    schema_ctx: AnalyzerContext,
     existing_keys: set[tuple[str, int, str, str]],
 ) -> list[DbAccess]:
     built: list[DbAccess] = []
@@ -347,7 +344,7 @@ def _build_db_items(
         raw_table = item.get("table")
         if op not in ("read", "write") or not isinstance(raw_table, str):
             continue
-        table = _resolve_table_name(raw_table, allowed)
+        table = _resolve_table_name(raw_table, allowed, schema_ctx)
         if table is None:
             continue
         key = (unresolved_item.file, unresolved_item.line, op, table)
@@ -371,14 +368,20 @@ def _build_db_items(
     return built
 
 
-def _parse_log_fields(items: list[dict[str, Any]], allowed: dict[str, set[str]]) -> list[LogField]:
+def _parse_log_fields(
+    items: list[dict[str, Any]],
+    allowed: dict[str, set[str]],
+    schema_ctx: AnalyzerContext,
+) -> list[LogField]:
     fields: list[LogField] = []
     for entry in items:
         name = entry.get("name")
         raw_from = entry.get("from", "")
         if isinstance(name, str) and name.strip():
             lineage = (
-                _resolve_column_lineage(raw_from, allowed) if isinstance(raw_from, str) else ""
+                _resolve_column_lineage(raw_from, allowed, schema_ctx)
+                if isinstance(raw_from, str)
+                else ""
             )
             fields.append(LogField(name=name.strip(), from_=lineage))
     return fields
@@ -389,11 +392,12 @@ def _build_log_write(
     unresolved_item: UnresolvedItem,
     fn_name: str,
     allowed: dict[str, set[str]],
+    schema_ctx: AnalyzerContext,
     existing_log_locs: set[tuple[str, int]],
 ) -> LogWrite | None:
     if (unresolved_item.file, unresolved_item.line) in existing_log_locs:
         return None
-    new_fields = _parse_log_fields(items, allowed)
+    new_fields = _parse_log_fields(items, allowed, schema_ctx)
     if not new_fields:
         return None
     existing_log_locs.add((unresolved_item.file, unresolved_item.line))
@@ -411,9 +415,12 @@ def _enrich_log_lineage(
     log_idx: int,
     log_write: LogWrite,
     allowed: dict[str, set[str]],
+    schema_ctx: AnalyzerContext,
     report: CodeFactsReport,
 ) -> int:
-    lineage_map = {f.name: f.from_ for f in _parse_log_fields(items, allowed) if f.from_}
+    lineage_map = {
+        f.name: f.from_ for f in _parse_log_fields(items, allowed, schema_ctx) if f.from_
+    }
     if not lineage_map:
         return 0
     enriched = 0

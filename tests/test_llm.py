@@ -560,3 +560,22 @@ def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:
     enriched_fields = {f.name: f.from_ for f in report.log_writes[0].fields}
     assert enriched_fields["email"] == "invoices.email"
     assert enriched_fields["bad_from"] == ""
+
+
+def test_llm_bare_table_prefers_public_schema(tmp_path: Path) -> None:
+    (tmp_path / "svc.py").write_text(
+        "def run(sql):\n    return db.execute(sql)\n", encoding="utf-8"
+    )
+    ctx = AnalyzerContext(
+        root=tmp_path,
+        tables=["audit.orders", "public.orders"],
+        table_schemas={"audit.orders": {"id"}, "public.orders": {"id"}},
+    )
+    report = CodeFactsReport(
+        analyzer_version="v1",
+        files={"svc.py": "sha256:1"},
+        unresolved=[UnresolvedItem(file="svc.py", line=2, kind="db_access", reason="dyn")],
+    )
+    stats = resolve_with_llm(report, ctx, lambda _s, _u: '[{"op": "read", "table": "orders"}]')
+    assert stats.resolved_db == 1
+    assert report.db_accesses[0].table == "public.orders"

@@ -1,3 +1,5 @@
+"""Django ORM target model resolution across managers, QuerySets, and relations."""
+
 from collections.abc import Mapping
 
 from tree_sitter import Node
@@ -377,9 +379,12 @@ def _resolve_identifier_expr(
             if rhs_model is not None:
                 return rhs_model
             if not for_queryset:
-                rhs_text = node_text(rhs, src)
-                if ".through" not in rhs_text and not _is_non_queryset_rhs(rhs, src):
-                    model_ref = rhs_text.split("(")[0].strip()
+                model_ref = ""
+                if rhs.type == "call":
+                    model_ref = callee_text(rhs, src)
+                elif rhs.type in ("identifier", "attribute"):
+                    model_ref = node_text(rhs, src)
+                if model_ref and ".through" not in model_ref and not _is_non_queryset_rhs(rhs, src):
                     resolved = index.resolve_django_model(model_ref, rel_path, imap)
                     if resolved is not None:
                         return resolved

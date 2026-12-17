@@ -1,3 +1,5 @@
+"""Client SDK and dynamic dispatch-wrapper call resolution for Python outbound_calls."""
+
 from tree_sitter import Node
 
 from codefacts.languages.python.ast_utils import (
@@ -9,6 +11,7 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     unwind_call_chain,
 )
+from codefacts.languages.python.client_specs import DEFAULT_PYTHON_DENY_METHODS, PythonSdkSpec
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
 from codefacts.schema import OutboundCall
 
@@ -62,7 +65,7 @@ def _dispatch_call_target(
         sdk_name, service = site.bindings.sdk_vars[inner_root_name]
         return _make_sdk_call(file_ctx, site, sdk_name, service, resource, method_name)
     for sdk_name, spec in file_ctx.active_specs.items():
-        if not spec.infer_untyped_dispatch:
+        if not (isinstance(spec, PythonSdkSpec) and spec.infer_untyped_dispatch):
             continue
         service = next(
             (val[1] for val in site.bindings.sdk_vars.values() if val[0] == sdk_name and val[1]),
@@ -152,12 +155,21 @@ def try_sdk_var_call(
         return True
 
     call_attr = last_attr if spec.chained_resource_style else steps[0][0]
-    is_subresource = bool(service_hint and service_hint in spec.subresource_attrs)
+    subresource_attrs = (
+        spec.subresource_attrs if isinstance(spec, PythonSdkSpec) else frozenset()
+    )
+    subresource_allow = (
+        spec.subresource_allow_methods if isinstance(spec, PythonSdkSpec) else frozenset()
+    )
+    is_subresource = bool(service_hint and service_hint in subresource_attrs)
     if is_subresource:
-        if spec.subresource_allow_methods and call_attr not in spec.subresource_allow_methods:
+        if subresource_allow and call_attr not in subresource_allow:
             return True
     else:
-        if call_attr in spec.deny_methods:
+        deny = spec.deny_methods or (
+            DEFAULT_PYTHON_DENY_METHODS if not spec.allow_methods else frozenset()
+        )
+        if call_attr in deny:
             return True
         if spec.allow_methods and call_attr not in spec.allow_methods:
             return True
@@ -183,9 +195,10 @@ def try_module_sdk_call(
     for sdk_name, spec in file_ctx.active_specs.items():
         if not (spec.module_call_style and root_base in spec.imports):
             continue
-        if last_attr in spec.deny_methods or (
-            spec.allow_methods and last_attr not in spec.allow_methods
-        ):
+        deny = spec.deny_methods or (
+            DEFAULT_PYTHON_DENY_METHODS if not spec.allow_methods else frozenset()
+        )
+        if last_attr in deny or (spec.allow_methods and last_attr not in spec.allow_methods):
             return True
         sub_parts = root_attrs + [step[0] for step in steps]
         file_ctx.calls.append(_make_sdk_call(file_ctx, site, sdk_name, *sub_parts))

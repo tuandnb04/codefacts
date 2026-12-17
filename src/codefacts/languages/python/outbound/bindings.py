@@ -1,3 +1,5 @@
+"""Scope-level client binding resolution for HTTP, gRPC, messaging, and SDKs."""
+
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -13,7 +15,7 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     walk_scope,
 )
-from codefacts.languages.python.client_specs import is_http_client_ctor, match_sdk_ctor
+from codefacts.languages.python.client_specs import PythonSdkSpec, match_sdk_ctor
 from codefacts.languages.python.constants import AMQP_PACKAGES, KAFKA_PACKAGES, REDIS_PACKAGES
 from codefacts.languages.python.indexing.wrappers import (
     resolve_chained_sdk_factory,
@@ -21,6 +23,7 @@ from codefacts.languages.python.indexing.wrappers import (
 )
 from codefacts.languages.python.outbound.context import OutboundFileCtx, ScopeBindings
 from codefacts.languages.python.outbound.url_resolver import resolve_url_candidates
+from codefacts.languages.python.patterns import is_http_client_ctor
 
 _GRPC_CHANNEL_CTORS = (
     "grpc.insecure_channel",
@@ -171,9 +174,10 @@ def _bind_sdk_subresource(
         return False
     sdk_name, svc_hint = bindings.sdk_vars[obj_text]
     cur_spec = file_ctx.specs.get(sdk_name)
-    if cur_spec is not None and (
-        cur_spec.chained_resource_style or res_text in cur_spec.subresource_attrs
-    ):
+    subresource_attrs = (
+        cur_spec.subresource_attrs if isinstance(cur_spec, PythonSdkSpec) else frozenset()
+    )
+    if cur_spec is not None and (cur_spec.chained_resource_style or res_text in subresource_attrs):
         new_hint = f"{svc_hint}.{res_text}" if svc_hint else res_text
         bindings.sdk_vars[target_name] = (sdk_name, new_hint)
         return True
@@ -247,8 +251,10 @@ def _bind_sdk_client(
         bindings.sdk_vars[target_name] = (matched_sdk, svc_hint)
     else:
         for sdk_name, sdk_spec in file_ctx.active_specs.items():
-            if sdk_spec.class_suffixes and any(
-                callee_short.endswith(suf) for suf in sdk_spec.class_suffixes
+            if (
+                isinstance(sdk_spec, PythonSdkSpec)
+                and sdk_spec.class_suffixes
+                and any(callee_short.endswith(suf) for suf in sdk_spec.class_suffixes)
             ):
                 bindings.sdk_vars[target_name] = (sdk_name, callee_short)
                 break

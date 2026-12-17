@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from scripts.demo_microservices import build_service_graph
 
+from codefacts.languages.python.client_specs import PythonSdkSpec
 from codefacts.registry import SdkSpec, get_sdk_specs, register_sdk_spec, unregister_sdk_spec
 from tests.conftest import ExtractFn
 
@@ -618,7 +619,7 @@ def test_builtin_general_sdks(extract: ExtractFn, code: str, expected_path: str)
 
 def test_sdk_terminal_method_and_untyped_dispatch(extract: ExtractFn) -> None:
     register_sdk_spec(
-        SdkSpec(
+        PythonSdkSpec(
             name="builder_sdk",
             imports=("builder_sdk",),
             factory_funcs=("builder_sdk.build",),
