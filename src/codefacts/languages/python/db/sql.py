@@ -169,7 +169,12 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
             )
             if builder_hit is not None:
                 return builder_hit[1]
-        if fn_short == "text":
+        sym_mod, sym_orig = call.imap.symbols.get(fn_ref, ("", ""))
+        if fn_short == "text" or (
+            "." not in fn_ref
+            and (sym_mod == "sqlalchemy" or sym_mod.startswith("sqlalchemy."))
+            and sym_orig == "text"
+        ):
             pos, _ = call_args(cur)
             if pos:
                 return resolve_sql_expr(pos[0], call, depth=depth + 1)

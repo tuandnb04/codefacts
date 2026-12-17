@@ -105,9 +105,15 @@ def _resolve_where_scope_table(
     parent = where.parent
     if not isinstance(parent, (sql_exp.Select, sql_exp.Update, sql_exp.Delete)):
         return fallback_single
+    from_arg = parent.args.get("from_")
+    if from_arg is None:
+        from_arg = parent.args.get("from")
+    from_tbl = _unwrap_from_table(parent)
+    has_non_real_source = (from_tbl is not None and from_tbl.name in cte_names) or (
+        isinstance(from_arg, sql_exp.From) and isinstance(from_arg.this, sql_exp.Subquery)
+    )
     local_tbls: list[str] = []
     candidates: list[sql_exp.Table] = []
-    from_tbl = _unwrap_from_table(parent)
     if from_tbl is not None:
         candidates.append(from_tbl)
     this_node = parent.args.get("this")
@@ -122,7 +128,11 @@ def _resolve_where_scope_table(
         if resolved:
             local_tbls.append(resolved)
     unique_local = list(dict.fromkeys(local_tbls))
-    return unique_local[0] if len(unique_local) == 1 else fallback_single
+    if len(unique_local) == 1:
+        return unique_local[0] if not has_non_real_source else ""
+    if not unique_local:
+        return "" if has_non_real_source else fallback_single
+    return ""
 
 
 def _is_negated_in_where(node: sql_exp.Expr, where: sql_exp.Where) -> bool:
@@ -275,7 +285,9 @@ def _collect_write_tables(
     parsed: sql_exp.Expr, cte_names: set[str], ctx: AnalyzerContext
 ) -> set[str]:
     write_tables: set[str] = set()
-    for stmt in parsed.find_all(sql_exp.Insert, sql_exp.Update, sql_exp.Delete, sql_exp.Merge):
+    for stmt in parsed.find_all(
+        sql_exp.Insert, sql_exp.Update, sql_exp.Delete, sql_exp.Merge, sql_exp.Create
+    ):
         target = stmt.this
         if isinstance(target, sql_exp.Schema):
             target = target.this

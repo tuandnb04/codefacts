@@ -532,3 +532,29 @@ def load(name: str) -> str:
     assert by_var["/run/secrets/db_password"]["name"] == "A"
     assert by_var["/run/secrets/api_key"]["name"] == "B"
     assert len([u for u in data["unresolved"] if u["kind"] == "config_read"]) == 1
+
+
+def test_pydantic_annotated_or_default_and_trailing_slash_dir(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+from pathlib import Path
+from typing import Annotated
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+class Cfg(BaseSettings):
+    token: Annotated[str, Field(alias="API_TOKEN_ANN")]
+    opt: Annotated[str, Field(default="abc", validation_alias="OPT_ANN")]
+
+FALLBACK = os.getenv("FALLBACK_VAR") or "default_fb"
+DIR_ONLY = Path("/run/secrets/").is_dir()
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert "/run/secrets/" not in by_var
+    assert by_var["API_TOKEN_ANN"]["required"] is True
+    assert by_var["OPT_ANN"]["required"] is False
+    assert by_var["OPT_ANN"]["default"] == "abc"
+    assert by_var["FALLBACK_VAR"]["default"] == "default_fb"

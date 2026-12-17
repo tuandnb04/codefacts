@@ -130,11 +130,17 @@ def _collect_sa_var_aliases(call: DbCallContext) -> dict[str, SqlAlchemyModelInf
         fn_node = rhs.child_by_field_name("function")
         fn_text = callee_text(rhs, call.src)
         fn_short = fn_text.split(".")[-1]
-        if fn_short == "aliased":
-            sym_mod, sym_orig = call.imap.symbols.get(fn_text, ("", ""))
+        sym_mod, sym_orig = call.imap.symbols.get(fn_text, ("", ""))
+        is_sa_aliased = (
+            (fn_short == "aliased" and (not sym_mod or sym_mod.startswith("sqlalchemy")))
+            or (
+                "." not in fn_text
+                and (sym_mod == "sqlalchemy" or sym_mod.startswith("sqlalchemy."))
+                and sym_orig == "aliased"
+            )
+        )
+        if is_sa_aliased:
             if "." in fn_text or sym_orig == "aliased" or call.imap.has_package("sqlalchemy"):
-                if sym_mod and not sym_mod.startswith("sqlalchemy"):
-                    continue
                 pos_args, _ = call_args(rhs)
                 if pos_args:
                     resolved = _resolve_sa_arg_model(pos_args[0], call, resolve_aliases=False)
@@ -438,6 +444,8 @@ def _collect_sa_chain_clauses(
                 lit = literal_str(value_node, call.src)
                 if lit is not None:
                     conditions.append(f"{key} = {lit}")
+        elif step_name == "get" and (pos_args or "ident" in kw_args):
+            filter_cols.append(primary.pk_column)
         elif step_name in ("join", "outerjoin") and pos_args:
             _append_joined_model(pos_args[0], primary, call, join_cols, joined_models)
             if len(pos_args) >= 2:

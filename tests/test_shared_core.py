@@ -161,3 +161,16 @@ def test_scanner_skips_django_tests_py(tmp_path: Path) -> None:
     (tmp_path / "app" / "views.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "app" / "tests.py").write_text("x = 2\n", encoding="utf-8")
     assert [rel for rel, _, _ in collect_files(tmp_path)] == ["app/views.py"]
+
+
+def test_deep_string_concat_and_tables_bom(tmp_path: Path) -> None:
+    from codefacts.pipeline import extract_repo
+    from codefacts.scanner import load_tables
+
+    deep_add = " + ".join(['"a"'] * 1200)
+    (tmp_path / "deep.py").write_text(f"S = {deep_add}\n", encoding="utf-8")
+    tables_file = tmp_path / "tables.txt"
+    tables_file.write_bytes(b"\xef\xbb\xbfpublic.orders\r\npublic.items\r\n")
+    assert load_tables(tables_file) == ["public.orders", "public.items"]
+    report = extract_repo(tmp_path, tables_path=tables_file)
+    assert report.complete is True

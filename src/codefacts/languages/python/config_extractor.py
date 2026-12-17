@@ -155,6 +155,60 @@ def _if_body_reads_var(
     return False
 
 
+def _extract_field_call_meta(
+    field_call: Node,
+    default_var: str,
+    src: bytes,
+    consts: Mapping[str, str],
+) -> tuple[list[str], bool, str, bool]:
+    field_pos_args, field_kwargs = call_args(field_call)
+    var_names: list[str] = []
+    has_explicit_alias = False
+    for alias_key in ("env", "validation_alias", "alias"):
+        if alias_key not in field_kwargs:
+            continue
+        alias_node = field_kwargs[alias_key]
+        alias_val = eval_string_expr(alias_node, src, consts)
+        if alias_val:
+            var_names = [alias_val]
+            has_explicit_alias = True
+            break
+        if (
+            alias_node.type == "call"
+            and callee_text(alias_node, src).split(".")[-1] == "AliasChoices"
+        ):
+            choice_pos, _ = call_args(alias_node)
+            choices = [v for a in choice_pos if (v := eval_string_expr(a, src, consts))]
+            if choices:
+                var_names = choices
+                has_explicit_alias = True
+                break
+    if not var_names:
+        var_names = [default_var]
+
+    default_val = ""
+    if "default" in field_kwargs:
+        default_val = extract_literal_default(field_kwargs["default"], src, consts)
+        required = False
+    elif "default_factory" in field_kwargs:
+        required = False
+    elif field_pos_args and node_text(field_pos_args[0], src) != "...":
+        default_val = extract_literal_default(field_pos_args[0], src, consts)
+        required = False
+    else:
+        required = True
+    return var_names, required, default_val, has_explicit_alias
+
+
+def _find_annotated_field_call(type_node: Node | None, src: bytes) -> Node | None:
+    if type_node is None or "Annotated" not in node_text(type_node, src):
+        return None
+    for sub in walk(type_node):
+        if sub.type == "call" and callee_text(sub, src).split(".")[-1] == "Field":
+            return sub
+    return None
+
+
 def _parse_pydantic_field(
     stmt: Node,
     env_prefix: str,
@@ -177,7 +231,23 @@ def _parse_pydantic_field(
 
     right = expr.child_by_field_name("right")
     var_name = f"{env_prefix}{field_name.upper()}"
+    ann_field = _find_annotated_field_call(type_node, src)
     if right is None:
+        if ann_field is not None:
+            var_names, required, default_val, _ = _extract_field_call_meta(
+                ann_field, var_name, src, consts
+            )
+            return [
+                ConfigRead(
+                    file=rel_path,
+                    line=stmt.start_point[0] + 1,
+                    name=field_name,
+                    variable=v,
+                    required=required,
+                    default=default_val,
+                )
+                for v in var_names
+            ]
         return [
             ConfigRead(
                 file=rel_path,
@@ -191,52 +261,33 @@ def _parse_pydantic_field(
 
     is_field_call = right.type == "call" and callee_text(right, src).split(".")[-1] == "Field"
     if not is_field_call:
+        var_names = (
+            _extract_field_call_meta(ann_field, var_name, src, consts)[0]
+            if ann_field is not None
+            else [var_name]
+        )
+        default_val = extract_literal_default(right, src, consts)
         return [
             ConfigRead(
                 file=rel_path,
                 line=stmt.start_point[0] + 1,
                 name=field_name,
-                variable=var_name,
+                variable=v,
                 required=False,
-                default=extract_literal_default(right, src, consts),
+                default=default_val,
             )
+            for v in var_names
         ]
 
-    field_pos_args, field_kwargs = call_args(right)
-    var_names: list[str] = []
-    for alias_key in ("env", "validation_alias", "alias"):
-        if alias_key not in field_kwargs:
-            continue
-        alias_node = field_kwargs[alias_key]
-        alias_val = eval_string_expr(alias_node, src, consts)
-        if alias_val:
-            var_names = [alias_val]
-            break
-        if (
-            alias_node.type == "call"
-            and callee_text(alias_node, src).split(".")[-1] == "AliasChoices"
-        ):
-            choice_pos, _ = call_args(alias_node)
-            choices = [
-                v for a in choice_pos if (v := eval_string_expr(a, src, consts))
-            ]
-            if choices:
-                var_names = choices
-                break
-    if not var_names:
-        var_names = [var_name]
-
-    default_val = ""
-    if "default" in field_kwargs:
-        default_val = extract_literal_default(field_kwargs["default"], src, consts)
-        required = False
-    elif "default_factory" in field_kwargs:
-        required = False
-    elif field_pos_args and node_text(field_pos_args[0], src) != "...":
-        default_val = extract_literal_default(field_pos_args[0], src, consts)
-        required = False
-    else:
-        required = True
+    var_names, required, default_val, has_alias = _extract_field_call_meta(
+        right, var_name, src, consts
+    )
+    if not has_alias and ann_field is not None:
+        ann_vars, _, _, ann_has_alias = _extract_field_call_meta(
+            ann_field, var_name, src, consts
+        )
+        if ann_has_alias:
+            var_names = ann_vars
 
     return [
         ConfigRead(
@@ -341,6 +392,21 @@ def _record_env(
         if default_node is not None
         else ""
     )
+    if default_node is None and not default_required:
+        cur = node
+        while cur.parent is not None and cur.parent.type == "parenthesized_expression":
+            cur = cur.parent
+        parent = cur.parent
+        if (
+            parent is not None
+            and parent.type == "boolean_operator"
+            and parent.child_by_field_name("left") == cur
+        ):
+            op = parent.child_by_field_name("operator")
+            if op is not None and node_text(op, state.src) == "or":
+                default = extract_literal_default(
+                    parent.child_by_field_name("right"), state.src, active_consts
+                )
     required = False if default_node is not None else default_required
     name = _assigned_name(node, state.src, active_consts) or var
     _record(state, line, name, var, required=required, default=default)

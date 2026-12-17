@@ -364,7 +364,9 @@ def resolve_mounted_config_open(
             target_node: Node = outer_node
         else:
             target_node = call_node
-        if base_path.startswith(MOUNTED_CONFIG_PREFIXES):
+        if base_path.startswith(MOUNTED_CONFIG_PREFIXES) and (
+            base_path.rstrip("/") not in _MOUNTED_CONFIG_ROOTS
+        ):
             return base_path, target_node
         return None, None
     if arg0.type == "string" and is_fstring(arg0):

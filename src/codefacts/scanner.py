@@ -65,5 +65,5 @@ def load_tables(tables_path: Path | None) -> list[str]:
     """Load optional schema.table whitelist from --tables (one name per line)."""
     if tables_path is None:
         return []
-    lines = tables_path.read_text(encoding="utf-8").splitlines()
+    lines = tables_path.read_text(encoding="utf-8-sig").splitlines()
     return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]

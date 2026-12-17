@@ -1484,3 +1484,41 @@ async def run(conn: sqlite3.Connection, order: Order) -> None:
         for d in dbs
     )
     assert sum(1 for d in dbs if d["table"] == "public.app_order" and d["op"] == "write") >= 4
+
+
+def test_sa_aliased_text_query_get_and_sql_ctas_cte_computed(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "m.py": """import sqlite3
+from sqlalchemy import Column, Integer, String, select, text as sa_text
+from sqlalchemy.orm import DeclarativeBase, Session, aliased as sa_aliased
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+
+def run(db: Session, conn: sqlite3.Connection) -> None:
+    O = sa_aliased(Order)
+    db.execute(select(O).where(O.status == "open"))
+    db.execute(sa_text("SELECT * FROM orders WHERE status = 'paid'"))
+    db.query(Order).get(1)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE report AS SELECT * FROM orders WHERE status = 'new'")
+    cur.execute(
+        "WITH summary AS (SELECT user_id, count(*) AS cnt FROM orders GROUP BY user_id) "
+        "SELECT * FROM summary WHERE cnt > 5"
+    )
+""",
+        }
+    )
+    by_line = {d["line"]: d for d in data["db_accesses"]}
+    assert by_line[15]["conditions"] == ["status = 'open'"]
+    assert by_line[16]["conditions"] == ["status = 'paid'"]
+    assert by_line[17]["filter_columns"] == ["id"]
+    ctas = [d for d in data["db_accesses"] if d["line"] == 19]
+    assert {(d["table"], d["op"]) for d in ctas} == {("report", "write"), ("orders", "read")}
+    assert by_line[20]["filter_columns"] == []

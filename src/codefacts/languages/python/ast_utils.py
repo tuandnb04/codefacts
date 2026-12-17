@@ -368,35 +368,37 @@ def eval_string_expr(
     """Evaluate a static string expression (plain, concatenated, parenthesized, +)."""
     if node is None:
         return None
-    if node.type == "parenthesized_expression":
-        return (
-            eval_string_expr(node.named_children[0], src, consts)
-            if node.named_children
-            else None
-        )
-    if node.type == "string":
-        if is_fstring(node):
-            return None
-        return quoted_text(node, src)
-    if node.type == "concatenated_string":
-        parts: list[str] = []
-        for ch in node.named_children:
-            sub = eval_string_expr(ch, src, consts)
-            if sub is None:
+    parts: list[str] = []
+    stack: list[Node] = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "parenthesized_expression":
+            if not cur.named_children:
                 return None
-            parts.append(sub)
-        return "".join(parts)
-    if node.type == "binary_operator":
-        op = node.child_by_field_name("operator")
-        if op is not None and node_text(op, src) == "+":
-            left = eval_string_expr(node.child_by_field_name("left"), src, consts)
-            right = eval_string_expr(node.child_by_field_name("right"), src, consts)
-            if left is not None and right is not None:
-                return left + right
-        return None
-    if node.type == "identifier" and consts is not None:
-        return consts.get(node_text(node, src))
-    return None
+            stack.append(cur.named_children[0])
+        elif cur.type == "string":
+            if is_fstring(cur):
+                return None
+            parts.append(quoted_text(cur, src))
+        elif cur.type == "concatenated_string":
+            for ch in reversed(cur.named_children):
+                stack.append(ch)
+        elif cur.type == "binary_operator":
+            op = cur.child_by_field_name("operator")
+            left_n = cur.child_by_field_name("left")
+            right_n = cur.child_by_field_name("right")
+            if op is None or node_text(op, src) != "+" or left_n is None or right_n is None:
+                return None
+            stack.append(right_n)
+            stack.append(left_n)
+        elif cur.type == "identifier" and consts is not None:
+            val = consts.get(node_text(cur, src))
+            if val is None:
+                return None
+            parts.append(val)
+        else:
+            return None
+    return "".join(parts)
 
 
 @dataclass(slots=True)
