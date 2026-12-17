@@ -78,7 +78,7 @@ def _expr_reads_config(expr: Node, src: bytes, imap: ImportMap) -> bool:
                 return True
             if is_starlette_or_decouple_ctor(callee, imap, include_callable=True):
                 return True
-            if imap.has_package("environs") and "." in callee:
+            if (imap.has_package("environs") or "environ" in imap.all_modules) and "." in callee:
                 return True
             if is_mounted_config_open(sub, callee, imap, src) is not None:
                 return True
@@ -179,7 +179,7 @@ def _index_sa_core_table(
     schema_name = (
         quoted_text(table_kwargs["schema"], src)
         if "schema" in table_kwargs
-        else index.sa_default_schema
+        else index.orm.sa_default_schema
     )
     raw_full = f"{schema_name}.{raw_table}" if schema_name else raw_table
     resolved_table = ctx.resolve_table(raw_full, strict_whitelist=False) or raw_full
@@ -206,14 +206,14 @@ def _index_sa_core_table(
         pk_column=pk_col,
         columns=columns,
     )
-    index.sa_models_by_file[(rel_path, var_name)] = sa_info
-    index.sa_models_by_name.setdefault(var_name, []).append(sa_info)
+    index.orm.sa_models_by_file[(rel_path, var_name)] = sa_info
+    index.orm.sa_models_by_name.setdefault(var_name, []).append(sa_info)
 
 
 def _record_config_var(rel_path: str, var_name: str, index: RepoIndex) -> None:
-    index.config_vars_by_file.setdefault(rel_path, set()).add(var_name)
+    index.config.vars_by_file.setdefault(rel_path, set()).add(var_name)
     if _is_django_settings_file(rel_path):
-        index.django_settings_vars.add(var_name)
+        index.config.django_settings_vars.add(var_name)
 
 
 def _index_module_assignments(
@@ -252,14 +252,14 @@ def _index_module_assignments(
             if callee_short in ("declarative_base", "as_declarative") and imports.has_package(
                 "sqlalchemy"
             ):
-                index.sa_base_classes_by_file.setdefault(rel_path, set()).add(var_name)
+                index.orm.sa_base_classes_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short in LOGGER_FACTORY_NAMES:
-                index.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
+                index.logs.logger_vars_by_file.setdefault(rel_path, set()).add(var_name)
             if callee_short and callee_short[0].isupper():
                 raw_var_instantiations.append((rel_path, var_name, callee_name))
 
         if _expr_creates_http_client(right, src, imports):
-            index.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
+            index.outbound.http_client_symbols_by_file.setdefault(rel_path, set()).add(var_name)
 
 
 def _index_class_definitions(
@@ -287,7 +287,7 @@ def _index_class_definitions(
         if has_logging_pkg and any(
             base == "Formatter" or base.endswith("Formatter") for base in bases
         ):
-            index.formatter_classes_by_file.setdefault(rel_path, set()).add(class_name)
+            index.logs.formatter_classes_by_file.setdefault(rel_path, set()).add(class_name)
         if any(base in PYDANTIC_BASES for base in bases):
             pydantic_classes.setdefault(rel_path, set()).add(class_name)
 
@@ -295,7 +295,9 @@ def _index_class_definitions(
             node, "superclasses", src
         )
         if is_base_settings:
-            index.pydantic_settings_classes_by_file.setdefault(rel_path, set()).add(class_name)
+            index.config.pydantic_settings_classes_by_file.setdefault(rel_path, set()).add(
+                class_name
+            )
 
         body = node.child_by_field_name("body")
         if body is None:
@@ -319,11 +321,11 @@ def _index_class_definitions(
                     attr_rhs_text
                 )
             if is_base_settings and attr_name != "model_config" and not attr_name.startswith("_"):
-                index.config_classes_by_file.setdefault((rel_path, class_name), set()).add(
+                index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
             elif attr_right is not None and _expr_reads_config(attr_right, src, imap):
-                index.config_classes_by_file.setdefault((rel_path, class_name), set()).add(
+                index.config.classes_by_file.setdefault((rel_path, class_name), set()).add(
                     attr_name
                 )
 
@@ -361,18 +363,18 @@ def _propagate_class_hierarchies(
         for (rel_path, cname), base_keys in index.class_bases_by_file.items():
             for base_rel, base_name in base_keys:
                 for cls_map in (
-                    index.formatter_classes_by_file,
+                    index.logs.formatter_classes_by_file,
                     pydantic_classes,
-                    index.pydantic_settings_classes_by_file,
+                    index.config.pydantic_settings_classes_by_file,
                 ):
                     if base_name in cls_map.get(base_rel, ()) and cname not in cls_map.get(
                         rel_path, ()
                     ):
                         cls_map.setdefault(rel_path, set()).add(cname)
                         changed = True
-                base_cfg_attrs = index.config_classes_by_file.get((base_rel, base_name))
+                base_cfg_attrs = index.config.classes_by_file.get((base_rel, base_name))
                 if base_cfg_attrs:
-                    cur_attrs = index.config_classes_by_file.setdefault((rel_path, cname), set())
+                    cur_attrs = index.config.classes_by_file.setdefault((rel_path, cname), set())
                     if not base_cfg_attrs.issubset(cur_attrs):
                         cur_attrs.update(base_cfg_attrs)
                         changed = True
@@ -405,10 +407,10 @@ def _bind_module_config_instances(
             rel_path,
             callee_ref,
             imap,
-            predicate=lambda f, s: (f, s) in index.config_classes_by_file,
+            predicate=lambda f, s: (f, s) in index.config.classes_by_file,
         )
         if target is not None:
-            index.config_var_classes_by_file[(rel_path, var_name)] = target
+            index.config.var_classes_by_file[(rel_path, var_name)] = target
 
 
 def build_repo_index(
@@ -442,8 +444,8 @@ def build_repo_index(
                 fn_name = field_text(target, "name", src)
                 if fn_name:
                     index.defined_functions_by_file.setdefault(rel_path, set()).add(fn_name)
-        if not index.sa_default_schema:
-            index.sa_default_schema = _extract_sa_default_schema(tree, src)
+        if not index.orm.sa_default_schema:
+            index.orm.sa_default_schema = _extract_sa_default_schema(tree, src)
 
     # Second mini-pass over parsed ASTs so imported constants & class hierarchies resolve cleanly
     for rel_path, (src, tree) in trees.items():
@@ -477,8 +479,8 @@ def build_repo_index(
     _index_call_assignments(
         trees,
         index,
-        index.logger_factories_by_file,
-        lambda rel, var: index.logger_vars_by_file.setdefault(rel, set()).add(var),
+        index.logs.logger_factories_by_file,
+        lambda rel, var: index.logs.logger_vars_by_file.setdefault(rel, set()).add(var),
     )
     index_class_attributes(raw_classes, index)
     index_http_wrappers(raw_classes, trees, index)
@@ -486,7 +488,7 @@ def build_repo_index(
     _index_call_assignments(
         trees,
         index,
-        index.env_wrappers_by_file,
+        index.config.env_wrappers_by_file,
         lambda rel, var: _record_config_var(rel, var, index),
     )
     index.freeze_pass1_caches()

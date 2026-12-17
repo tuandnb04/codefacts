@@ -129,12 +129,12 @@ def test_environs_direct_call(extract: ExtractFn) -> None:
 def test_pydantic_default_factory(extract: ExtractFn) -> None:
     data = extract(
         {
-            "svc.py": (
-                "from pydantic import Field\n"
-                "from pydantic_settings import BaseSettings\n\n"
-                "class SvcSettings(BaseSettings):\n"
-                "    tags: list[str] = Field(default_factory=list)\n"
-            )
+            "svc.py": """from pydantic import Field
+from pydantic_settings import BaseSettings
+
+class SvcSettings(BaseSettings):
+    tags: list[str] = Field(default_factory=list)
+"""
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
@@ -144,11 +144,10 @@ def test_pydantic_default_factory(extract: ExtractFn) -> None:
 def test_environ_in_guard_dedup(extract: ExtractFn) -> None:
     data = extract(
         {
-            "cfg.py": (
-                "import os\n"
-                'if "FEATURE_FLAG" in os.environ:\n'
-                '    FLAG = os.environ.get("FEATURE_FLAG", "off")\n'
-            )
+            "cfg.py": """import os
+if "FEATURE_FLAG" in os.environ:
+    FLAG = os.environ.get("FEATURE_FLAG", "off")
+"""
         }
     )
     by_var = [c for c in data["config_reads"] if c["variable"] == "FEATURE_FLAG"]
@@ -171,18 +170,18 @@ def test_const_dict_key_name(extract: ExtractFn) -> None:
 def test_inherited_base_settings(extract: ExtractFn) -> None:
     data = extract(
         {
-            "base_cfg.py": (
-                "from pydantic_settings import BaseSettings\n\n"
-                "class CommonSettings(BaseSettings):\n"
-                "    service_name: str = 'billing'\n"
-            ),
-            "app_cfg.py": (
-                "from pydantic_settings import SettingsConfigDict\n"
-                "from base_cfg import CommonSettings\n\n"
-                "class AppSettings(CommonSettings):\n"
-                "    model_config = SettingsConfigDict(env_prefix='APP_')\n"
-                "    timeout: int = 30\n"
-            ),
+            "base_cfg.py": """from pydantic_settings import BaseSettings
+
+class CommonSettings(BaseSettings):
+    service_name: str = 'billing'
+""",
+            "app_cfg.py": """from pydantic_settings import SettingsConfigDict
+from base_cfg import CommonSettings
+
+class AppSettings(CommonSettings):
+    model_config = SettingsConfigDict(env_prefix='APP_')
+    timeout: int = 30
+""",
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
@@ -194,16 +193,18 @@ def test_inherited_base_settings(extract: ExtractFn) -> None:
 def test_non_literal_defaults_empty(extract: ExtractFn) -> None:
     data = extract(
         {
-            "app_cfg.py": (
-                "import os\n"
-                "from pydantic_settings import BaseSettings, SettingsConfigDict\n\n"
-                "def make_default() -> str:\n"
-                "    return 'fallback'\n\n"
-                "class AppSettings(BaseSettings):\n"
-                "    model_config = SettingsConfigDict(env_prefix='APP_')\n"
-                "    dynamic_key: str = make_default()\n\n"
-                "TOKEN = os.getenv('API_TOKEN', make_default())\n"
-            )
+            "app_cfg.py": """import os
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+def make_default() -> str:
+    return 'fallback'
+
+class AppSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix='APP_')
+    dynamic_key: str = make_default()
+
+TOKEN = os.getenv('API_TOKEN', make_default())
+"""
         }
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
@@ -238,3 +239,43 @@ y = e.str("NOT_AN_ENVIRONS_READ")
         }
     )
     assert data["config_reads"] == []
+
+
+def test_env_kwargs_constants_pop_and_django_environ(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+import environ
+
+KEY = "MY_API_KEY"
+A = os.getenv(key="KW_VAR", default="1")
+B = os.getenv(KEY)
+C = os.environ[KEY]
+D = os.environ.pop("POP_VAR", None)
+
+env = environ.Env()
+SECRET = env("SECRET_KEY")
+DEBUG = env.bool("DEBUG", default=False)
+DATABASES = {"default": env.db()}
+CACHES = {"default": env.cache("CUSTOM_CACHE_URL")}
+""",
+            "non_environ.py": """from os import environ
+
+class Env:
+    def bool(self, key: str) -> bool:
+        return False
+
+e = Env()
+x = e.bool("NOT_DJANGO_ENVIRON")
+""",
+        }
+    )
+    by_var = {c["variable"]: c for c in data["config_reads"]}
+    assert by_var["KW_VAR"]["default"] == "1"
+    assert by_var["MY_API_KEY"]["name"] in ("B", "C")
+    assert by_var["POP_VAR"]["name"] == "D"
+    assert by_var["SECRET_KEY"]["required"] is True
+    assert by_var["DEBUG"]["default"] == "False"
+    assert by_var["DATABASE_URL"]["name"] == "DATABASES.default"
+    assert by_var["CUSTOM_CACHE_URL"]["name"] == "CACHES.default"
+    assert "NOT_DJANGO_ENVIRON" not in by_var

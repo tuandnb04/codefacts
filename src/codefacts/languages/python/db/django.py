@@ -92,6 +92,8 @@ def _map_django_relation_field(
     join_cols: list[str],
     conditions: list[str],
     extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    *,
+    negated: bool = False,
 ) -> None:
     # Filtering by `fk__id` or `fk__pk` uses the local FK column without joining.
     # Deeper traversal (`fk__col`) requires a join and emits a separate read on the target table.
@@ -99,7 +101,8 @@ def _map_django_relation_field(
     if first_seg in model.fk_targets and len(segments) == 2 and segments[1] in ("pk", "id"):
         real_col = model.fk_columns.get(first_seg, f"{first_seg}_id")
         filter_cols.append(real_col)
-        _append_literal_condition(real_col, lookup, rhs_node, src, conditions)
+        if not negated:
+            _append_literal_condition(real_col, lookup, rhs_node, src, conditions)
         return
 
     if first_seg in model.fk_columns:
@@ -116,7 +119,8 @@ def _map_django_relation_field(
         leaf = segments[-1]
         target_col = cur_model.pk_column if leaf == "pk" else cur_model.fk_columns.get(leaf, leaf)
         target_conds: list[str] = []
-        _append_literal_condition(target_col, lookup, rhs_node, src, target_conds)
+        if not negated:
+            _append_literal_condition(target_col, lookup, rhs_node, src, target_conds)
         target_join_cols = [cur_model.pk_column] if first_seg in model.fk_columns else []
         extra_accesses.append((cur_model.table, [target_col], target_join_cols, target_conds))
 
@@ -132,6 +136,8 @@ def _map_django_field(
     conditions: list[str],
     extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
     annotated_aliases: set[str],
+    *,
+    negated: bool = False,
 ) -> None:
     if raw_key in ("defaults", "create_defaults"):
         return
@@ -150,6 +156,7 @@ def _map_django_field(
             join_cols,
             conditions,
             extra_accesses,
+            negated=negated,
         )
         return
 
@@ -163,7 +170,8 @@ def _map_django_field(
     ):
         return
     is_reverse = bool(
-        model.rel_path and (model.rel_path, model.name, field_name) in index.reverse_relation_keys
+        model.rel_path
+        and (model.rel_path, model.name, field_name) in index.orm.reverse_relation_keys
     )
     if field_name in model.m2m_targets or is_reverse:
         if is_reverse and (
@@ -178,7 +186,8 @@ def _map_django_field(
     else:
         real_col = model.fk_columns.get(field_name, field_name)
     filter_cols.append(real_col)
-    _append_literal_condition(real_col, lookup, rhs_node, src, conditions)
+    if not negated:
+        _append_literal_condition(real_col, lookup, rhs_node, src, conditions)
 
 
 def _extract_raw_django_steps(
@@ -246,6 +255,7 @@ def extract_django_chain(
 
     for method_name, _, pos_args, kw_args in steps:
         if method_name in ("filter", "exclude", "get", "get_or_create", "update_or_create"):
+            is_exclude = method_name == "exclude"
             for key, value_node in kw_args.items():
                 _map_django_field(
                     dj_model,
@@ -258,9 +268,10 @@ def extract_django_chain(
                     conditions,
                     extra_accesses,
                     annotated_aliases,
+                    negated=is_exclude,
                 )
             for pos_arg in pos_args:
-                for q_node in iter_q_calls(pos_arg, dj_ctx.src):
+                for q_node, q_negated in iter_q_calls(pos_arg, dj_ctx.src):
                     _, q_kwargs = call_args(q_node)
                     for key, value_node in q_kwargs.items():
                         _map_django_field(
@@ -274,6 +285,7 @@ def extract_django_chain(
                             conditions,
                             extra_accesses,
                             annotated_aliases,
+                            negated=is_exclude ^ q_negated,
                         )
         elif method_name in ("select_related", "prefetch_related"):
             for lookup_path in extract_lookup_strings(

@@ -115,14 +115,7 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
 
 
 @dataclass
-class RepoIndex:
-    # File <-> module mapping & defined class registry
-    module_to_files: dict[str, list[str]] = field(default_factory=dict)
-    defined_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
-    defined_functions_by_file: dict[str, set[str]] = field(default_factory=dict)
-    class_bases_by_file: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
-
-    # Scoped ORM models and relations
+class OrmIndex:
     django_models_by_file: dict[tuple[str, str], DjangoModelInfo] = field(default_factory=dict)
     django_models_by_name: dict[str, list[DjangoModelInfo]] = field(default_factory=dict)
     sa_models_by_file: dict[tuple[str, str], SqlAlchemyModelInfo] = field(default_factory=dict)
@@ -131,14 +124,29 @@ class RepoIndex:
     reverse_relation_keys: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     queryset_models_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     django_write_methods_by_file: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    sql_builders_by_file: dict[tuple[str, str], str] = field(default_factory=dict)
+    qs_factories_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    class_qs_factories_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    class_model_bindings_by_file: dict[tuple[str, str], list[tuple[str, str]]] = field(
+        default_factory=dict
+    )
+    sa_default_schema: str = ""
 
-    # Scoped config, wrappers, constants, logs, SDKs
-    config_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
-    config_classes_by_file: dict[tuple[str, str], set[str]] = field(default_factory=dict)
-    config_var_classes_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+@dataclass
+class ConfigIndex:
+    vars_by_file: dict[str, set[str]] = field(default_factory=dict)
+    classes_by_file: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    var_classes_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     django_settings_vars: set[str] = field(default_factory=set)
     pydantic_settings_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
+
+
+@dataclass
+class OutboundIndex:
     http_client_symbols_by_file: dict[str, set[str]] = field(default_factory=dict)
     sdk_factories_by_file: dict[tuple[str, str], SdkFactorySpec] = field(default_factory=dict)
     dispatch_wrappers_by_file: dict[tuple[str, str], DispatchWrapperSpec] = field(
@@ -151,28 +159,37 @@ class RepoIndex:
     class_http_clients_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
         default_factory=dict
     )
-    enum_values_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    log_helpers_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(default_factory=dict)
-    class_extra_fields_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(
-        default_factory=dict
-    )
-    class_attr_types_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    class_string_attrs_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
-    sql_builders_by_file: dict[tuple[str, str], str] = field(default_factory=dict)
-    qs_factories_by_file: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
-    class_qs_factories_by_file: dict[tuple[str, str, str], tuple[str, str]] = field(
-        default_factory=dict
-    )
-    class_model_bindings_by_file: dict[tuple[str, str], list[tuple[str, str]]] = field(
+
+
+@dataclass
+class LogIndex:
+    helpers_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(default_factory=dict)
+    class_extra_fields_by_file: dict[tuple[str, str], list[LogFieldTemplate]] = field(
         default_factory=dict
     )
     formatter_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
     logger_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
     logger_factories_by_file: set[tuple[str, str]] = field(default_factory=set)
+
+
+@dataclass
+class RepoIndex:
+    # File <-> module mapping & cross-cutting symbol/class registry
+    module_to_files: dict[str, list[str]] = field(default_factory=dict)
+    defined_classes_by_file: dict[str, set[str]] = field(default_factory=dict)
+    defined_functions_by_file: dict[str, set[str]] = field(default_factory=dict)
+    class_bases_by_file: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
+    class_attr_types_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    class_string_attrs_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    enum_values_by_file: dict[tuple[str, str, str], str] = field(default_factory=dict)
     constants_by_file: dict[str, dict[str, str]] = field(default_factory=dict)
     imports_by_file: dict[str, ImportMap] = field(default_factory=dict)
-    sa_default_schema: str = ""
+
+    orm: OrmIndex = field(default_factory=OrmIndex)
+    config: ConfigIndex = field(default_factory=ConfigIndex)
+    outbound: OutboundIndex = field(default_factory=OutboundIndex)
+    logs: LogIndex = field(default_factory=LogIndex)
 
     def __post_init__(self) -> None:
         self._module_file_cache: dict[tuple[str, str], str | None] = {}
@@ -221,7 +238,7 @@ class RepoIndex:
             ident in self.defined_classes_by_file.get(rel_path, ())
             or ident in self.defined_functions_by_file.get(rel_path, ())
             or ident in self.constants_by_file.get(rel_path, ())
-            or ident in self.config_vars_by_file.get(rel_path, ())
+            or ident in self.config.vars_by_file.get(rel_path, ())
         )
 
     def _matches_in_file(
@@ -461,8 +478,8 @@ class RepoIndex:
         return self._resolve_model(
             ref_text,
             from_rel,
-            self.django_models_by_file,
-            self.django_models_by_name,
+            self.orm.django_models_by_file,
+            self.orm.django_models_by_name,
             imap,
             allow_unique_fallback,
         )
@@ -479,15 +496,15 @@ class RepoIndex:
         return self._resolve_model(
             ref_text,
             from_rel,
-            self.sa_models_by_file,
-            self.sa_models_by_name,
+            self.orm.sa_models_by_file,
+            self.orm.sa_models_by_name,
             imap,
             allow_unique_fallback,
         )
 
     def find_django_model_by_app(self, app_label: str, model_name: str) -> DjangoModelInfo | None:
         """Find a Django model by exact `(app_label, model_name)`."""
-        for cand in self.django_models_by_name.get(model_name, ()):
+        for cand in self.orm.django_models_by_name.get(model_name, ()):
             if cand.app_label == app_label:
                 return cand
         return None
@@ -495,19 +512,19 @@ class RepoIndex:
     def guess_django_model(
         self, var_name: str, rel_path: str, imap: ImportMap | None = None
     ) -> DjangoModelInfo | None:
-        if not self.django_models_by_file:
+        if not self.orm.django_models_by_file:
             return None
         return guess_model_by_var_name(
-            var_name, self.get_scoped_django_models(rel_path, imap), self.django_models_by_name
+            var_name, self.get_scoped_django_models(rel_path, imap), self.orm.django_models_by_name
         )
 
     def guess_sa_model(
         self, var_name: str, rel_path: str, imap: ImportMap | None = None
     ) -> SqlAlchemyModelInfo | None:
-        if not self.sa_models_by_file:
+        if not self.orm.sa_models_by_file:
             return None
         return guess_model_by_var_name(
-            var_name, self.get_scoped_sa_models(rel_path, imap), self.sa_models_by_name
+            var_name, self.get_scoped_sa_models(rel_path, imap), self.orm.sa_models_by_name
         )
 
     def resolve_django_relation_target(
@@ -516,13 +533,13 @@ class RepoIndex:
         """Follow a FK, M2M, or reverse relation from a DjangoModelInfo."""
         key = model.fk_target_keys.get(rel_name) or model.m2m_target_keys.get(rel_name)
         if key is None and model.rel_path:
-            key = self.reverse_relation_keys.get((model.rel_path, model.name, rel_name))
-        if key is not None and key in self.django_models_by_file:
-            return self.django_models_by_file[key]
+            key = self.orm.reverse_relation_keys.get((model.rel_path, model.name, rel_name))
+        if key is not None and key in self.orm.django_models_by_file:
+            return self.orm.django_models_by_file[key]
         # Fallback for unresolved string relation targets when model name is unique in repo
         target_name = model.fk_targets.get(rel_name) or model.m2m_targets.get(rel_name)
         if target_name:
-            cands = self.django_models_by_name.get(target_name, [])
+            cands = self.orm.django_models_by_name.get(target_name, [])
             if len(cands) == 1:
                 return cands[0]
         return None
@@ -583,8 +600,8 @@ class RepoIndex:
     ) -> dict[str, DjangoModelInfo]:
         return self._get_scoped_models(
             rel_path,
-            self.django_models_by_file,
-            self.django_models_by_name,
+            self.orm.django_models_by_file,
+            self.orm.django_models_by_name,
             self._scoped_dj_cache,
             imap,
         )
@@ -594,8 +611,8 @@ class RepoIndex:
     ) -> dict[str, SqlAlchemyModelInfo]:
         return self._get_scoped_models(
             rel_path,
-            self.sa_models_by_file,
-            self.sa_models_by_name,
+            self.orm.sa_models_by_file,
+            self.orm.sa_models_by_name,
             self._scoped_sa_cache,
             imap,
         )
@@ -607,25 +624,25 @@ class RepoIndex:
             base_names, base_objects = self._config_scope_cache[rel_path]
             return base_names | local_config_names, {k: set(v) for k, v in base_objects.items()}
 
-        names: set[str] = set(self.config_vars_by_file.get(rel_path, ()))
+        names: set[str] = set(self.config.vars_by_file.get(rel_path, ()))
         objects: dict[str, set[str]] = {}
 
         # Local `var = SettingsClass()` instances in this file
-        for (f_rel, var_name), cls_key in self.config_var_classes_by_file.items():
-            if f_rel == rel_path and cls_key in self.config_classes_by_file:
-                objects[var_name] = set(self.config_classes_by_file[cls_key])
+        for (f_rel, var_name), cls_key in self.config.var_classes_by_file.items():
+            if f_rel == rel_path and cls_key in self.config.classes_by_file:
+                objects[var_name] = set(self.config.classes_by_file[cls_key])
 
-        has_var_or_cls = bool(self.config_var_classes_by_file or self.config_classes_by_file)
+        has_var_or_cls = bool(self.config.var_classes_by_file or self.config.classes_by_file)
         for local_name, (mod, orig) in imap.symbols.items():
             if mod == "django.conf" and orig == "settings":
-                objects[local_name] = set(self.django_settings_vars)
+                objects[local_name] = set(self.config.django_settings_vars)
                 continue
-            if self.config_vars_by_file:
+            if self.config.vars_by_file:
                 target_cfg = self._follow_import(
                     rel_path,
                     mod,
                     orig,
-                    predicate=lambda f, s: s in self.config_vars_by_file.get(f, ()),
+                    predicate=lambda f, s: s in self.config.vars_by_file.get(f, ()),
                 )
                 if target_cfg is not None:
                     names.add(local_name)
@@ -633,7 +650,7 @@ class RepoIndex:
                 mod_cand = f"{mod}.{orig}" if mod else orig
                 mod_file = self.resolve_module_file(rel_path, mod_cand)
                 if mod_file is not None:
-                    file_vars = self.config_vars_by_file.get(mod_file, ())
+                    file_vars = self.config.vars_by_file.get(mod_file, ())
                     if file_vars:
                         objects[local_name] = set(file_vars)
                     continue
@@ -643,27 +660,27 @@ class RepoIndex:
                     mod,
                     orig,
                     predicate=lambda f, s: (
-                        (f, s) in self.config_var_classes_by_file
-                        or (f, s) in self.config_classes_by_file
+                        (f, s) in self.config.var_classes_by_file
+                        or (f, s) in self.config.classes_by_file
                     ),
                 )
                 if sym_target is not None:
-                    found_cls = self.config_var_classes_by_file.get(sym_target)
-                    if found_cls is not None and found_cls in self.config_classes_by_file:
-                        objects[local_name] = set(self.config_classes_by_file[found_cls])
-                    elif sym_target in self.config_classes_by_file:
-                        objects[local_name] = set(self.config_classes_by_file[sym_target])
+                    found_cls = self.config.var_classes_by_file.get(sym_target)
+                    if found_cls is not None and found_cls in self.config.classes_by_file:
+                        objects[local_name] = set(self.config.classes_by_file[found_cls])
+                    elif sym_target in self.config.classes_by_file:
+                        objects[local_name] = set(self.config.classes_by_file[sym_target])
 
-        if self.config_vars_by_file:
+        if self.config.vars_by_file:
             for alias, mod in imap.module_aliases.items():
                 mod_file = self.resolve_module_file(rel_path, mod)
-                if mod_file is not None and self.config_vars_by_file.get(mod_file):
-                    objects[alias] = set(self.config_vars_by_file[mod_file])
+                if mod_file is not None and self.config.vars_by_file.get(mod_file):
+                    objects[alias] = set(self.config.vars_by_file[mod_file])
 
             for star_mod in imap.star_modules:
                 star_file = self.resolve_module_file(rel_path, star_mod)
                 if star_file is not None:
-                    names.update(self.config_vars_by_file.get(star_file, ()))
+                    names.update(self.config.vars_by_file.get(star_file, ()))
 
         if self._pass1_frozen:
             self._config_scope_cache[rel_path] = (
@@ -674,5 +691,5 @@ class RepoIndex:
 
     def resolve_django_write_methods(self, model: DjangoModelInfo) -> set[str]:
         if model.rel_path:
-            return self.django_write_methods_by_file.get((model.rel_path, model.name), set())
+            return self.orm.django_write_methods_by_file.get((model.rel_path, model.name), set())
         return set()

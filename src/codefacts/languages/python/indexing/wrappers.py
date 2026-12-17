@@ -113,7 +113,7 @@ def _index_env_wrapper(
         if param_idx + 1 < len(param_list) and "default" in param_list[param_idx + 1]
         else None
     )
-    index.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
+    index.config.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
         var_param_idx=param_idx,
         var_param_name=matched_param,
         default_param_idx=default_idx,
@@ -143,9 +143,11 @@ def _index_dispatch_wrapper(
                     obj_text = node_text(getattr_pos[0], src)
                     method_text = node_text(getattr_pos[1], src)
                     if obj_text in param_list and method_text in param_list:
-                        index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
-                            obj_param_idx=param_list.index(obj_text),
-                            method_param_idx=param_list.index(method_text),
+                        index.outbound.dispatch_wrappers_by_file[(rel_path, fn_name)] = (
+                            DispatchWrapperSpec(
+                                obj_param_idx=param_list.index(obj_text),
+                                method_param_idx=param_list.index(method_text),
+                            )
                         )
         elif dispatch_methods and callee_node is not None and callee_node.type == "attribute":
             obj_name, attr_name = attr_parts(callee_node, src)
@@ -154,9 +156,11 @@ def _index_dispatch_wrapper(
                 if call_pos and call_pos[0].type == "identifier":
                     endpoint_text = node_text(call_pos[0], src)
                     if endpoint_text in param_list:
-                        index.dispatch_wrappers_by_file[(rel_path, fn_name)] = DispatchWrapperSpec(
-                            obj_param_idx=param_list.index(obj_name),
-                            method_param_idx=param_list.index(endpoint_text),
+                        index.outbound.dispatch_wrappers_by_file[(rel_path, fn_name)] = (
+                            DispatchWrapperSpec(
+                                obj_param_idx=param_list.index(obj_name),
+                                method_param_idx=param_list.index(endpoint_text),
+                            )
                         )
 
 
@@ -175,7 +179,7 @@ def _index_logger_factory(
             continue
         callee_short = callee_text(sub, src).split(".")[-1]
         if callee_short in LOGGER_FACTORY_NAMES:
-            index.logger_factories_by_file.add((rel_path, fn_name))
+            index.logs.logger_factories_by_file.add((rel_path, fn_name))
             return
 
 
@@ -211,7 +215,7 @@ def resolve_direct_sdk_factory(
 ) -> tuple[str, str] | None:
     """Resolve `factory(...)` against scoped Pass 1 `sdk_factories_by_file`."""
     callee_name = callee_text(call_node, src)
-    hit = index.resolve_from_map(rel_path, callee_name, index.sdk_factories_by_file, imap)
+    hit = index.resolve_from_map(rel_path, callee_name, index.outbound.sdk_factories_by_file, imap)
     if hit is None:
         return None
     factory_spec = hit[1]
@@ -231,7 +235,7 @@ def resolve_chained_sdk_factory(
     if root_expr.type != "call" or not root_steps:
         return None
     root_fn = callee_text(root_expr, src)
-    hit = index.resolve_from_map(rel_path, root_fn, index.sdk_factories_by_file, imap)
+    hit = index.resolve_from_map(rel_path, root_fn, index.outbound.sdk_factories_by_file, imap)
     if hit is None:
         return None
     factory_spec = hit[1]
@@ -315,9 +319,9 @@ class _FileWrapperIndexer:
                         m_key = (model_info.rel_path, model_info.name)
                         if is_method and cls_scope_name:
                             cls_key = (self.rel_path, cls_scope_name, fn_name)
-                            self.index.class_qs_factories_by_file[cls_key] = m_key
+                            self.index.orm.class_qs_factories_by_file[cls_key] = m_key
                         else:
-                            self.index.qs_factories_by_file[(self.rel_path, fn_name)] = m_key
+                            self.index.orm.qs_factories_by_file[(self.rel_path, fn_name)] = m_key
 
         self._index_return_artifacts(node, fn_name, param_list, body, is_method, cls_scope_name)
 
@@ -336,11 +340,11 @@ class _FileWrapperIndexer:
             )
             if qs_model_key is not None:
                 if is_method and cls_scope_name:
-                    self.index.class_qs_factories_by_file.setdefault(
+                    self.index.orm.class_qs_factories_by_file.setdefault(
                         (self.rel_path, cls_scope_name, fn_name), qs_model_key
                     )
                 else:
-                    self.index.qs_factories_by_file.setdefault(
+                    self.index.orm.qs_factories_by_file.setdefault(
                         (self.rel_path, fn_name), qs_model_key
                     )
 
@@ -356,13 +360,13 @@ class _FileWrapperIndexer:
                 scope_consts = ChainMap(fn_scope.var_strings, self.file_consts)
             sql_val = eval_string_expr(ret_val, self.src, scope_consts)
             if sql_val and SQL_KEYWORDS.search(sql_val):
-                self.index.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
+                self.index.orm.sql_builders_by_file[(self.rel_path, fn_name)] = sql_val
         return scope_consts
 
     def _record_log_dict_helper(self, dict_node: Node, fn_name: str) -> None:
         templates = _extract_dict_log_templates(dict_node, self.src)
         if templates:
-            self.index.log_helpers_by_file[(self.rel_path, fn_name)] = templates
+            self.index.logs.helpers_by_file[(self.rel_path, fn_name)] = templates
 
     def _record_sdk_var_factory(self, rhs_node: Node, fn_name: str) -> bool:
         if rhs_node.type != "call" or not self.active_specs:
@@ -370,7 +374,7 @@ class _FileWrapperIndexer:
         matched_sdk = match_sdk_ctor(callee_text(rhs_node, self.src), self.active_specs)
         if not matched_sdk:
             return False
-        self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+        self.index.outbound.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
             sdk_name=matched_sdk
         )
         return True
@@ -428,7 +432,7 @@ class _FileWrapperIndexer:
                     arg_id = node_text(pos_args[svc_idx], self.src)
                     if arg_id in param_list:
                         svc_param_idx = param_list.index(arg_id)
-            self.index.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
+            self.index.outbound.sdk_factories_by_file[(self.rel_path, fn_name)] = SdkFactorySpec(
                 sdk_name=matched_sdk,
                 service_hint=svc_hint,
                 service_param_idx=svc_param_idx,
@@ -493,7 +497,7 @@ def _index_init_assignments(
         if attr_name == "extra" and assign_right.type == "dictionary":
             templates = _extract_dict_log_templates(assign_right, src)
             if templates:
-                index.class_extra_fields_by_file[(rel_path, class_name)] = templates
+                index.logs.class_extra_fields_by_file[(rel_path, class_name)] = templates
         elif assign_right.type == "call":
             callee_name = callee_text(assign_right, src)
             callee_short = callee_name.split(".")[-1]
@@ -507,7 +511,7 @@ def _index_init_assignments(
                         base_cfg = base_text
                     elif base_node.type == "string":
                         base_pfx = strip_quotes(base_text)
-                index.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
+                index.outbound.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
                     base_cfg,
                     base_pfx,
                 )
@@ -556,7 +560,7 @@ def _index_class_extra(
             if ret_val.type == "dictionary":
                 templates = _extract_dict_log_templates(ret_val, src)
                 if templates:
-                    index.class_extra_fields_by_file[(rel_path, class_name)] = templates
+                    index.logs.class_extra_fields_by_file[(rel_path, class_name)] = templates
                 return
 
 
@@ -626,11 +630,11 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
         imap = index.imports_by_file.get(rel_path) or parse_imports(tree, src, rel_path)
         active_specs = active_sdk_specs(specs, imap)
         has_imported_factory = any(
-            index.resolve_from_map(rel_path, local_name, index.sdk_factories_by_file, imap)
+            index.resolve_from_map(rel_path, local_name, index.outbound.sdk_factories_by_file, imap)
             is not None
             for local_name in imap.symbols
         )
-        has_local_factory = any(f == rel_path for (f, _fn) in index.sdk_factories_by_file)
+        has_local_factory = any(f == rel_path for (f, _fn) in index.outbound.sdk_factories_by_file)
         if not active_specs and not has_imported_factory and not has_local_factory:
             continue
         fn_defs: dict[str, list[str]] = {}
@@ -663,11 +667,13 @@ def index_fn_param_sdks(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) 
                     if arg_node.type == "identifier" and arg_idx < len(callee_params):
                         arg_name = node_text(arg_node, src)
                         if arg_name in local_sdks:
-                            index.fn_param_sdks[(rel_path, callee, callee_params[arg_idx])] = (
-                                local_sdks[arg_name]
-                            )
+                            index.outbound.fn_param_sdks[
+                                (rel_path, callee, callee_params[arg_idx])
+                            ] = local_sdks[arg_name]
                 for kw_name, arg_node in call_kwargs.items():
                     if arg_node.type == "identifier" and kw_name in callee_params:
                         arg_name = node_text(arg_node, src)
                         if arg_name in local_sdks:
-                            index.fn_param_sdks[(rel_path, callee, kw_name)] = local_sdks[arg_name]
+                            index.outbound.fn_param_sdks[(rel_path, callee, kw_name)] = local_sdks[
+                                arg_name
+                            ]

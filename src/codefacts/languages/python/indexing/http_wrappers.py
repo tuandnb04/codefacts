@@ -121,7 +121,7 @@ def _index_http_wrappers[K](
                     rel_path,
                     class_name,
                     self_attr,
-                    index.class_http_clients_by_file,
+                    index.outbound.class_http_clients_by_file,
                 )
                 if self_attr
                 else None
@@ -227,12 +227,12 @@ def index_http_wrappers(
             return None
         callee_name = field_text(callee_node, "attribute", src)
         return index.resolve_class_member(
-            rel_path, class_name, callee_name, index.class_http_wrappers_by_file
+            rel_path, class_name, callee_name, index.outbound.class_http_wrappers_by_file
         )
 
     _index_http_wrappers(
         class_entries,
-        index.class_http_wrappers_by_file,
+        index.outbound.class_http_wrappers_by_file,
         index,
         skip_self_param=False,
         resolve_callee=_resolve_self_callee,
@@ -261,12 +261,14 @@ def index_http_wrappers(
         rel_path: str, imap: ImportMap, _class_name: str, src: bytes, call_node: Node
     ) -> HttpWrapperSpec | None:
         callee_ref = callee_text(call_node, src)
-        hit = index.resolve_from_map(rel_path, callee_ref, index.http_wrappers_by_file, imap)
+        hit = index.resolve_from_map(
+            rel_path, callee_ref, index.outbound.http_wrappers_by_file, imap
+        )
         return hit[1] if hit is not None else None
 
     _index_http_wrappers(
         mod_entries,
-        index.http_wrappers_by_file,
+        index.outbound.http_wrappers_by_file,
         index,
         skip_self_param=True,
         resolve_callee=_resolve_mod_callee,

@@ -1,7 +1,5 @@
 """Optional LLM resolver for unresolved db_access/log_write items and missing log lineage."""
 
-from __future__ import annotations
-
 import importlib
 import json
 import os

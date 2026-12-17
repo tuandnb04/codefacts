@@ -269,14 +269,16 @@ def is_starlette_or_decouple_ctor(
 
 
 def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
-    """Return True if fn_text constructs environs.Env."""
+    """Return True if fn_text constructs environs.Env or django-environ's environ.Env."""
     if fn_text == "environs.Env":
+        return True
+    if fn_text == "environ.Env" and "environ" in imap.all_modules:
         return True
     mod, orig = imap.symbols.get(fn_text, ("", ""))
     if orig == "Env":
-        return mod == "environs"
+        return mod == "environs" or mod == "environ"
     if fn_text == "Env":
-        return imap.has_package("environs")
+        return imap.has_package("environs") or "environ" in imap.all_modules
     return False
 
 
@@ -311,7 +313,7 @@ def is_os_env_call(
     include_setdefault: bool = True,
 ) -> bool:
     """Return True if func_node/func_text calls os.getenv or os.environ.get/setdefault."""
-    attrs = ("get", "setdefault") if include_setdefault else ("get",)
+    attrs = ("get", "setdefault", "pop") if include_setdefault else ("get",)
     if func_text in ("os.getenv", *(f"os.environ.{a}" for a in attrs)):
         return True
     if imap.symbols.get(func_text) == ("os", "getenv"):
@@ -328,9 +330,10 @@ def is_mounted_config_open(
     call_node: Node, func_text: str, imap: ImportMap, src: bytes
 ) -> str | None:
     """Return mounted config file path if call_node opens a mounted config/secret path."""
-    is_file_open = func_text in ("open", "Path", "pathlib.Path") or imap.symbols.get(
-        func_text
-    ) == ("pathlib", "Path")
+    is_file_open = func_text in ("open", "Path", "pathlib.Path") or imap.symbols.get(func_text) == (
+        "pathlib",
+        "Path",
+    )
     if not is_file_open:
         return None
     pos_args, _ = call_args(call_node)

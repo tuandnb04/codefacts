@@ -71,19 +71,19 @@ def handle(order: Order) -> None:
 def test_structlog_bound_logger_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
-            "app/models.py": (
-                "from django.db import models\n"
-                "class Invoice(models.Model):\n"
-                "    status = models.CharField(max_length=20)\n"
-            ),
-            "app/svc.py": (
-                "import structlog\n"
-                "from app.models import Invoice\n\n"
-                "slog = structlog.get_logger()\n\n"
-                "def do_log(inv: Invoice) -> None:\n"
-                "    b = slog.bind(invoice_id=inv.id)\n"
-                '    b.info("created", status=inv.status)\n'
-            ),
+            "app/models.py": """from django.db import models
+class Invoice(models.Model):
+    status = models.CharField(max_length=20)
+""",
+            "app/svc.py": """import structlog
+from app.models import Invoice
+
+slog = structlog.get_logger()
+
+def do_log(inv: Invoice) -> None:
+    b = slog.bind(invoice_id=inv.id)
+    b.info("created", status=inv.status)
+""",
         }
     )
     lws = data["log_writes"]
@@ -96,17 +96,16 @@ def test_structlog_bound_logger_lineage(extract: ExtractFn) -> None:
 def test_loguru_inline_bind_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
-            "accounts/models.py": (
-                "from django.db import models\n"
-                "class User(models.Model):\n"
-                "    email = models.EmailField()\n"
-            ),
-            "accounts/svc.py": (
-                "from loguru import logger as loguru_logger\n"
-                "from accounts.models import User\n\n"
-                "def run_log(user: User) -> None:\n"
-                '    loguru_logger.bind(user_id=user.id).info("bound loguru")\n'
-            ),
+            "accounts/models.py": """from django.db import models
+class User(models.Model):
+    email = models.EmailField()
+""",
+            "accounts/svc.py": """from loguru import logger as loguru_logger
+from accounts.models import User
+
+def run_log(user: User) -> None:
+    loguru_logger.bind(user_id=user.id).info("bound loguru")
+""",
         }
     )
     assert len(data["log_writes"]) == 1
@@ -193,16 +192,17 @@ def run({var_name}) -> None:
 def test_non_logger_formatters_and_objects_ignored(extract: ExtractFn) -> None:
     data = extract(
         {
-            "non_logs.py": (
-                "class PriceFormatter:\n"
-                "    def __init__(self, fmt: str) -> None:\n"
-                "        self.fmt = fmt\n\n"
-                "def render():\n"
-                "    return PriceFormatter('%(amount)s %(currency)s')\n\n"
-                "def noisy(my_log, catalog):\n"
-                "    my_log.info('not a logger')\n"
-                "    catalog.info('not a logger either')\n"
-            )
+            "non_logs.py": """class PriceFormatter:
+    def __init__(self, fmt: str) -> None:
+        self.fmt = fmt
+
+def render():
+    return PriceFormatter('%(amount)s %(currency)s')
+
+def noisy(my_log, catalog):
+    my_log.info('not a logger')
+    catalog.info('not a logger either')
+"""
         }
     )
     assert data["log_writes"] == []
@@ -212,10 +212,9 @@ def test_non_logger_formatters_and_objects_ignored(extract: ExtractFn) -> None:
 def test_untyped_logger_param_captured(extract: ExtractFn) -> None:
     data = extract(
         {
-            "param_logger.py": (
-                "def log_discount(logger, code: str) -> None:\n"
-                "    logger.warning('Unknown discount', extra={'code': code})\n"
-            )
+            "param_logger.py": """def log_discount(logger, code: str) -> None:
+    logger.warning('Unknown discount', extra={'code': code})
+"""
         }
     )
     lws = data["log_writes"]
@@ -227,10 +226,10 @@ def test_untyped_logger_param_captured(extract: ExtractFn) -> None:
 def test_stdlib_logging_formatter(extract: ExtractFn) -> None:
     data = extract(
         {
-            "real_fmt.py": (
-                "import logging\n\n"
-                "fmt = logging.Formatter('%(levelname)s [trace=%(trace_id)s] %(message)s')\n"
-            )
+            "real_fmt.py": """import logging
+
+fmt = logging.Formatter('%(levelname)s [trace=%(trace_id)s] %(message)s')
+"""
         }
     )
     assert len(data["log_formats"]) == 1

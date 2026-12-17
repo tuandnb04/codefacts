@@ -107,7 +107,7 @@ def _load_rules_blob() -> bytes:
     pkg_dir = Path(__file__).parent
     parts: list[bytes] = []
     for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_dir).as_posix()):
-        if py_file.name == "scorer.py" or (
+        if py_file.name in ("scorer.py", "cli.py") or (
             py_file.parent.name == "llm" and py_file.name == "prompts.py"
         ):
             continue

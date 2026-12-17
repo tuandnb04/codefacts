@@ -1,10 +1,8 @@
 """Output JSON schema dataclasses for codefacts."""
 
-from __future__ import annotations
-
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any, cast
+from typing import Any, Self, cast
 
 
 @dataclass(frozen=True)
@@ -25,7 +23,7 @@ class DbAccess:
         object.__setattr__(self, "conditions", sorted(set(self.conditions)))
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> DbAccess:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -49,7 +47,7 @@ class LogField:
         return {"name": self.name, "from": self.from_}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> LogField:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             name=data["name"],
             from_=data.get("from", data.get("from_", "")),
@@ -74,7 +72,7 @@ class LogWrite:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> LogWrite:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -91,7 +89,7 @@ class LogFormat:
     format: str
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> LogFormat:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -110,7 +108,7 @@ class ConfigRead:
     found_by: str = "rule"
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ConfigRead:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -134,7 +132,7 @@ class OutboundCall:
     found_by: str = "rule"
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> OutboundCall:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -155,7 +153,7 @@ class UnresolvedItem:
     reason: str
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> UnresolvedItem:
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
             file=data["file"],
             line=data["line"],
@@ -193,7 +191,7 @@ class CodeFactsReport:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
 
     @classmethod
-    def from_dict(cls, data: object) -> CodeFactsReport:
+    def from_dict(cls, data: object) -> Self:
         """Rebuild a CodeFactsReport from a saved facts.json dict."""
         if not isinstance(data, dict):
             raise TypeError("Report data must be a mapping")

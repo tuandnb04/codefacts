@@ -150,13 +150,13 @@ def _bind_param_clients(
             if not matched_sdk and is_http_client_ctor(tname, file_ctx.imap):
                 bindings.local_http_clients[pname] = ("", "")
             cfg_hit = file_ctx.index.resolve_from_map(
-                file_ctx.rel_path, tname, file_ctx.index.config_classes_by_file, file_ctx.imap
+                file_ctx.rel_path, tname, file_ctx.index.config.classes_by_file, file_ctx.imap
             )
             if cfg_hit is not None:
                 bindings.local_config_objects[pname] = set(cfg_hit[1])
-        if (file_ctx.rel_path, fn_name, pname) in file_ctx.index.fn_param_sdks:
+        if (file_ctx.rel_path, fn_name, pname) in file_ctx.index.outbound.fn_param_sdks:
             bindings.sdk_vars.setdefault(
-                pname, file_ctx.index.fn_param_sdks[(file_ctx.rel_path, fn_name, pname)]
+                pname, file_ctx.index.outbound.fn_param_sdks[(file_ctx.rel_path, fn_name, pname)]
             )
 
 
@@ -303,7 +303,7 @@ def _bind_assignment_client(
     merged_cfg_objs = {**file_ctx.config_objects, **bindings.local_config_objects}
 
     cfg_cls_hit = file_ctx.index.resolve_from_map(
-        file_ctx.rel_path, callee_name, file_ctx.index.config_classes_by_file, file_ctx.imap
+        file_ctx.rel_path, callee_name, file_ctx.index.config.classes_by_file, file_ctx.imap
     )
     if cfg_cls_hit is not None:
         bindings.local_config_objects[target_name] = set(cfg_cls_hit[1])

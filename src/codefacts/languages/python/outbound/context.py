@@ -1,7 +1,6 @@
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Self
 
 from codefacts.languages.python.ast_utils import FunctionScope, ImportMap
 from codefacts.languages.python.indexing import RepoIndex
@@ -19,8 +18,8 @@ class ScopeBindings:
     amqp_vars: dict[str, str] = field(default_factory=dict)
     local_config_objects: dict[str, set[str]] = field(default_factory=dict)
 
-    def merge(self, other: ScopeBindings) -> ScopeBindings:
-        return ScopeBindings(
+    def merge(self, other: Self) -> Self:
+        return type(self)(
             sdk_vars={**self.sdk_vars, **other.sdk_vars},
             grpc_stubs={**self.grpc_stubs, **other.grpc_stubs},
             local_http_clients={**self.local_http_clients, **other.local_http_clients},

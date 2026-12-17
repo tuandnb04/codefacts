@@ -37,10 +37,10 @@ class PythonAnalyzer:
         """Pass 1: index ORM models, schemas, wrappers, constants, and helpers."""
         trees = self._trees.parse_all(files)
         self._index = build_repo_index(files, ctx, trees)
-        for dj in self._index.django_models_by_file.values():
+        for dj in self._index.orm.django_models_by_file.values():
             if not dj.abstract:
                 ctx.register_table_schema(dj.table, dj.fields, pk_column=dj.pk_column)
-        for sa in self._index.sa_models_by_file.values():
+        for sa in self._index.orm.sa_models_by_file.values():
             ctx.register_table_schema(sa.table, sa.columns, pk_column=sa.pk_column)
 
     def extract_file(self, rel_path: str, abs_path: Path, ctx: AnalyzerContext) -> FileFacts:

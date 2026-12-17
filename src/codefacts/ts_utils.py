@@ -93,9 +93,7 @@ class TreeCache:
         self._parser = Parser(language)
         self._entries: dict[str, tuple[bytes, Tree]] = {}
 
-    def parse_all(
-        self, files: Iterable[tuple[str, Path, str]]
-    ) -> dict[str, tuple[bytes, Tree]]:
+    def parse_all(self, files: Iterable[tuple[str, Path, str]]) -> dict[str, tuple[bytes, Tree]]:
         self._entries.clear()
         for rel_path, abs_path, _ in files:
             src = abs_path.read_bytes()

@@ -16,7 +16,6 @@ from codefacts.languages.python.ast_utils import (
     quoted_text,
     unwind_call_chain,
     unwrap_parens,
-    walk,
 )
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
@@ -83,13 +82,21 @@ _NON_QS_RETURNING_METHODS = frozenset(
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
 
 
-def iter_q_calls(node: Node, src: bytes) -> list[Node]:
-    """Return all `Q(...)` call AST nodes nested within `node`."""
-    return [
-        cur
-        for cur in walk(node)
-        if cur.type == "call" and callee_text(cur, src).split(".")[-1] == "Q"
-    ]
+def iter_q_calls(node: Node, src: bytes) -> list[tuple[Node, bool]]:
+    """Return all `(Q(...) call, is_negated)` pairs nested within `node`."""
+    results: list[tuple[Node, bool]] = []
+    stack: list[tuple[Node, bool]] = [(node, False)]
+    while stack:
+        cur, negated = stack.pop()
+        if cur.type == "unary_operator" and field_text(cur, "operator", src) == "~":
+            for child in reversed(cur.named_children):
+                stack.append((child, not negated))
+            continue
+        if cur.type == "call" and callee_text(cur, src).split(".")[-1] == "Q":
+            results.append((cur, negated))
+        for child in reversed(cur.named_children):
+            stack.append((child, negated))
+    return results
 
 
 def _is_non_queryset_rhs(rhs: Node, src: bytes) -> bool:
@@ -159,10 +166,10 @@ def _lookup_class_qs_factory(
     cls_rel: str, cls_name: str, method_name: str, index: RepoIndex
 ) -> DjangoModelInfo | None:
     model_key = index.resolve_class_member(
-        cls_rel, cls_name, method_name, index.class_qs_factories_by_file
+        cls_rel, cls_name, method_name, index.orm.class_qs_factories_by_file
     )
     if model_key is not None:
-        return index.django_models_by_file.get(model_key)
+        return index.orm.django_models_by_file.get(model_key)
     return None
 
 
@@ -226,9 +233,9 @@ def _resolve_qs_factory(
                         return found
     if fn_node is not None:
         fn_ref = node_text(fn_node, src)
-        hit = index.resolve_from_map(rel_path, fn_ref, index.qs_factories_by_file, imap)
+        hit = index.resolve_from_map(rel_path, fn_ref, index.orm.qs_factories_by_file, imap)
         if hit is not None:
-            return index.django_models_by_file.get(hit[1])
+            return index.orm.django_models_by_file.get(hit[1])
     return None
 
 
@@ -281,7 +288,7 @@ def _resolve_call_expr(
     pos_args, _ = call_args(expr_node)
     if fn_short == "super":
         cls_name = enclosing_class_name(expr_node, src)
-        return index.django_models_by_file.get((rel_path, cls_name))
+        return index.orm.django_models_by_file.get((rel_path, cls_name))
 
     if (
         not for_queryset
@@ -331,11 +338,11 @@ def _resolve_identifier_expr(
     var_name = node_text(expr_node, src)
     if var_name == "self":
         cls_name = enclosing_class_name(expr_node, src)
-        if (rel_path, cls_name) in index.django_models_by_file:
-            return index.django_models_by_file[(rel_path, cls_name)]
-        if (rel_path, cls_name) in index.queryset_models_by_file:
-            model_key = index.queryset_models_by_file[(rel_path, cls_name)]
-            return index.django_models_by_file.get(model_key)
+        if (rel_path, cls_name) in index.orm.django_models_by_file:
+            return index.orm.django_models_by_file[(rel_path, cls_name)]
+        if (rel_path, cls_name) in index.orm.queryset_models_by_file:
+            model_key = index.orm.queryset_models_by_file[(rel_path, cls_name)]
+            return index.orm.django_models_by_file.get(model_key)
     if var_name in scope.param_types:
         target_name = scope.param_types[var_name]
         # Handle typed params such as qs: QuerySet[Order] or order: Order
@@ -402,7 +409,7 @@ def _resolve_attribute_expr(
     obj_name = node_text(obj, src) if obj is not None else ""
     if obj is not None and (
         attr in ("objects", "_default_manager")
-        or obj_name.split(".")[-1] in index.django_models_by_name
+        or obj_name.split(".")[-1] in index.orm.django_models_by_name
     ):
         mgr_owner = index.resolve_django_model(
             obj_name, rel_path, imap, allow_unique_fallback=False
@@ -540,7 +547,7 @@ def _resolve_unresolved_objects_attr(
         through_model = _resolve_through_model(rhs, src, index, ctx, rel_path=rel_path, imap=imap)
         if through_model is not None:
             return [through_model], False
-    has_django_ctx = bool(index.django_models_by_file) or imap.has_package("django")
+    has_django_ctx = bool(index.orm.django_models_by_file) or imap.has_package("django")
     if root_obj_short and root_obj_short[0].isupper():
         if imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
             return [], True
@@ -581,8 +588,8 @@ def _resolve_manager_target(
         cls_name = enclosing_class_name(node, src)
         self_models: list[DjangoModelInfo] = []
         for cls_key in index.iter_class_mro(rel_path, cls_name):
-            for model_key in index.class_model_bindings_by_file.get(cls_key, []):
-                m_info = index.django_models_by_file.get(model_key)
+            for model_key in index.orm.class_model_bindings_by_file.get(cls_key, []):
+                m_info = index.orm.django_models_by_file.get(model_key)
                 if m_info is not None and m_info not in self_models:
                     self_models.append(m_info)
         if self_models:
@@ -663,9 +670,9 @@ def resolve_django_target(
         root_ident = node_text(root, src)
         if root_ident == "self":
             cls_name = enclosing_class_name(node, src)
-            model_key = index.queryset_models_by_file.get((rel_path, cls_name))
-            if model_key is not None and model_key in index.django_models_by_file:
-                return [index.django_models_by_file[model_key]], False
+            model_key = index.orm.queryset_models_by_file.get((rel_path, cls_name))
+            if model_key is not None and model_key in index.orm.django_models_by_file:
+                return [index.orm.django_models_by_file[model_key]], False
         if any(m in DJANGO_READ_OPS or m in DJANGO_WRITE_OPS for m in step_names):
             # A bare `.get(key)` without kwargs or Q(...) is usually dict.get(), not QuerySet.get()
             if len(steps) == 1:

@@ -619,33 +619,34 @@ def test_django_same_name_models_isolated(extract: ExtractFn) -> None:
         {
             "app_a/__init__.py": "",
             "app_b/__init__.py": "",
-            "app_a/models.py": (
-                "from django.db import models\n\n"
-                "class Order(models.Model):\n"
-                "    a_only = models.CharField(max_length=32)\n"
-                "    class Meta:\n"
-                "        db_table = 'a_orders'\n"
-            ),
-            "app_b/models.py": (
-                "from django.db import models\n\n"
-                "class Order(models.Model):\n"
-                "    b_only = models.CharField(max_length=32)\n"
-                "    class Meta:\n"
-                "        db_table = 'b_orders'\n"
-            ),
-            "app_a/views.py": (
-                "from app_a.models import Order\n\n"
-                "def list_a():\n"
-                "    return list(Order.objects.filter(a_only='x'))\n\n"
-                "def dict_false_positive():\n"
-                "    order_map = {}\n"
-                "    order_map.update({'k': 'v'})\n"
-            ),
-            "app_b/views.py": (
-                "from app_b.models import Order\n\n"
-                "def list_b():\n"
-                "    return list(Order.objects.filter(b_only='y'))\n"
-            ),
+            "app_a/models.py": """from django.db import models
+
+class Order(models.Model):
+    a_only = models.CharField(max_length=32)
+    class Meta:
+        db_table = 'a_orders'
+""",
+            "app_b/models.py": """from django.db import models
+
+class Order(models.Model):
+    b_only = models.CharField(max_length=32)
+    class Meta:
+        db_table = 'b_orders'
+""",
+            "app_a/views.py": """from app_a.models import Order
+
+def list_a():
+    return list(Order.objects.filter(a_only='x'))
+
+def dict_false_positive():
+    order_map = {}
+    order_map.update({'k': 'v'})
+""",
+            "app_b/views.py": """from app_b.models import Order
+
+def list_b():
+    return list(Order.objects.filter(b_only='y'))
+""",
         }
     )
     dbs = data["db_accesses"]
@@ -657,15 +658,15 @@ def test_django_same_name_models_isolated(extract: ExtractFn) -> None:
 def test_non_sqlalchemy_sessions_ignored(extract: ExtractFn) -> None:
     data = extract(
         {
-            "non_sa.py": (
-                "import requests\n\n"
-                "def fetch(db):\n"
-                "    session = requests.Session()\n"
-                "    session.get('https://example.com/items')\n"
-                "    db.get('cache_key')\n"
-                "    other_session = object()\n"
-                "    other_session.query('x')\n"
-            )
+            "non_sa.py": """import requests
+
+def fetch(db):
+    session = requests.Session()
+    session.get('https://example.com/items')
+    db.get('cache_key')
+    other_session = object()
+    other_session.query('x')
+"""
         }
     )
     assert data["db_accesses"] == []
@@ -675,23 +676,25 @@ def test_non_sqlalchemy_sessions_ignored(extract: ExtractFn) -> None:
 def test_sqlalchemy_session_local_annotation(extract: ExtractFn) -> None:
     data = extract(
         {
-            "sa_models.py": (
-                "from sqlalchemy import Column, Integer, String\n"
-                "from sqlalchemy.orm import declarative_base\n\n"
-                "Base = declarative_base()\n\n"
-                "class Item(Base):\n"
-                "    __tablename__ = 'items'\n"
-                "    id = Column(Integer, primary_key=True)\n"
-                "    sku = Column(String)\n"
-            ),
-            "sa_service.py": (
-                "from myapp.db import SessionLocal\n"
-                "from sa_models import Item\n\n"
-                "def get_item(db_session: SessionLocal, item_id: int):\n"
-                "    return (db_session.query(Item).filter(Item.id == item_id).one_or_none())\n\n"
-                "def remove_item(db_session: SessionLocal, item: Item):\n"
-                "    db_session.delete(item)\n"
-            ),
+            "sa_models.py": """from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+class Item(Base):
+    __tablename__ = 'items'
+    id = Column(Integer, primary_key=True)
+    sku = Column(String)
+""",
+            "sa_service.py": """from myapp.db import SessionLocal
+from sa_models import Item
+
+def get_item(db_session: SessionLocal, item_id: int):
+    return (db_session.query(Item).filter(Item.id == item_id).one_or_none())
+
+def remove_item(db_session: SessionLocal, item: Item):
+    db_session.delete(item)
+""",
         }
     )
     sa_rows = [d for d in data["db_accesses"] if d["file"].endswith("sa_service.py")]
@@ -806,3 +809,74 @@ def test_raw_sql_subquery_where_scope(extract: ExtractFn) -> None:
     by_table = {d["table"]: d for d in data["db_accesses"]}
     assert "status" in by_table["orders"]["filter_columns"]
     assert "active" in by_table["users"]["filter_columns"]
+
+
+def test_django_negated_exclude_and_q_omit_conditions(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "shop/models.py": """from django.db import models
+
+class Order(models.Model):
+    status = models.CharField(max_length=20)
+""",
+            "shop/views.py": """from django.db.models import Q
+from shop.models import Order
+
+def run() -> None:
+    Order.objects.exclude(status="cancelled").all()
+    Order.objects.filter(~Q(status="deleted")).all()
+""",
+        }
+    )
+    dbs = data["db_accesses"]
+    assert len(dbs) == 2
+    for row in dbs:
+        assert row["filter_columns"] == ["status"]
+        assert row["conditions"] == []
+
+
+def test_django_root_level_model_table_name(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "models.py": """from django.db import models
+
+class RootOrder(models.Model):
+    status = models.CharField(max_length=20)
+
+def run() -> None:
+    RootOrder.objects.filter(status="open").first()
+"""
+        }
+    )
+    assert [d["table"] for d in data["db_accesses"]] == ["public.rootorder"]
+
+
+def test_sqlalchemy_multimodel_and_reversed_comparison(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "sa_multi.py": """from sqlalchemy import Column, Integer, String, select
+from sqlalchemy.orm import DeclarativeBase, Session
+
+class Base(DeclarativeBase):
+    pass
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String)
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+
+def run(session: Session) -> None:
+    session.query(Order, User).filter("open" == Order.status, User.id == 1).all()
+    session.execute(select(Order, User).where(Order.id == 2, User.id == 3))
+"""
+        }
+    )
+    dbs = data["db_accesses"]
+    q_orders = [d for d in dbs if d["table"] == "orders" and "status" in d["filter_columns"]]
+    q_users = [d for d in dbs if d["table"] == "users" and d["filter_columns"] == ["id"]]
+    assert q_orders and "status = 'open'" in q_orders[0]["conditions"]
+    assert len(q_users) == 2

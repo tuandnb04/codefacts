@@ -78,7 +78,7 @@ def _effective_config_objects(file_ctx: OutboundFileCtx, site: CallSite) -> dict
     if site.cls_name:
         self_attrs: set[str] = set(merged.get("self", set()))
         for cls_key in file_ctx.index.iter_class_mro(file_ctx.rel_path, site.cls_name):
-            self_attrs.update(file_ctx.index.config_classes_by_file.get(cls_key, ()))
+            self_attrs.update(file_ctx.index.config.classes_by_file.get(cls_key, ()))
         if self_attrs:
             merged["self"] = self_attrs
     return merged
@@ -162,7 +162,7 @@ def _handle_standalone_call(
         return
     fn_text = callee_text(node, file_ctx.src)
     wrapper_hit = file_ctx.index.resolve_from_map(
-        file_ctx.rel_path, fn_text, file_ctx.index.http_wrappers_by_file, file_ctx.imap
+        file_ctx.rel_path, fn_text, file_ctx.index.outbound.http_wrappers_by_file, file_ctx.imap
     )
     if wrapper_hit is not None:
         pos_args, kw_args = call_args(node)
@@ -193,7 +193,7 @@ def _handle_class_http_wrapper(
         file_ctx.rel_path,
         site.cls_name,
         steps[0][0],
-        file_ctx.index.class_http_wrappers_by_file,
+        file_ctx.index.outbound.class_http_wrappers_by_file,
     )
     if wrapper_spec is None:
         return False
@@ -224,7 +224,10 @@ def _handle_http_client_call(
     self_attr = root_text.split(".", 1)[1] if root_text.startswith("self.") else ""
     self_client_pair = (
         file_ctx.index.resolve_class_member(
-            file_ctx.rel_path, site.cls_name, self_attr, file_ctx.index.class_http_clients_by_file
+            file_ctx.rel_path,
+            site.cls_name,
+            self_attr,
+            file_ctx.index.outbound.class_http_clients_by_file,
         )
         if self_attr and site.cls_name
         else None
@@ -332,13 +335,13 @@ def _handle_messaging_call(
 
 
 def _collect_local_http_symbols(rel_path: str, imap: ImportMap, index: RepoIndex) -> set[str]:
-    syms = set(index.http_client_symbols_by_file.get(rel_path, ()))
+    syms = set(index.outbound.http_client_symbols_by_file.get(rel_path, ()))
     for local_name in imap.symbols:
         target = index.resolve_symbol_target(
             rel_path,
             local_name,
             imap,
-            predicate=lambda f, s: s in index.http_client_symbols_by_file.get(f, ()),
+            predicate=lambda f, s: s in index.outbound.http_client_symbols_by_file.get(f, ()),
         )
         if target is not None:
             syms.add(local_name)
@@ -397,7 +400,7 @@ def extract_outbound_calls(
 
     config_names, config_objects = index.resolve_config_scope(rel_path, imap, local_config_names)
     if imap.has_package("django.conf"):
-        config_objects["django.conf.settings"] = set(index.django_settings_vars)
+        config_objects["django.conf.settings"] = set(index.config.django_settings_vars)
     consts = index.resolve_consts_for_file(rel_path, imap)
     local_http_symbols = _collect_local_http_symbols(rel_path, imap, index)
 

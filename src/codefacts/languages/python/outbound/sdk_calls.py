@@ -105,7 +105,7 @@ def try_dispatch_wrapper(
     """Resolve `make_call(client, "method", ...)` style dynamic SDK wrappers."""
     fn_ref = callee_text(node, file_ctx.src)
     hit = file_ctx.index.resolve_from_map(
-        file_ctx.rel_path, fn_ref, file_ctx.index.dispatch_wrappers_by_file, file_ctx.imap
+        file_ctx.rel_path, fn_ref, file_ctx.index.outbound.dispatch_wrappers_by_file, file_ctx.imap
     )
     if hit is None:
         return None
@@ -139,7 +139,7 @@ def try_sdk_var_call(
 
     sdk_name, service_hint = site.bindings.sdk_vars[root_base]
     spec = file_ctx.specs[sdk_name]
-    if (file_ctx.rel_path, site.fn_short) in file_ctx.index.dispatch_wrappers_by_file:
+    if (file_ctx.rel_path, site.fn_short) in file_ctx.index.outbound.dispatch_wrappers_by_file:
         return True
 
     if spec.terminal_method:

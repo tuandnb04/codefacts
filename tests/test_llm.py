@@ -35,7 +35,9 @@ def test_load_prompt_blob_normalized() -> None:
 
 
 def test_rules_blob_excludes_prompts() -> None:
-    assert b"llm/prompts.py" not in _load_rules_blob()
+    blob = _load_rules_blob()
+    assert b"llm/prompts.py\x00" not in blob
+    assert b"cli.py\x00" not in blob
 
 
 @pytest.mark.parametrize("spec", ["not_a_valid_spec", "tests.test_llm:__name__"])
@@ -462,7 +464,7 @@ def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
         table_schemas=table_schemas,
     )
     report = CodeFactsReport(
-        analyzer_version="0.1.0",
+        analyzer_version="v1",
         files={"handler.py": "sha256"},
         db_accesses=[
             DbAccess(
@@ -485,8 +487,8 @@ def test_llm_schema_prioritizes_same_file_tables(tmp_path: Path) -> None:
     )
     prompts: list[str] = []
 
-    def fake_complete(_system: str, user_prompt: str) -> str:
-        prompts.append(user_prompt)
+    def fake_complete(system: str, user: str) -> str:
+        prompts.append(user)
         return "[]"
 
     resolve_with_llm(report, ctx, fake_complete)
@@ -504,7 +506,7 @@ def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:
         table_schemas={"invoices": {"id", "email", "total_cents"}},
     )
     report = CodeFactsReport(
-        analyzer_version="0.1.0",
+        analyzer_version="v1",
         files={"handler.py": "sha256"},
         log_writes=[
             LogWrite(
@@ -524,8 +526,8 @@ def test_llm_rejects_invalid_identifiers(tmp_path: Path) -> None:
         ],
     )
 
-    def fake_complete(_system: str, user_prompt: str) -> str:
-        if "Infer table.column lineage" in user_prompt:
+    def fake_complete(system: str, user: str) -> str:
+        if "Infer table.column lineage" in user:
             return json.dumps(
                 [
                     {"name": "email", "from": "invoices.email"},

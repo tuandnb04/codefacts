@@ -41,12 +41,14 @@ _STDLIB_LOG_KWARGS = frozenset({"extra", "exc_info", "stack_info", "stacklevel",
 def _has_logging_context(rel_path: str, imap: ImportMap, index: RepoIndex) -> bool:
     if imap.has_any_package(LOGGER_IMPORT_MODULES):
         return True
-    if index.logger_vars_by_file.get(rel_path):
+    if index.logs.logger_vars_by_file.get(rel_path):
         return True
-    if index.logger_factories_by_file:
+    if index.logs.logger_factories_by_file:
         for local_name in imap.symbols:
             if (
-                index.resolve_in_keys(rel_path, local_name, index.logger_factories_by_file, imap)
+                index.resolve_in_keys(
+                    rel_path, local_name, index.logs.logger_factories_by_file, imap
+                )
                 is not None
             ):
                 return True
@@ -145,7 +147,7 @@ def _is_logger_receiver(
         return True
     if obj_text == "logging":
         return imap.has_package("logging")
-    if obj_text in index.logger_vars_by_file.get(rel_path, ()):
+    if obj_text in index.logs.logger_vars_by_file.get(rel_path, ()):
         return True
     base_ident = obj_text.split(".")[0]
     mod, _orig = imap.symbols.get(base_ident, ("", ""))
@@ -160,9 +162,9 @@ def _is_logger_receiver(
             if callee_short in LOGGER_FACTORY_NAMES:
                 return True
             if (
-                index.logger_factories_by_file
+                index.logs.logger_factories_by_file
                 and index.resolve_in_keys(
-                    rel_path, callee_ref, index.logger_factories_by_file, imap
+                    rel_path, callee_ref, index.logs.logger_factories_by_file, imap
                 )
                 is not None
             ):
@@ -327,7 +329,7 @@ def _extract_extra_var_fields(
         elif rhs.type == "call":
             helper_ref = callee_text(rhs, src)
             helper_hit = index.resolve_from_map(
-                rel_path, helper_ref, index.log_helpers_by_file, imap
+                rel_path, helper_ref, index.logs.helpers_by_file, imap
             )
             if helper_hit is not None:
                 for tmpl in helper_hit[1]:
@@ -359,13 +361,13 @@ def _is_log_formatter_call(
         return True
     if func_text == "Formatter" and imap.symbols.get("Formatter", ("", ""))[0] == "logging":
         return True
-    if func_text.split(".")[-1] in index.formatter_classes_by_file.get(rel_path, ()):
+    if func_text.split(".")[-1] in index.logs.formatter_classes_by_file.get(rel_path, ()):
         return True
     target = index.resolve_dotted_target(
         rel_path,
         func_text,
         imap,
-        predicate=lambda f, s: s in index.formatter_classes_by_file.get(f, ()),
+        predicate=lambda f, s: s in index.logs.formatter_classes_by_file.get(f, ()),
     )
     return target is not None
 
@@ -423,13 +425,13 @@ def _collect_extra_fields(
         extra_cls = scope.except_types.get(extra_obj) or scope.param_types.get(extra_obj, "")
         if extra_cls:
             cls_hit = index.resolve_from_map(
-                rel_path, extra_cls, index.class_extra_fields_by_file, imap
+                rel_path, extra_cls, index.logs.class_extra_fields_by_file, imap
             )
             if cls_hit is not None:
                 templates = cls_hit[1]
     elif extra_node.type == "call":
         helper_ref = callee_text(extra_node, src)
-        helper_hit = index.resolve_from_map(rel_path, helper_ref, index.log_helpers_by_file, imap)
+        helper_hit = index.resolve_from_map(rel_path, helper_ref, index.logs.helpers_by_file, imap)
         if helper_hit is not None:
             templates = helper_hit[1]
     if templates:

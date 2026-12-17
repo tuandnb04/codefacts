@@ -250,7 +250,7 @@ def _resolve_dj_string_target(
     )
     if resolved is not None:
         return resolved
-    cands = index.django_models_by_name.get(model_name, [])
+    cands = index.orm.django_models_by_name.get(model_name, [])
     same_app = [c for c in cands if c.app_label == source_model.app_label]
     if len(same_app) == 1:
         return same_app[0]
@@ -264,12 +264,12 @@ def _is_sa_base_ref(rel_path: str, base_name: str, imap: ImportMap, index: RepoI
         return True
     if base_name in SA_BASE_HINTS and imap.has_package("sqlalchemy"):
         return True
-    if index.sa_base_classes_by_file:
+    if index.orm.sa_base_classes_by_file:
         target = index.resolve_symbol_target(
             rel_path,
             base_name,
             imap,
-            predicate=lambda f, s: s in index.sa_base_classes_by_file.get(f, ()),
+            predicate=lambda f, s: s in index.orm.sa_base_classes_by_file.get(f, ()),
         )
         return target is not None
     return False
@@ -341,10 +341,11 @@ def _build_django_models(
         body = cls_node.child_by_field_name("body")
         abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
         app_label = meta_app or _infer_django_app_label(rel_path, app_dirs)
+        default_tbl = (
+            f"public.{app_label}_{cname.lower()}" if app_label else f"public.{cname.lower()}"
+        )
         raw_tbl = (
-            (db_table if "." in db_table else f"public.{db_table}")
-            if db_table
-            else f"public.{app_label}_{cname.lower()}"
+            (db_table if "." in db_table else f"public.{db_table}") if db_table else default_tbl
         )
         resolved_tbl = ctx.resolve_table(raw_tbl, strict_whitelist=False) or raw_tbl
         info = DjangoModelInfo(
@@ -359,8 +360,8 @@ def _build_django_models(
         if body is not None:
             _parse_django_fields(body, src, info, raw_fk, raw_m2m, raw_reverse_specs)
         raw_rel_map[(rel_path, cname)] = (raw_fk, raw_m2m)
-        index.django_models_by_file[(rel_path, cname)] = info
-        index.django_models_by_name.setdefault(cname, []).append(info)
+        index.orm.django_models_by_file[(rel_path, cname)] = info
+        index.orm.django_models_by_name.setdefault(cname, []).append(info)
 
     return raw_rel_map, raw_reverse_specs
 
@@ -371,7 +372,7 @@ def _resolve_django_relations(
     index: RepoIndex,
 ) -> None:
     # Resolve string FK/M2M/reverse relations only after all models are registered
-    for (rel_path, cname), info in index.django_models_by_file.items():
+    for (rel_path, cname), info in index.orm.django_models_by_file.items():
         raw_fk, raw_m2m = raw_rel_map[(rel_path, cname)]
         for raw_map, targets, target_keys in (
             (raw_fk, info.fk_targets, info.fk_target_keys),
@@ -388,7 +389,7 @@ def _resolve_django_relations(
     for src_info, raw_target, rel_name in raw_reverse_specs:
         target_info = _resolve_dj_string_target(src_info, raw_target, index)
         if target_info is not None:
-            index.reverse_relation_keys[(target_info.rel_path, target_info.name, rel_name)] = (
+            index.orm.reverse_relation_keys[(target_info.rel_path, target_info.name, rel_name)] = (
                 src_info.rel_path,
                 src_info.name,
             )
@@ -399,9 +400,9 @@ def _propagate_django_inheritance(index: RepoIndex) -> None:
     changed = True
     while changed:
         changed = False
-        for (rel_path, cname), info in index.django_models_by_file.items():
+        for (rel_path, cname), info in index.orm.django_models_by_file.items():
             for base_rel, base_name in index.class_bases_by_file.get((rel_path, cname), ()):
-                parent = index.django_models_by_file.get((base_rel, base_name))
+                parent = index.orm.django_models_by_file.get((base_rel, base_name))
                 if parent is None:
                     continue
                 if not parent.fields.issubset(info.fields):
@@ -492,7 +493,7 @@ def _build_sqlalchemy_models(
         else:
             explicit_tbl, explicit_schema, pk_col, rels, fk_cols = "", "", "id", {}, {}
         tbl_name = explicit_tbl or camel_to_snake(cname)
-        schema = explicit_schema or index.sa_default_schema
+        schema = explicit_schema or index.orm.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
         resolved_tbl = ctx.resolve_table(raw_tbl, strict_whitelist=False) or raw_tbl
         sa_info = SqlAlchemyModelInfo(
@@ -505,11 +506,11 @@ def _build_sqlalchemy_models(
             fk_columns=fk_cols,
         )
         raw_sa_rels[(rel_path, cname)] = rels
-        index.sa_models_by_file[(rel_path, cname)] = sa_info
-        index.sa_models_by_name.setdefault(cname, []).append(sa_info)
+        index.orm.sa_models_by_file[(rel_path, cname)] = sa_info
+        index.orm.sa_models_by_name.setdefault(cname, []).append(sa_info)
 
     for (rel_path, cname), rels in raw_sa_rels.items():
-        sa_info = index.sa_models_by_file[(rel_path, cname)]
+        sa_info = index.orm.sa_models_by_file[(rel_path, cname)]
         sa_imap = index.imports_by_file.get(rel_path)
         for rel_field, target_name in rels.items():
             resolved_target = index.resolve_sa_model(target_name, rel_path, sa_imap)
@@ -524,13 +525,13 @@ def _index_querysets_and_bindings(
     raw_classes: list[tuple[str, Node, bytes, list[str]]],
     index: RepoIndex,
 ) -> None:
-    for (m_rel, mname), info in index.django_models_by_file.items():
+    for (m_rel, mname), info in index.orm.django_models_by_file.items():
         dj_imap = index.imports_by_file.get(m_rel)
         for mgr in sorted(info.custom_managers):
             if mgr != "objects":
                 mgr_target = index.resolve_symbol_target(m_rel, mgr, dj_imap)
                 key_target = mgr_target if mgr_target is not None else (m_rel, mgr)
-                index.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
+                index.orm.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
     for rel_path, cls_node, src, bases in raw_classes:
         cname = field_text(cls_node, "name", src)
@@ -547,18 +548,21 @@ def _index_querysets_and_bindings(
             if m_sub:
                 model_info = index.resolve_django_model(m_sub.group(1), rel_path, qs_imap)
                 if model_info is not None:
-                    index.queryset_models_by_file.setdefault(
+                    index.orm.queryset_models_by_file.setdefault(
                         (rel_path, cname), (model_info.rel_path, model_info.name)
                     )
-            if (rel_path, cname) in index.queryset_models_by_file and "from_queryset(" in super_txt:
+            if (
+                rel_path,
+                cname,
+            ) in index.orm.queryset_models_by_file and "from_queryset(" in super_txt:
                 m_fq = re.search(r"from_queryset\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", super_txt)
                 if m_fq:
                     fq_target = index.resolve_symbol_target(rel_path, m_fq.group(1), qs_imap) or (
                         rel_path,
                         m_fq.group(1),
                     )
-                    index.queryset_models_by_file.setdefault(
-                        fq_target, index.queryset_models_by_file[(rel_path, cname)]
+                    index.orm.queryset_models_by_file.setdefault(
+                        fq_target, index.orm.queryset_models_by_file[(rel_path, cname)]
                     )
 
     for rel_path, cls_node, src, _bases in raw_classes:
@@ -570,15 +574,17 @@ def _index_querysets_and_bindings(
         cls_imap = index.imports_by_file.get(rel_path)
         for stmt in body.named_children:
             if stmt.type == "function_definition" and (
-                key in index.django_models_by_file or key in index.queryset_models_by_file
+                key in index.orm.django_models_by_file or key in index.orm.queryset_models_by_file
             ):
                 mname = field_text(stmt, "name", src)
                 mbody = stmt.child_by_field_name("body")
                 if mbody is not None and _method_body_has_django_write(mbody, src):
-                    index.django_write_methods_by_file.setdefault(key, set()).add(mname)
-                    owner_key = index.queryset_models_by_file.get(key)
+                    index.orm.django_write_methods_by_file.setdefault(key, set()).add(mname)
+                    owner_key = index.orm.queryset_models_by_file.get(key)
                     if owner_key is not None:
-                        index.django_write_methods_by_file.setdefault(owner_key, set()).add(mname)
+                        index.orm.django_write_methods_by_file.setdefault(owner_key, set()).add(
+                            mname
+                        )
             elif (expr := unwrap_assignment(stmt)) is not None and field_text(
                 expr, "left", src
             ) == "model":
@@ -586,10 +592,12 @@ def _index_querysets_and_bindings(
                 model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
                 if model_info is not None and not model_info.abstract:
                     m_key = (model_info.rel_path, model_info.name)
-                    index.class_model_bindings_by_file.setdefault(key, []).append(m_key)
+                    index.orm.class_model_bindings_by_file.setdefault(key, []).append(m_key)
                     # Propagate `model = X` onto base classes for `self.model.objects`.
                     for base_key in index.iter_class_mro(rel_path, cname)[1:]:
-                        index.class_model_bindings_by_file.setdefault(base_key, []).append(m_key)
+                        index.orm.class_model_bindings_by_file.setdefault(base_key, []).append(
+                            m_key
+                        )
 
 
 def index_orm_models(

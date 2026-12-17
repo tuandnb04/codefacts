@@ -61,7 +61,7 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         fn_short = fn_ref.split(".")[-1]
         if call.rel_path:
             builder_hit = call.index.resolve_from_map(
-                call.rel_path, fn_ref, call.index.sql_builders_by_file, call.imap
+                call.rel_path, fn_ref, call.index.orm.sql_builders_by_file, call.imap
             )
             if builder_hit is not None:
                 return builder_hit[1]

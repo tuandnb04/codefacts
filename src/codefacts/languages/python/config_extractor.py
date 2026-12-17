@@ -9,7 +9,6 @@ from codefacts.languages.python.ast_utils import (
     callee_text,
     eval_string_expr,
     field_text,
-    is_fstring,
     iter_assignments,
     iter_dict_literal_entries,
     named_assignment,
@@ -41,6 +40,8 @@ _ENVIRONS_METHODS = frozenset(
         "float",
         "list",
         "dict",
+        "tuple",
+        "bytes",
         "json",
         "url",
         "path",
@@ -53,8 +54,18 @@ _ENVIRONS_METHODS = frozenset(
         "enum",
         "log_level",
         "raw",
+        "get_value",
     }
 )
+_DJANGO_ENVIRON_URL_METHODS: dict[str, str] = {
+    "db": "DATABASE_URL",
+    "db_url": "DATABASE_URL",
+    "cache": "CACHE_URL",
+    "cache_url": "CACHE_URL",
+    "email": "EMAIL_URL",
+    "email_url": "EMAIL_URL",
+    "search_url": "SEARCH_URL",
+}
 
 
 def _extract_default_str(node: Node | None, src: bytes, consts: Mapping[str, str]) -> str:
@@ -309,7 +320,7 @@ def _extract_pydantic_settings(
     out: list[ConfigRead],
     local_config_names: set[str],
 ) -> None:
-    indexed_settings = index.pydantic_settings_classes_by_file.get(rel_path, set())
+    indexed_settings = index.config.pydantic_settings_classes_by_file.get(rel_path, set())
     for node in walk(tree.root_node):
         if node.type != "class_definition":
             continue
@@ -330,19 +341,28 @@ def _extract_pydantic_settings(
                 local_config_names.add(parsed.name)
 
 
-def extract_config_reads(
-    rel_path: str,
-    tree: Tree,
-    src: bytes,
-    imap: ImportMap,
-    index: RepoIndex,
-    local_config_names: set[str],
-) -> list[ConfigRead]:
-    out: list[ConfigRead] = []
-    consts = index.resolve_consts_for_file(rel_path, imap)
-    starlette_vars, environs_vars = _collect_config_clients(tree, src, imap)
+class _ConfigExtractor:
+    def __init__(
+        self,
+        rel_path: str,
+        tree: Tree,
+        src: bytes,
+        imap: ImportMap,
+        index: RepoIndex,
+        local_config_names: set[str],
+    ) -> None:
+        self.rel_path = rel_path
+        self.tree = tree
+        self.src = src
+        self.imap = imap
+        self.index = index
+        self.local_config_names = local_config_names
+        self.consts = index.resolve_consts_for_file(rel_path, imap)
+        self.starlette_vars, self.environs_vars = _collect_config_clients(tree, src, imap)
+        self.out: list[ConfigRead] = []
 
-    def record(
+    def _record(
+        self,
         line: int,
         name: str,
         variable: str,
@@ -350,9 +370,9 @@ def extract_config_reads(
         required: bool,
         default: str = "",
     ) -> None:
-        out.append(
+        self.out.append(
             ConfigRead(
-                file=rel_path,
+                file=self.rel_path,
                 line=line,
                 name=name,
                 variable=variable,
@@ -360,9 +380,10 @@ def extract_config_reads(
                 default=default,
             )
         )
-        local_config_names.add(name)
+        self.local_config_names.add(name)
 
-    def record_env(
+    def _record_env(
+        self,
         node: Node,
         line: int,
         var: str,
@@ -371,109 +392,164 @@ def extract_config_reads(
         default_required: bool,
     ) -> None:
         default = (
-            _extract_default_str(default_node, src, consts) if default_node is not None else ""
+            _extract_default_str(default_node, self.src, self.consts)
+            if default_node is not None
+            else ""
         )
         required = False if default_node is not None else default_required
-        name = _assigned_name(node, src, consts) or var
-        record(line, name, var, required=required, default=default)
+        name = _assigned_name(node, self.src, self.consts) or var
+        self._record(line, name, var, required=required, default=default)
 
-    _extract_pydantic_settings(rel_path, tree, src, index, consts, out, local_config_names)
-
-    for node in walk(tree.root_node):
-        line = node.start_point[0] + 1
-        if node.type == "subscript":
-            target_text = field_text(node, "value", src)
-            if not is_os_environ(target_text, imap) or _is_env_write(node):
-                continue
-            subscript_node = node.child_by_field_name("subscript")
-            if (
-                subscript_node is None
-                or subscript_node.type != "string"
-                or is_fstring(subscript_node)
-            ):
-                continue
-            var = quoted_text(subscript_node, src)
-            if var:
-                record(line, _assigned_name(node, src, consts) or var, var, required=True)
-        elif node.type == "comparison_operator":
-            if len(node.named_children) < 2:
-                continue
-            lhs, rhs = node.named_children[0], node.named_children[-1]
-            if not is_os_environ(node_text(rhs, src), imap) or lhs.type != "string":
-                continue
-            var = quoted_text(lhs, src)
-            if var and not _if_body_reads_var(node, var, src, imap):
-                record(line, _assigned_name(node, src, consts) or var, var, required=False)
-        elif node.type == "call":
-            func_node = node.child_by_field_name("function")
-            func_text = node_text(func_node, src)
-            pos_args, kw_args = call_args(node)
-
-            is_os_getenv = is_os_env_call(func_node, func_text, imap, src)
-            is_starlette_or_decouple = (
-                func_text in starlette_vars
-                or func_text in environs_vars
-                or (func_text == "decouple.config" and imap.has_package("decouple"))
+    def _handle_subscript(self, node: Node, line: int) -> None:
+        target_text = field_text(node, "value", self.src)
+        if not is_os_environ(target_text, self.imap) or _is_env_write(node):
+            return
+        subscript_node = node.child_by_field_name("subscript")
+        var = eval_string_expr(subscript_node, self.src, self.consts)
+        if var:
+            self._record(
+                line, _assigned_name(node, self.src, self.consts) or var, var, required=True
             )
-            if is_os_getenv or is_starlette_or_decouple:
-                if pos_args and pos_args[0].type == "string":
-                    var = quoted_text(pos_args[0], src)
-                    default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
-                    record_env(
-                        node, line, var, default_node, default_required=is_starlette_or_decouple
-                    )
-                continue
 
-            env_hit = index.resolve_from_map(rel_path, func_text, index.env_wrappers_by_file, imap)
-            if env_hit is not None:
-                spec: EnvWrapperSpec = env_hit[1]
-                var_node = (
-                    pos_args[spec.var_param_idx]
-                    if spec.var_param_idx < len(pos_args)
-                    else kw_args.get(spec.var_param_name)
+    def _handle_comparison(self, node: Node, line: int) -> None:
+        if len(node.named_children) < 2:
+            return
+        lhs, rhs = node.named_children[0], node.named_children[-1]
+        if not is_os_environ(node_text(rhs, self.src), self.imap) or lhs.type != "string":
+            return
+        var = quoted_text(lhs, self.src)
+        if var and not _if_body_reads_var(node, var, self.src, self.imap):
+            self._record(
+                line, _assigned_name(node, self.src, self.consts) or var, var, required=False
+            )
+
+    def _handle_env_wrapper_call(
+        self,
+        node: Node,
+        line: int,
+        func_text: str,
+        pos_args: list[Node],
+        kw_args: dict[str, Node],
+    ) -> bool:
+        env_hit = self.index.resolve_from_map(
+            self.rel_path, func_text, self.index.config.env_wrappers_by_file, self.imap
+        )
+        if env_hit is None:
+            return False
+        spec: EnvWrapperSpec = env_hit[1]
+        var_node = (
+            pos_args[spec.var_param_idx]
+            if spec.var_param_idx < len(pos_args)
+            else kw_args.get(spec.var_param_name)
+        )
+        var = eval_string_expr(var_node, self.src, self.consts)
+        if var:
+            default_node = None
+            if spec.default_param_idx is not None and spec.default_param_idx < len(pos_args):
+                default_node = pos_args[spec.default_param_idx]
+            elif spec.default_param_name and spec.default_param_name in kw_args:
+                default_node = kw_args[spec.default_param_name]
+            self._record_env(node, line, var, default_node, default_required=True)
+        return True
+
+    def _handle_environs_attr_call(
+        self,
+        node: Node,
+        line: int,
+        func_node: Node,
+        pos_args: list[Node],
+        kw_args: dict[str, Node],
+    ) -> bool:
+        obj_text, attr_text = attr_parts(func_node, self.src)
+        if obj_text not in self.environs_vars:
+            return False
+        if attr_text in _ENVIRONS_METHODS:
+            var_node = pos_args[0] if pos_args else kw_args.get("var")
+            var = eval_string_expr(var_node, self.src, self.consts)
+            if var:
+                default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
+                self._record_env(node, line, var, default_node, default_required=True)
+            return True
+        if attr_text in _DJANGO_ENVIRON_URL_METHODS:
+            var_node = pos_args[0] if pos_args else kw_args.get("var")
+            var = (
+                eval_string_expr(var_node, self.src, self.consts)
+                or _DJANGO_ENVIRON_URL_METHODS[attr_text]
+            )
+            self._record_env(node, line, var, kw_args.get("default"), default_required=True)
+            return True
+        return False
+
+    def _handle_call(self, node: Node, line: int) -> None:
+        func_node = node.child_by_field_name("function")
+        func_text = node_text(func_node, self.src)
+        pos_args, kw_args = call_args(node)
+
+        is_os_getenv = is_os_env_call(func_node, func_text, self.imap, self.src)
+        is_starlette_or_decouple = (
+            func_text in self.starlette_vars
+            or func_text in self.environs_vars
+            or (func_text == "decouple.config" and self.imap.has_package("decouple"))
+        )
+        if is_os_getenv or is_starlette_or_decouple:
+            var_node = pos_args[0] if pos_args else kw_args.get("key")
+            var = eval_string_expr(var_node, self.src, self.consts)
+            if var:
+                default_node = pos_args[1] if len(pos_args) > 1 else kw_args.get("default")
+                self._record_env(
+                    node, line, var, default_node, default_required=is_starlette_or_decouple
                 )
-                if var_node is not None and var_node.type == "string":
-                    default_node = None
-                    if spec.default_param_idx is not None and spec.default_param_idx < len(
-                        pos_args
-                    ):
-                        default_node = pos_args[spec.default_param_idx]
-                    elif spec.default_param_name and spec.default_param_name in kw_args:
-                        default_node = kw_args[spec.default_param_name]
-                    record_env(
-                        node, line, quoted_text(var_node, src), default_node, default_required=True
-                    )
-                continue
+            return
 
-            if func_text in DJANGO_URL_CONFIG_FUNCS:
-                var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
-                if "env" in kw_args:
-                    env_var = eval_string_expr(kw_args["env"], src, consts)
-                    if env_var:
-                        var = env_var
-                record_env(node, line, var, kw_args.get("default"), default_required=True)
-                continue
+        if self._handle_env_wrapper_call(node, line, func_text, pos_args, kw_args):
+            return
 
-            if func_node is not None and func_node.type == "attribute":
-                obj_text, attr_text = attr_parts(func_node, src)
-                if (
-                    obj_text in environs_vars
-                    and attr_text in _ENVIRONS_METHODS
-                    and pos_args
-                    and pos_args[0].type == "string"
-                ):
-                    record_env(
-                        node,
-                        line,
-                        quoted_text(pos_args[0], src),
-                        kw_args.get("default"),
-                        default_required=True,
-                    )
-                    continue
+        if func_text in DJANGO_URL_CONFIG_FUNCS:
+            var = "DATABASE_URL" if "database" in func_text else "CACHE_URL"
+            if "env" in kw_args:
+                env_var = eval_string_expr(kw_args["env"], self.src, self.consts)
+                if env_var:
+                    var = env_var
+            self._record_env(node, line, var, kw_args.get("default"), default_required=True)
+            return
 
-            mounted_path = is_mounted_config_open(node, func_text, imap, src)
-            if mounted_path is not None:
-                name = _assigned_name(node, src, consts) or mounted_path.rsplit("/", 1)[-1]
-                record(line, name, mounted_path, required=True)
+        if func_node is not None and func_node.type == "attribute":
+            if self._handle_environs_attr_call(node, line, func_node, pos_args, kw_args):
+                return
 
-    return out
+        mounted_path = is_mounted_config_open(node, func_text, self.imap, self.src)
+        if mounted_path is not None:
+            name = _assigned_name(node, self.src, self.consts) or mounted_path.rsplit("/", 1)[-1]
+            self._record(line, name, mounted_path, required=True)
+
+    def extract(self) -> list[ConfigRead]:
+        _extract_pydantic_settings(
+            self.rel_path,
+            self.tree,
+            self.src,
+            self.index,
+            self.consts,
+            self.out,
+            self.local_config_names,
+        )
+        for node in walk(self.tree.root_node):
+            line = node.start_point[0] + 1
+            if node.type == "subscript":
+                self._handle_subscript(node, line)
+            elif node.type == "comparison_operator":
+                self._handle_comparison(node, line)
+            elif node.type == "call":
+                self._handle_call(node, line)
+        return self.out
+
+
+def extract_config_reads(
+    rel_path: str,
+    tree: Tree,
+    src: bytes,
+    imap: ImportMap,
+    index: RepoIndex,
+    local_config_names: set[str],
+) -> list[ConfigRead]:
+    """Extract config_reads from env vars, config libraries, and mounted secret files."""
+    return _ConfigExtractor(rel_path, tree, src, imap, index, local_config_names).extract()

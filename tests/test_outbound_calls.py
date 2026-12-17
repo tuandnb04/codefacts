@@ -418,12 +418,11 @@ def test_custom_sdk_override_preserved(extract: ExtractFn) -> None:
     try:
         data = extract(
             {
-                "pay.py": (
-                    "import stripe\n"
-                    "def pay() -> None:\n"
-                    "    stripe.Charge.custom_charge()\n"
-                    "    stripe.Charge.create()\n"
-                )
+                "pay.py": """import stripe
+def pay() -> None:
+    stripe.Charge.custom_charge()
+    stripe.Charge.create()
+"""
             }
         )
         assert [c["path"] for c in data["outbound_calls"]] == ["stripe/Charge.custom_charge"]
@@ -444,8 +443,51 @@ def run(uid: str) -> None:
         }
     )
     paths = [c["path"] for c in data["outbound_calls"]]
-    assert all("__param__" not in p for p in paths)
-    assert paths == ["https://api.example.com/v1/"]
+    assert paths == ["https://api.example.com/v1/{uid}"]
+
+
+def test_url_reassignment_rstrip_and_format_kwargs(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "app.py": """import os
+import requests
+
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+
+class Settings:
+    PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://localhost:8080")
+
+settings = Settings()
+
+def run(item_id: str, sandbox: bool) -> None:
+    url = f"{API_BASE}/v1/items"
+    url = url + f"/{item_id}"
+    requests.get(url)
+
+    branch_url = "https://sandbox.example.com/v1" if sandbox else "https://prod.example.com/v1"
+    if sandbox:
+        branch_url = "https://sandbox.example.com/v1"
+    else:
+        branch_url = "https://prod.example.com/v1"
+    requests.post(branch_url)
+
+    base = API_BASE
+    requests.get(f"{base}/v1/a")
+    requests.get(f"{API_BASE.rstrip('/')}/v1/b")
+    requests.get(f"{str(settings.PAYMENTS_URL).rstrip('/')}/v1/c")
+    requests.put("{base}/v1/{item_id}".format(base=API_BASE, item_id=item_id))
+"""
+        }
+    )
+    calls = [(c["method"], c["base"], c["path"]) for c in data["outbound_calls"]]
+    assert ("GET", "API_BASE", "/v1/items/{item_id}") in calls
+    assert not any("/v1/items/{item_id}/{item_id}" in p for _, _, p in calls)
+    assert ("POST", "", "https://sandbox.example.com/v1") in calls
+    assert ("POST", "", "https://prod.example.com/v1") in calls
+    assert ("GET", "API_BASE", "/v1/a") in calls
+    assert ("GET", "API_BASE", "/v1/b") in calls
+    assert ("GET", "PAYMENTS_URL", "/v1/c") in calls
+    assert ("PUT", "API_BASE", "/v1/{item_id}") in calls
 
 
 def test_sdk_chained_and_subresource_calls(extract: ExtractFn) -> None:
@@ -475,23 +517,25 @@ def test_cross_file_config_scoping(extract: ExtractFn) -> None:
         {
             "svc_a/__init__.py": "",
             "svc_b/__init__.py": "",
-            "svc_a/config.py": (
-                "import os\n\n"
-                "BILLING_URL = os.environ['BILLING_URL']\n"
-                "url = os.getenv('LEAKED_URL', 'http://ignored.local')\n"
-            ),
+            "svc_a/config.py": """import os
+
+BILLING_URL = os.environ['BILLING_URL']
+url = os.getenv('LEAKED_URL', 'http://ignored.local')
+""",
             "svc_a/settings.py": "import os\n\nWEBHOOK_URL = os.environ['WEBHOOK_URL']\n",
-            "svc_a/client.py": (
-                "import requests\n"
-                "from django.conf import settings\n"
-                "from svc_a import config as cfg\n\n"
-                "def send_events():\n"
-                "    requests.get(cfg.BILLING_URL)\n"
-                "    requests.post(settings.WEBHOOK_URL)\n"
-            ),
-            "svc_b/row_caller.py": (
-                "import requests\n\ndef call_row(row):\n    return requests.post(row.url)\n"
-            ),
+            "svc_a/client.py": """import requests
+from django.conf import settings
+from svc_a import config as cfg
+
+def send_events():
+    requests.get(cfg.BILLING_URL)
+    requests.post(settings.WEBHOOK_URL)
+""",
+            "svc_b/row_caller.py": """import requests
+
+def call_row(row):
+    return requests.post(row.url)
+""",
         }
     )
     calls = data["outbound_calls"]
@@ -507,17 +551,17 @@ def test_cross_file_http_wrapper_isolation(extract: ExtractFn) -> None:
         {
             "svc_a/__init__.py": "",
             "svc_b/__init__.py": "",
-            "svc_a/wrappers.py": (
-                "import requests\n\n"
-                "def dispatch_req(path: str):\n"
-                "    return requests.get(f'https://a.example.com/{path}')\n"
-            ),
+            "svc_a/wrappers.py": """import requests
+
+def dispatch_req(path: str):
+    return requests.get(f'https://a.example.com/{path}')
+""",
             "svc_b/wrappers.py": "def dispatch_req(path: str):\n    return {'local': path}\n",
-            "svc_b/caller.py": (
-                "from svc_b.wrappers import dispatch_req\n\n"
-                "def run():\n"
-                "    return dispatch_req('ok')\n"
-            ),
+            "svc_b/caller.py": """from svc_b.wrappers import dispatch_req
+
+def run():
+    return dispatch_req('ok')
+""",
         }
     )
     assert not any(c["file"].endswith("svc_b/caller.py") for c in data["outbound_calls"])
@@ -550,17 +594,19 @@ def call_custom(svc: CustomService) -> None:
     ("code", "expected_path"),
     [
         (
-            "import anthropic\n"
-            "client = anthropic.Anthropic()\n"
-            "def ask():\n"
-            "    return client.messages.create(model='claude', messages=[])\n",
+            """import anthropic
+client = anthropic.Anthropic()
+def ask():
+    return client.messages.create(model='claude', messages=[])
+""",
             "anthropic/messages.create",
         ),
         (
-            "from twilio.rest import Client\n"
-            "client = Client('sid', 'tok')\n"
-            "def send():\n"
-            "    return client.messages.create(to='+1', from_='+2', body='hi')\n",
+            """from twilio.rest import Client
+client = Client('sid', 'tok')
+def send():
+    return client.messages.create(to='+1', from_='+2', body='hi')
+""",
             "twilio/messages.create",
         ),
     ],
