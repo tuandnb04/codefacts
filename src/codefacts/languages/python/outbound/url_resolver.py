@@ -1,6 +1,5 @@
 """Static URL expression resolver for Python outbound_calls."""
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -11,43 +10,24 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     attr_parts,
     call_args,
-    contains_identifier,
-    field_text,
     is_fstring,
-    iter_dict_literal_entries,
-    node_text,
     quoted_text,
+    sub_format_fields,
+    sub_percent_fields,
     unwrap_parens,
 )
 from codefacts.languages.python.constants import URL_SCHEME_PREFIXES
 from codefacts.languages.python.outbound.context import OutboundFileCtx
-from codefacts.ts_utils import join_url_paths, split_url_base_path
+from codefacts.ts_utils import (
+    contains_identifier,
+    field_text,
+    join_url_paths,
+    node_text,
+    split_url_base_path,
+)
 
 _MAX_URL_DEPTH = 5
 _MAX_URL_BRANCHES = 16
-
-
-def _substitute_template(
-    pattern: str,
-    template: str,
-    resolved_args: list[tuple[str, str]],
-    config_names: set[str],
-) -> list[tuple[str, str]]:
-    base_out = ""
-    arg_idx = 0
-
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal arg_idx, base_out
-        if arg_idx >= len(resolved_args):
-            return match.group(0)
-        arg_base, arg_path = resolved_args[arg_idx]
-        arg_idx += 1
-        if arg_base and match.start() == 0 and not base_out:
-            base_out = arg_base
-        return arg_path
-
-    built = re.sub(pattern, _replace, template).split("?", 1)[0]
-    return [(base_out, built)] if base_out else [split_url_base_path(built, config_names)]
 
 
 def _substitute_format_template(
@@ -57,31 +37,19 @@ def _substitute_format_template(
     config_names: set[str],
 ) -> list[tuple[str, str]]:
     base_out = ""
-    auto_idx = 0
 
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal auto_idx, base_out
-        spec = match.group(1)
-        field_key = spec.split("!", 1)[0].split(":", 1)[0].strip()
-        picked: tuple[str, str] | None = None
-        if field_key == "":
-            if auto_idx < len(resolved_pos):
-                picked = resolved_pos[auto_idx]
-                auto_idx += 1
-        elif field_key.isdigit():
-            pos_i = int(field_key)
-            if pos_i < len(resolved_pos):
-                picked = resolved_pos[pos_i]
-        elif field_key in resolved_kw:
-            picked = resolved_kw[field_key]
-        if picked is None:
-            return match.group(0)
+    def _pick(picked: tuple[str, str], start: int) -> str:
+        nonlocal base_out
         arg_base, arg_path = picked
-        if arg_base and match.start() == 0 and not base_out:
+        if arg_base and start == 0 and not base_out:
             base_out = arg_base
         return arg_path
 
-    built = re.sub(r"\{([^}]*)\}", _replace, template).split("?", 1)[0]
+    built = sub_format_fields(
+        template,
+        lambda idx, start: _pick(resolved_pos[idx], start) if idx < len(resolved_pos) else None,
+        lambda key, start: _pick(resolved_kw[key], start) if key in resolved_kw else None,
+    ).split("?", 1)[0]
     return [(base_out, built)] if base_out else [split_url_base_path(built, config_names)]
 
 
@@ -188,10 +156,10 @@ def _set_leading_config_base(
 
 
 def _resolve_fstring(
-    url_ctx: _UrlCtx, fstring_node: Node, depth: int, var_limits: Mapping[str, int]
+    ctx: _UrlCtx, fstring_node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
-    src = url_ctx.file_ctx.src
-    config_names = url_ctx.file_ctx.config_names
+    src = ctx.file_ctx.src
+    config_names = ctx.file_ctx.config_names
     states: list[tuple[str, str]] = [("", "")]
     # Keep a leading config var (e.g. f"{API_BASE}/v1") in base instead of inlining it
     for child in fstring_node.children:
@@ -205,27 +173,28 @@ def _resolve_fstring(
             continue
         if expr.type == "identifier":
             identifier = node_text(expr, src)
+            # Only promote a config variable to `base` when it leads the URL or follows a scheme.
             if identifier in config_names:
                 led = _set_leading_config_base(states, identifier)
                 if led is not None:
                     states = led
                     continue
             if (
-                identifier in url_ctx.scope.var_strings
-                and len(url_ctx.scope.var_exprs.get(identifier, ())) <= 1
+                identifier in ctx.scope.var_strings
+                and len(ctx.scope.var_exprs.get(identifier, ())) <= 1
             ):
-                states = _append_url_segments(states, [("", url_ctx.scope.var_strings[identifier])])
-            elif identifier in url_ctx.scope.var_exprs:
-                resolved = _resolve_url(url_ctx, expr, depth + 1, var_limits)
+                states = _append_url_segments(states, [("", ctx.scope.var_strings[identifier])])
+            elif identifier in ctx.scope.var_exprs:
+                resolved = _resolve_url(ctx, expr, depth + 1, var_limits)
                 additions = resolved if resolved else [("", f"{{{identifier}}}")]
                 states = _append_url_segments(states, additions)
-            elif identifier in url_ctx.file_ctx.consts:
-                states = _append_url_segments(states, [("", url_ctx.file_ctx.consts[identifier])])
+            elif identifier in ctx.file_ctx.consts:
+                states = _append_url_segments(states, [("", ctx.file_ctx.consts[identifier])])
             else:
                 states = _append_url_segments(states, [("", f"{{{identifier}}}")])
         elif expr.type == "attribute":
             obj_text, attr = attr_parts(expr, src)
-            cfg_base, self_val = _lookup_config_or_self_attr(url_ctx, obj_text, attr)
+            cfg_base, self_val = _lookup_config_or_self_attr(ctx, obj_text, attr)
             if cfg_base:
                 led = _set_leading_config_base(states, cfg_base)
                 if led is not None:
@@ -241,7 +210,7 @@ def _resolve_fstring(
             else:
                 states = _append_url_segments(states, [("", f"{{{attr}}}")])
         elif expr.type == "call":
-            resolved = _resolve_call(url_ctx, expr, depth + 1, var_limits)
+            resolved = _resolve_call(ctx, expr, depth + 1, var_limits)
             additions = resolved if resolved else [("", "{expr}")]
             states = _append_url_segments(states, additions)
         else:
@@ -270,21 +239,21 @@ def _resolve_template_args(
 
 
 def _resolve_call(
-    url_ctx: _UrlCtx, call_node: Node, depth: int, var_limits: Mapping[str, int]
+    ctx: _UrlCtx, call_node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
-    src = url_ctx.file_ctx.src
+    src = ctx.file_ctx.src
     func_node = call_node.child_by_field_name("function")
     func_text = node_text(func_node, src)
     call_pos_args, call_kw_args = call_args(call_node)
 
     if func_text == "str" and len(call_pos_args) == 1:
-        return _resolve_url(url_ctx, call_pos_args[0], depth + 1, var_limits)
+        return _resolve_url(ctx, call_pos_args[0], depth + 1, var_limits)
 
     if func_node is not None and func_node.type == "attribute":
         attr = field_text(func_node, "attribute", src)
         obj_node = func_node.child_by_field_name("object")
         if attr in ("rstrip", "lstrip", "strip") and obj_node is not None:
-            obj_cands = _resolve_url(url_ctx, obj_node, depth + 1, var_limits)
+            obj_cands = _resolve_url(ctx, obj_node, depth + 1, var_limits)
             if obj_cands:
                 chars = (
                     quoted_text(call_pos_args[0], src)
@@ -299,19 +268,19 @@ def _resolve_call(
         if attr == "format" and obj_node is not None and obj_node.type == "string":
             template = quoted_text(obj_node, src)
             resolved_pos = _resolve_template_args(
-                url_ctx, call_pos_args, depth, var_limits, default_name="arg"
+                ctx, call_pos_args, depth, var_limits, default_name="arg"
             )
             resolved_kw = {
-                k: _resolve_template_args(url_ctx, [v], depth, var_limits, default_name=k)[0]
+                k: _resolve_template_args(ctx, [v], depth, var_limits, default_name=k)[0]
                 for k, v in call_kw_args.items()
             }
             return _substitute_format_template(
-                template, resolved_pos, resolved_kw, url_ctx.file_ctx.config_names
+                template, resolved_pos, resolved_kw, ctx.file_ctx.config_names
             )
 
     if func_text in ("urljoin", "urllib.parse.urljoin") and len(call_pos_args) >= 2:
-        left = _resolve_url(url_ctx, call_pos_args[0], depth + 1, var_limits)
-        right = _resolve_url(url_ctx, call_pos_args[1], depth + 1, var_limits)
+        left = _resolve_url(ctx, call_pos_args[0], depth + 1, var_limits)
+        right = _resolve_url(ctx, call_pos_args[1], depth + 1, var_limits)
         if left and right:
             joined_pairs: list[tuple[str, str]] = []
             for left_base, left_path in left:
@@ -356,34 +325,25 @@ def _resolve_binary(
         if left_node is None or left_node.type != "string" or right_node is None:
             return []
         template = quoted_text(left_node, src)
-        if right_node.type == "dictionary":
-            resolved_kw = {
-                k: _resolve_template_args(ctx, [v], depth, var_limits, default_name=k)[0]
-                for k, v in iter_dict_literal_entries(right_node, src)
-            }
-            base_out = ""
+        base_out = ""
 
-            def _replace_pct_kw(match: re.Match[str]) -> str:
-                nonlocal base_out
-                key = match.group(1)
-                if key not in resolved_kw:
-                    return match.group(0)
-                arg_base, arg_path = resolved_kw[key]
-                if arg_base and match.start() == 0 and not base_out:
-                    base_out = arg_base
-                return arg_path
+        def _resolve_pct_arg(arg_node: Node | None, start: int, key: str) -> str | None:
+            nonlocal base_out
+            if arg_node is None:
+                return None
+            arg_base, arg_path = _resolve_template_args(
+                ctx, [arg_node], depth, var_limits, default_name=key or "arg"
+            )[0]
+            if arg_base and start == 0 and not base_out:
+                base_out = arg_base
+            return arg_path
 
-            built = re.sub(r"%\(([^)]+)\)[sdfr]", _replace_pct_kw, template).split("?", 1)[0]
-            return (
-                [(base_out, built)]
-                if base_out
-                else [split_url_base_path(built, ctx.file_ctx.config_names)]
-            )
-        right_items = (
-            list(right_node.named_children) if right_node.type == "tuple" else [right_node]
+        built = sub_percent_fields(template, right_node, src, _resolve_pct_arg).split("?", 1)[0]
+        return (
+            [(base_out, built)]
+            if base_out
+            else [split_url_base_path(built, ctx.file_ctx.config_names)]
         )
-        right_values = _resolve_template_args(ctx, right_items, depth, var_limits)
-        return _substitute_template(r"%[sdfr]", template, right_values, ctx.file_ctx.config_names)
 
     if operator_text == "+":
         left = _resolve_url(ctx, left_node, depth + 1, var_limits)
@@ -430,16 +390,15 @@ def _resolve_identifier(
 
 
 def _resolve_concatenated_string(
-    url_ctx: _UrlCtx, node: Node, depth: int, var_limits: Mapping[str, int]
+    ctx: _UrlCtx, node: Node, depth: int, var_limits: Mapping[str, int]
 ) -> list[tuple[str, str]]:
     states: list[tuple[str, str]] = [("", "")]
     for ch in node.named_children:
-        part = _resolve_url(url_ctx, ch, depth + 1, var_limits)
+        part = _resolve_url(ctx, ch, depth + 1, var_limits)
         if not part:
             return []
         states = _append_url_segments(states, part)
-    config_names = url_ctx.file_ctx.config_names
-    return _finalize_url_states(states, config_names)
+    return _finalize_url_states(states, ctx.file_ctx.config_names)
 
 
 def _resolve_url(

@@ -14,11 +14,9 @@ from codefacts.languages.python.ast_utils import (
     callee_text,
     enclosing_scope_node,
     eval_string_expr,
-    field_text,
     is_fstring,
     iter_named_assignments,
     named_assignment,
-    node_text,
     parse_imports,
     quoted_field_text,
     quoted_text,
@@ -27,7 +25,6 @@ from codefacts.languages.python.ast_utils import (
     unwrap_assignment,
     unwrap_decorated,
     unwrap_parens,
-    walk,
     walk_scope,
 )
 from codefacts.languages.python.constants import (
@@ -35,9 +32,11 @@ from codefacts.languages.python.constants import (
     ENVIRONS_METHODS,
     LOGGER_FACTORY_NAMES,
 )
+from codefacts.languages.python.indexing.class_attrs import index_class_attributes
 from codefacts.languages.python.indexing.http_wrappers import index_http_wrappers
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
+    RawClass,
     RepoIndex,
     SqlAlchemyModelInfo,
 )
@@ -47,7 +46,6 @@ from codefacts.languages.python.indexing.orm import (
     index_orm_models,
 )
 from codefacts.languages.python.indexing.wrappers import (
-    index_class_attributes,
     index_fn_param_sdks,
     index_functions,
 )
@@ -56,11 +54,16 @@ from codefacts.languages.python.patterns import (
     django_url_config_var,
     extract_pydantic_env_prefix,
     is_http_client_ctor,
-    is_mounted_config_open,
     is_os_env_call,
     is_os_environ,
     is_pydantic_base_settings,
     is_starlette_or_decouple_ctor,
+    resolve_mounted_config_open,
+)
+from codefacts.ts_utils import (
+    field_text,
+    node_text,
+    walk,
 )
 
 __all__ = [
@@ -103,7 +106,7 @@ def _expr_reads_config(
                     attr in ENVIRONS_METHODS or attr in DJANGO_ENVIRON_URL_METHODS
                 ):
                     return True
-            if is_mounted_config_open(sub, callee, imap, src) is not None:
+            if resolve_mounted_config_open(sub, callee, imap, src)[0] is not None:
                 return True
     return False
 
@@ -173,6 +176,7 @@ def _extract_sa_default_schema(
     tree: Tree, src: bytes, tables: Sequence[str] = ()
 ) -> tuple[int, str] | None:
     """Extract default schema from AST schema_translate_map={None: ...} if present."""
+    # Inspect SQLAlchemy multi-tenant schema_translate_map={None: ...} configurations.
     # Priority: 1 = literal/local string, 2 = --tables prefix/suffix, 3 = f-string default.
     scope_cache: dict[int, tuple[dict[str, str], dict[str, Node]]] = {}
     best: tuple[int, str] | None = None
@@ -333,7 +337,7 @@ def _record_config_var(rel_path: str, var_name: str, index: RepoIndex) -> None:
 
 @dataclass(slots=True)
 class _Pass1State:
-    raw_classes: list[tuple[str, Node, bytes, list[str]]] = field(default_factory=list)
+    raw_classes: list[RawClass] = field(default_factory=list)
     raw_class_bases: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     pydantic_classes: dict[str, set[str]] = field(default_factory=dict)
     enum_classes: dict[str, set[str]] = field(default_factory=dict)
@@ -349,9 +353,9 @@ def _index_module_assignments(
     index: RepoIndex,
     ctx: AnalyzerContext,
     state: _Pass1State,
-    starlette_vars: Collection[str],
-    environs_vars: Collection[str],
+    client_vars: tuple[Collection[str], Collection[str]],
 ) -> None:
+    starlette_vars, environs_vars = client_vars
     imports = index.imports_by_file[rel_path]
     local_consts = dict(index.constants_by_file.get(rel_path, {}))
     consts = ChainMap(local_consts, *index.resolve_consts_for_file(rel_path, imports).maps)
@@ -414,7 +418,7 @@ def _index_class_definitions(
         class_name = field_text(node, "name", src)
         index.defined_classes_by_file.setdefault(rel_path, set()).add(class_name)
         bases = extract_bases(node, src)
-        state.raw_classes.append((rel_path, node, src, bases))
+        state.raw_classes.append(RawClass(rel_path, node, src, bases))
         state.raw_class_bases[(rel_path, class_name)] = bases
 
         if has_logging_pkg and any(
@@ -628,8 +632,7 @@ def build_repo_index(
             index,
             ctx,
             state,
-            starlette_vars,
-            environs_vars,
+            (starlette_vars, environs_vars),
         )
         _index_class_definitions(
             rel_path,
@@ -653,7 +656,8 @@ def build_repo_index(
 
     _resolve_class_bases(state.raw_class_bases, index)
     _propagate_class_hierarchies(state.pydantic_classes, state.enum_classes, index)
-    for rel_path, cls_node, src, _bases in state.raw_classes:
+    for raw_cls in state.raw_classes:
+        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
         class_name = field_text(cls_node, "name", src)
         if class_name not in index.config.pydantic_settings_classes_by_file.get(rel_path, ()):
             continue

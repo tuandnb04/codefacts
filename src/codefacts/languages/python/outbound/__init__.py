@@ -1,7 +1,5 @@
 """Python outbound_calls extractor (HTTP, gRPC, Kafka, AMQP, Redis, and client SDKs)."""
 
-from collections import ChainMap
-
 from tree_sitter import Node, Tree
 
 from codefacts.languages.python.ast_utils import (
@@ -11,18 +9,14 @@ from codefacts.languages.python.ast_utils import (
     ScopeCache,
     call_args,
     callee_text,
-    describe_dynamic_expr,
     enclosing_class_name,
     enclosing_function,
     enclosing_scope_node,
     eval_string_expr,
-    ident_tokens,
     is_outermost_chain_call,
-    node_text,
     quoted_text,
     unwind_call_chain,
     unwrap_parens,
-    walk,
 )
 from codefacts.languages.python.client_specs import (
     active_sdk_specs,
@@ -50,19 +44,26 @@ from codefacts.languages.python.outbound.url_resolver import resolve_url_candida
 from codefacts.languages.python.patterns import (
     HTTP_REQUEST_METHODS,
     direct_http_func_method,
+    extract_grpc_stub_base,
     extract_grpc_stub_service,
     extract_http_client_base_node,
     extract_http_method_and_url,
     is_framework_http_client,
     is_http_client_ctor,
     is_http_lib_module,
+    is_urllib_request_ctor,
+    is_urllib_urlopen_call,
     resolve_imported_module,
 )
 from codefacts.registry import get_sdk_specs
 from codefacts.schema import OutboundCall, UnresolvedItem
-from codefacts.ts_utils import HTTP_METHODS, join_url_paths
-
-__all__ = ["extract_outbound_calls"]
+from codefacts.ts_utils import (
+    HTTP_METHODS,
+    ident_tokens,
+    join_url_paths,
+    node_text,
+    walk,
+)
 
 _REDIS_CMDS = frozenset(
     {
@@ -119,18 +120,15 @@ def _describe_unresolved_url(
         url_node.type == "identifier" and node_text(url_node, file_ctx.src) in site.scope.var_exprs
     ):
         base_msg = f"URL built from dynamic variable '{node_text(url_node, file_ctx.src)}'"
+    elif url_node.type == "identifier":
+        ident = node_text(url_node, file_ctx.src)
+        base_msg = f"URL comes from parameter '{ident}' with no in-scope value"
+    elif url_node.type == "attribute":
+        base_msg = f"URL read from runtime attribute '{node_text(url_node, file_ctx.src)}'"
+    elif url_node.type == "call":
+        base_msg = f"URL returned by call '{callee_text(url_node, file_ctx.src)}(...)'"
     else:
-        base_msg = describe_dynamic_expr(
-            url_node,
-            file_ctx.src,
-            subject="URL",
-            var_prefix="comes from parameter",
-            attr_prefix="read from runtime attribute",
-            call_prefix="returned by call",
-            fallback="URL built from dynamic expression",
-        )
-        if url_node.type == "identifier":
-            base_msg += " with no in-scope value"
+        base_msg = "URL built from dynamic expression"
     return f"{base_msg} ({context_label})" if context_label else base_msg
 
 
@@ -164,11 +162,11 @@ def _emit_resolved_http_calls(
     file_ctx: OutboundFileCtx,
     site: CallSite,
     *,
-    fallback_base: str = "",
-    base_prefix: str = "",
+    base_pair: tuple[str, str] = ("", ""),
     require_relative_path: bool = False,
     context_label: str = "",
 ) -> None:
+    fallback_base, base_prefix = base_pair
     candidates = resolve_url_candidates(
         url_node,
         file_ctx,
@@ -210,35 +208,16 @@ def _emit_http_wrapper_call(
 ) -> None:
     method = wrapper_spec.method
     if wrapper_spec.method_param_idx is not None:
-        method_node = (
-            pos_args[wrapper_spec.method_param_idx]
-            if wrapper_spec.method_param_idx < len(pos_args)
-            else (
-                (
-                    kw_args.get(wrapper_spec.method_param_name)
-                    if wrapper_spec.method_param_name
-                    else None
-                )
-                or kw_args.get("method")
-            )
-        )
+        method_node = wrapper_spec.method_arg(pos_args, kw_args)
         if method_node is not None and method_node.type == "string":
             method = quoted_text(method_node, file_ctx.src).upper() or method
-    url_node = (
-        pos_args[wrapper_spec.url_param_idx]
-        if wrapper_spec.url_param_idx < len(pos_args)
-        else (
-            (kw_args.get(wrapper_spec.url_param_name) if wrapper_spec.url_param_name else None)
-            or kw_args.get("url")
-        )
-    )
+    url_node = wrapper_spec.url_arg(pos_args, kw_args)
     _emit_resolved_http_calls(
         url_node,
         method,
         file_ctx,
         site,
-        fallback_base=wrapper_spec.base_config,
-        base_prefix=wrapper_spec.base_prefix,
+        base_pair=(wrapper_spec.base_config, wrapper_spec.base_prefix),
         context_label=context_label,
     )
 
@@ -253,18 +232,7 @@ def _unwrap_urllib_request(
             cur = unwrap_parens(rhs_list[-1])
     if cur is not None and cur.type == "call":
         fn_text = callee_text(cur, file_ctx.src)
-        is_req = (
-            (
-                fn_text in ("Request", "urllib.request.Request")
-                and file_ctx.imap.has_package("urllib")
-            )
-            or file_ctx.imap.symbols.get(fn_text) == ("urllib.request", "Request")
-            or (
-                "." in fn_text
-                and resolve_imported_module(fn_text, file_ctx.imap) == "urllib.request.Request"
-            )
-        )
-        if is_req:
+        if is_urllib_request_ctor(fn_text, file_ctx.imap):
             req_pos, req_kw = call_args(cur)
             url_node = req_pos[0] if req_pos else req_kw.get("url")
             method_node = req_kw.get("method")
@@ -320,15 +288,7 @@ def _handle_standalone_call(
         )
         _emit_resolved_http_calls(url_node, method, file_ctx, site)
         return
-    is_urlopen = (
-        (fn_text in ("urlopen", "urllib.request.urlopen") and file_ctx.imap.has_package("urllib"))
-        or file_ctx.imap.symbols.get(fn_text) == ("urllib.request", "urlopen")
-        or (
-            "." in fn_text
-            and resolve_imported_module(fn_text, file_ctx.imap) == "urllib.request.urlopen"
-        )
-    )
-    if is_urlopen:
+    if is_urllib_urlopen_call(fn_text, file_ctx.imap):
         pos_args, kw_args = call_args(node)
         _handle_urlopen_call(pos_args, kw_args, file_ctx, site)
 
@@ -449,19 +409,18 @@ def _handle_http_client_call(
     )
 
     if self_client_pair is not None:
-        base_cfg, base_pfx = self_client_pair
+        base_pair = self_client_pair
     elif inline_client_pair is not None:
-        base_cfg, base_pfx = inline_client_pair
+        base_pair = inline_client_pair
     else:
-        base_cfg, base_pfx = site.bindings.local_http_clients.get(root_text, ("", ""))
+        base_pair = site.bindings.local_http_clients.get(root_text, ("", ""))
 
     _emit_resolved_http_calls(
         url_node,
         method,
         file_ctx,
         site,
-        fallback_base=base_cfg,
-        base_prefix=base_pfx,
+        base_pair=base_pair,
         require_relative_path=True,
     )
     return True
@@ -475,7 +434,7 @@ def _has_ident_token(text: str, candidates: tuple[str, ...]) -> bool:
 def _resolve_static_str(node: Node | None, file_ctx: OutboundFileCtx, site: CallSite) -> str:
     if node is None:
         return ""
-    lookup = ChainMap(site.scope.var_strings, dict(file_ctx.consts))
+    lookup = file_ctx.consts.new_child(site.scope.var_strings)
     return eval_string_expr(node, file_ctx.src, lookup) or ""
 
 
@@ -614,21 +573,15 @@ def _handle_grpc_chain_call(
         if stub_call is not None:
             svc = extract_grpc_stub_service(callee_text(stub_call, file_ctx.src), file_ctx.imap)
             if svc is not None:
-                stub_pos, _ = call_args(stub_call)
-                base_addr = ""
-                if stub_pos:
-                    ch_arg = stub_pos[0]
-                    if ch_arg.type == "call":
-                        merged_cfg = {
-                            **file_ctx.config_objects,
-                            **site.bindings.local_config_objects,
-                        }
-                        base_addr = _extract_grpc_channel_base(ch_arg, file_ctx, merged_cfg)
-                    elif ch_arg.type == "identifier":
-                        ch_var = node_text(ch_arg, file_ctx.src)
-                        base_addr = site.bindings.grpc_channels.get(
-                            ch_var, ch_var if ch_var in file_ctx.config_names else ""
-                        )
+                merged_cfg = {**file_ctx.config_objects, **site.bindings.local_config_objects}
+                base_addr = extract_grpc_stub_base(
+                    stub_call,
+                    file_ctx.src,
+                    file_ctx.imap,
+                    site.bindings.grpc_channels,
+                    file_ctx.config_names,
+                    lambda ch: _extract_grpc_channel_base(ch, file_ctx, merged_cfg),
+                )
                 grpc_stub = (svc, base_addr)
     if grpc_stub is None:
         return False

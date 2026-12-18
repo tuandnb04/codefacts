@@ -11,17 +11,19 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
-    field_text,
-    node_text,
     unwind_call_chain,
     unwrap_parens,
-    walk,
 )
 from codefacts.languages.python.db.common import DbCallContext, literal_str
 from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import SqlAlchemyModelInfo
 from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.sql_extract import SQL_KEYWORDS
+from codefacts.ts_utils import (
+    field_text,
+    node_text,
+    walk,
+)
 
 _MAX_COLLECTION_DEPTH = 5
 _MAX_SA2_CHAIN_DEPTH = 6
@@ -171,7 +173,11 @@ def _sa_model_match_names(
 
 
 def _resolve_sa_arg_model(
-    arg: Node, call: DbCallContext, *, resolve_aliases: bool = True
+    arg: Node,
+    call: DbCallContext,
+    *,
+    resolve_aliases: bool = True,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
 ) -> SqlAlchemyModelInfo | None:
     unwrapped = unwrap_parens(arg)
     if unwrapped is None:
@@ -183,8 +189,8 @@ def _resolve_sa_arg_model(
         if resolved is None and "." in ref:
             resolved = call.index.resolve_sa_model(ref.rsplit(".", 1)[0], call.rel_path, call.imap)
         if resolved is None and resolve_aliases:
-            sa_aliases = _collect_sa_var_aliases(call)
-            resolved = sa_aliases.get(ref) or sa_aliases.get(ref.split(".")[0])
+            aliases = _collect_sa_var_aliases(call) if sa_aliases is None else sa_aliases
+            resolved = aliases.get(ref) or aliases.get(ref.split(".")[0])
         return resolved
     if unwrapped.type == "call":
         direct = call.index.resolve_sa_model(
@@ -194,36 +200,45 @@ def _resolve_sa_arg_model(
             return direct
         pos_args, _ = call_args(unwrapped)
         for sub_arg in pos_args:
-            found = _resolve_sa_arg_model(sub_arg, call, resolve_aliases=resolve_aliases)
+            found = _resolve_sa_arg_model(
+                sub_arg, call, resolve_aliases=resolve_aliases, sa_aliases=sa_aliases
+            )
             if found is not None:
                 return found
     return None
 
 
-def _resolve_sa_expr_model(expr: Node, call: DbCallContext) -> SqlAlchemyModelInfo | None:
-    src, scope, index, rel_path, imap = call.src, call.scope, call.index, call.rel_path, call.imap
+def _resolve_sa_expr_model(
+    expr: Node,
+    call: DbCallContext,
+    *,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
+) -> SqlAlchemyModelInfo | None:
     if expr.type == "call":
-        return index.resolve_sa_model(callee_text(expr, src), rel_path, imap)
+        return call.index.resolve_sa_model(callee_text(expr, call.src), call.rel_path, call.imap)
     if expr.type == "identifier":
-        var_name = node_text(expr, src)
-        if var_name in scope.param_types:
-            resolved = index.resolve_sa_model(scope.param_types[var_name], rel_path, imap)
+        var_name = node_text(expr, call.src)
+        if var_name in call.scope.param_types:
+            resolved = call.index.resolve_sa_model(
+                call.scope.param_types[var_name], call.rel_path, call.imap
+            )
             if resolved is not None:
                 return resolved
-        if var_name in scope.var_exprs:
-            for raw_rhs in scope.var_exprs[var_name]:
+        if var_name in call.scope.var_exprs:
+            aliases = _collect_sa_var_aliases(call) if sa_aliases is None else sa_aliases
+            for raw_rhs in call.scope.var_exprs[var_name]:
                 rhs = unwrap_parens(raw_rhs) or raw_rhs
-                resolved = _resolve_sa_arg_model(rhs, call)
+                resolved = _resolve_sa_arg_model(rhs, call, sa_aliases=aliases)
                 if resolved is not None:
                     return resolved
                 if rhs.type == "call":
-                    _root_rhs, steps_rhs = unwind_call_chain(rhs, src)
+                    _root_rhs, steps_rhs = unwind_call_chain(rhs, call.src)
                     for step_name, _, step_pos, _ in steps_rhs:
                         if step_name in ("query", "get", "scalars", "scalar") and step_pos:
-                            resolved = _resolve_sa_arg_model(step_pos[0], call)
+                            resolved = _resolve_sa_arg_model(step_pos[0], call, sa_aliases=aliases)
                             if resolved is not None:
                                 return resolved
-        return index.guess_sa_model(var_name, rel_path, imap)
+        return call.index.guess_sa_model(var_name, call.rel_path, call.imap)
     return None
 
 
@@ -233,30 +248,31 @@ def _resolve_sa_collection_model(
     depth: int = 0,
     visited: frozenset[str] = frozenset(),
 ) -> SqlAlchemyModelInfo | None:
-    src, scope, index, rel_path, imap = call.src, call.scope, call.index, call.rel_path, call.imap
     if depth > _MAX_COLLECTION_DEPTH:
         return None
     if expr.type in ("list_comprehension", "list", "tuple") and expr.named_children:
         for child in walk(expr.named_children[0]):
             if child.type == "call":
-                model_ref = callee_text(child, src)
-                resolved = index.resolve_sa_model(model_ref, rel_path, imap)
+                model_ref = callee_text(child, call.src)
+                resolved = call.index.resolve_sa_model(model_ref, call.rel_path, call.imap)
                 if resolved is not None:
                     return resolved
     if expr.type == "identifier":
-        var_name = node_text(expr, src)
+        var_name = node_text(expr, call.src)
         if var_name in visited:
             return None
-        if var_name in scope.param_types:
-            resolved = index.resolve_sa_model(scope.param_types[var_name], rel_path, imap)
+        if var_name in call.scope.param_types:
+            resolved = call.index.resolve_sa_model(
+                call.scope.param_types[var_name], call.rel_path, call.imap
+            )
             if resolved is not None:
                 return resolved
         next_visited = visited | {var_name}
-        for rhs in scope.var_exprs.get(var_name, []):
+        for rhs in call.scope.var_exprs.get(var_name, []):
             resolved = _resolve_sa_collection_model(rhs, call, depth + 1, next_visited)
             if resolved is not None:
                 return resolved
-        return index.guess_sa_model(var_name, rel_path, imap)
+        return call.index.guess_sa_model(var_name, call.rel_path, call.imap)
     return None
 
 
@@ -348,18 +364,19 @@ def _resolve_joined_model(
     primary: SqlAlchemyModelInfo,
     call: DbCallContext,
     join_cols: list[str] | None,
+    *,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
 ) -> SqlAlchemyModelInfo | None:
-    src, index, rel_path, imap = call.src, call.index, call.rel_path, call.imap
     if join_arg.type == "attribute":
-        join_obj_ref, join_attr = attr_parts(join_arg, src)
-        owner = index.resolve_sa_model(join_obj_ref, rel_path, imap)
+        join_obj_ref, join_attr = attr_parts(join_arg, call.src)
+        owner = call.index.resolve_sa_model(join_obj_ref, call.rel_path, call.imap)
         if owner is not None:
             rel_key = owner.relationship_keys.get(join_attr)
             joined_model = (
-                index.orm.sa_models_by_file.get(rel_key)
+                call.index.orm.sa_models_by_file.get(rel_key)
                 if rel_key is not None
-                else index.resolve_sa_model(
-                    owner.relationships.get(join_attr, ""), owner.rel_path or rel_path
+                else call.index.resolve_sa_model(
+                    owner.relationships.get(join_attr, ""), owner.rel_path or call.rel_path
                 )
             )
             if joined_model is not None and owner.name == primary.name:
@@ -368,7 +385,7 @@ def _resolve_joined_model(
                     join_cols.append(fk_col)
             return joined_model
         return None
-    return _resolve_sa_arg_model(join_arg, call)
+    return _resolve_sa_arg_model(join_arg, call, sa_aliases=sa_aliases)
 
 
 def _emit_joined_accesses(
@@ -407,8 +424,12 @@ def _append_joined_model(
     call: DbCallContext,
     join_cols: list[str] | None,
     joined_models: list[SqlAlchemyModelInfo],
+    *,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
 ) -> None:
-    joined_model = _resolve_joined_model(target_node, primary, call, join_cols)
+    joined_model = _resolve_joined_model(
+        target_node, primary, call, join_cols, sa_aliases=sa_aliases
+    )
     if (
         joined_model is not None
         and joined_model.name != primary.name
@@ -461,7 +482,9 @@ def _collect_sa_chain_clauses(
         elif step_name == "get" and (pos_args or "ident" in kw_args):
             filter_cols.append(primary.pk_column)
         elif step_name in ("join", "outerjoin") and pos_args:
-            _append_joined_model(pos_args[0], primary, call, join_cols, joined_models)
+            _append_joined_model(
+                pos_args[0], primary, call, join_cols, joined_models, sa_aliases=sa_aliases
+            )
             if len(pos_args) >= 2:
                 _extract_sa_join_cols(pos_args[1], call.src, primary_names, join_cols)
         elif handle_options and step_name == "options" and pos_args:
@@ -528,7 +551,10 @@ def _normalize_model_ref(ref_text: str, imap: ImportMap) -> str:
 
 
 def _resolve_sa2_target(
-    expr_node: Node, call: DbCallContext
+    expr_node: Node,
+    call: DbCallContext,
+    *,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
 ) -> tuple[SqlAlchemyModelInfo, str, list[CallStep], list[SqlAlchemyModelInfo]] | None:
     collected = _collect_sa2_chain(expr_node, call.src, call.scope, call.imap)
     if collected is not None:
@@ -541,7 +567,7 @@ def _resolve_sa2_target(
         models: list[SqlAlchemyModelInfo] = []
         seen_keys: set[tuple[str, str]] = set()
         for arg in targets:
-            resolved = _resolve_sa_arg_model(arg, call)
+            resolved = _resolve_sa_arg_model(arg, call, sa_aliases=sa_aliases)
             if resolved is not None and (resolved.rel_path, resolved.name) not in seen_keys:
                 seen_keys.add((resolved.rel_path, resolved.name))
                 models.append(resolved)
@@ -549,7 +575,7 @@ def _resolve_sa2_target(
             for step_name, _, step_pos, _ in steps:
                 if step_name == "select_from":
                     for arg in step_pos:
-                        resolved = _resolve_sa_arg_model(arg, call)
+                        resolved = _resolve_sa_arg_model(arg, call, sa_aliases=sa_aliases)
                         if (
                             resolved is not None
                             and (resolved.rel_path, resolved.name) not in seen_keys
@@ -580,10 +606,11 @@ def _emit_sa_query_chain(
     *,
     handle_options: bool = False,
     extra_models: list[SqlAlchemyModelInfo] | None = None,
+    sa_aliases: Mapping[str, SqlAlchemyModelInfo] | None = None,
 ) -> None:
-    sa_aliases = _collect_sa_var_aliases(call)
+    aliases = _collect_sa_var_aliases(call) if sa_aliases is None else sa_aliases
     filter_cols, join_cols, conditions, joined_models = _collect_sa_chain_clauses(
-        steps, filter_step_names, primary, call, sa_aliases, handle_options=handle_options
+        steps, filter_step_names, primary, call, aliases, handle_options=handle_options
     )
     if extra_models:
         seen = {(primary.rel_path, primary.name)} | {(m.rel_path, m.name) for m in joined_models}
@@ -598,17 +625,26 @@ def _emit_sa_query_chain(
         join_columns=join_cols,
         conditions=conditions,
     )
-    _emit_joined_accesses(joined_models, steps, filter_step_names, call, sa_aliases)
+    _emit_joined_accesses(joined_models, steps, filter_step_names, call, aliases)
 
 
 def _try_sqlalchemy_v2(expr_node: Node, call: DbCallContext) -> bool:
     """Handle SQLAlchemy 2.0 select/update/delete/insert statements."""
-    target = _resolve_sa2_target(expr_node, call)
+    sa_aliases = _collect_sa_var_aliases(call)
+    target = _resolve_sa2_target(expr_node, call, sa_aliases=sa_aliases)
     if target is None:
         return False
     primary, root_fn, steps, extra_models = target
     op = "read" if root_fn == "select" else "write"
-    _emit_sa_query_chain(primary, op, steps, ("where", "filter"), call, extra_models=extra_models)
+    _emit_sa_query_chain(
+        primary,
+        op,
+        steps,
+        ("where", "filter"),
+        call,
+        extra_models=extra_models,
+        sa_aliases=sa_aliases,
+    )
     return True
 
 
@@ -618,10 +654,11 @@ def _handle_sa_query(
     step_names: list[str],
     call: DbCallContext,
 ) -> None:
+    sa_aliases = _collect_sa_var_aliases(call)
     sa_models_in_query: list[SqlAlchemyModelInfo] = []
     seen_keys: set[tuple[str, str]] = set()
     for arg in first_pos:
-        resolved = _resolve_sa_arg_model(arg, call)
+        resolved = _resolve_sa_arg_model(arg, call, sa_aliases=sa_aliases)
         if resolved is not None and (resolved.rel_path, resolved.name) not in seen_keys:
             seen_keys.add((resolved.rel_path, resolved.name))
             sa_models_in_query.append(resolved)
@@ -642,6 +679,7 @@ def _handle_sa_query(
         call,
         handle_options=True,
         extra_models=sa_models_in_query[1:],
+        sa_aliases=sa_aliases,
     )
 
 

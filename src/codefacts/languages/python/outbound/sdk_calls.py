@@ -7,7 +7,6 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
-    node_text,
     quoted_text,
     unwind_call_chain,
 )
@@ -20,6 +19,9 @@ from codefacts.languages.python.client_specs import (
 from codefacts.languages.python.outbound.context import CallSite, OutboundFileCtx
 from codefacts.languages.python.patterns import resolve_imported_module
 from codefacts.schema import OutboundCall
+from codefacts.ts_utils import (
+    node_text,
+)
 
 
 def _make_sdk_call(
@@ -179,7 +181,7 @@ def try_sdk_var_call(
     else:
         return False
     spec = file_ctx.specs[sdk_name]
-    if (file_ctx.rel_path, site.fn_short) in file_ctx.index.outbound.dispatch_wrappers_by_file:
+    if (file_ctx.rel_path, site.fn) in file_ctx.index.outbound.dispatch_wrappers_by_file:
         return True
 
     if spec.terminal_method:

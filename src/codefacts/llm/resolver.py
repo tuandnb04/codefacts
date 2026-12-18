@@ -21,7 +21,7 @@ from codefacts.schema import (
 from codefacts.ts_utils import ident_tokens
 
 DEFAULT_TOKEN_BUDGET = 2_000_000
-# Cap per-prompt schema tables to keep prompt size bounded on large repos.
+# Limit schema tables per prompt so large repos stay within context budgets.
 MAX_SCHEMA_TABLES = 40
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)

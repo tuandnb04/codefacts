@@ -1,5 +1,3 @@
-"""Tests for SQLAlchemy ORM/Core db_accesses extraction."""
-
 from pathlib import Path
 
 from codefacts.analyzer import AnalyzerContext
@@ -80,7 +78,7 @@ def find_item(db_session: Session) -> None:
     assert tag_q["filter_columns"] == ["label"]
 
 
-def test_sqlalchemy_v2_select_join_and_reassignment(extract: ExtractFn) -> None:
+def test_sqlalchemy_v2_select_and_reassignment(extract: ExtractFn) -> None:
     data = extract(
         {
             "sa2/models.py": _SA2_MODELS,
@@ -131,7 +129,7 @@ def run_v2(session: Session) -> None:
     assert any(d["table"] == "users" and d["op"] == "write" for d in dbs)
 
 
-def test_sqlalchemy_dynamic_sql_and_unknown_model_unresolved(extract: ExtractFn) -> None:
+def test_sqlalchemy_dynamic_and_unknown_model(extract: ExtractFn) -> None:
     data = extract(
         {
             "sa2/repo.py": """from sqlalchemy.orm import Session
@@ -322,7 +320,7 @@ def remove_item(db_session: SessionLocal, item: Item):
     assert any(d["table"] in ("items", "public.items") and d["op"] == "write" for d in sa_rows)
 
 
-def test_sqlalchemy_custom_base_and_tenant_schema(extract: ExtractFn) -> None:
+def test_sqlalchemy_custom_base_and_schema(extract: ExtractFn) -> None:
     files_with_default = {
         "sa_custom.py": """from sqlalchemy import Column, Integer, String
 from sqlalchemy.ext.declarative import declarative_base
@@ -466,7 +464,7 @@ def run(session: Session) -> None:
     assert data["db_accesses"][0]["filter_columns"] == ["id", "status"]
 
 
-def test_non_sa_db_session_ignored_and_mro_mixins(extract: ExtractFn) -> None:
+def test_non_sa_session_and_mro_mixins(extract: ExtractFn) -> None:
     no_sa = extract({"plain.py": "def f(db_session):\n    return db_session.query('x')\n"})
     assert no_sa["db_accesses"] == []
     assert no_sa["unresolved"] == []
@@ -494,7 +492,7 @@ class Item(AuditMixin, Base):
     assert with_sa["db_accesses"] == []
 
 
-def test_sqlalchemy_declarative_base_not_indexed_as_table(tmp_path: Path) -> None:
+def test_sqlalchemy_declarative_base_skipped(tmp_path: Path) -> None:
     m = tmp_path / "models.py"
     m.write_text(
         """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -513,7 +511,7 @@ class Order(Base):
     assert ctx.table_schemas["orders"] == {"id", "status"}
 
 
-def test_sqlalchemy_qualified_model_and_negated_filters(extract: ExtractFn) -> None:
+def test_sqlalchemy_qualified_and_negated_filters(extract: ExtractFn) -> None:
     data = extract(
         {
             "models.py": """from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -547,7 +545,7 @@ def run(db: Session) -> None:
     assert by_line[9]["conditions"] == ["status = 'paid'"]
 
 
-def test_sqlalchemy_inherited_base_columns_and_aliased_kwargs(
+def test_sqlalchemy_inherited_cols_and_aliases(
     extract: ExtractFn, tmp_path: Path
 ) -> None:
     m = tmp_path / "models.py"
@@ -593,7 +591,7 @@ def run(db: Session) -> None:
     assert any(d["table"] == "orders" and d["op"] == "write" for d in dbs)
 
 
-def test_sqlalchemy_aliased_import_text_and_query_get(extract: ExtractFn) -> None:
+def test_sqlalchemy_aliased_text_and_get(extract: ExtractFn) -> None:
     data = extract(
         {
             "models.py": """from sqlalchemy import Column, Integer, String, select, text as sa_text
@@ -621,7 +619,7 @@ def run(db: Session) -> None:
     assert by_line[16]["filter_columns"] == ["id"]
 
 
-def test_sqlalchemy_select_from_and_negated_column_ops(extract: ExtractFn) -> None:
+def test_sqlalchemy_select_from_and_negated_ops(extract: ExtractFn) -> None:
     data = extract(
         {
             "models.py": """from sqlalchemy import Column, Integer, String, select, func

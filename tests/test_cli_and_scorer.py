@@ -1,5 +1,3 @@
-"""Tests for scanner, CLI flags, and scorer."""
-
 from pathlib import Path
 
 import pytest
@@ -115,7 +113,7 @@ def test_cli_score_invalid_json(
     assert expected_err in capsys.readouterr().err
 
 
-def test_scorer_filter_columns_aligned_with_fact_matching() -> None:
+def test_scorer_filter_columns_alignment() -> None:
     pred: dict[str, list[dict[str, object]]] = {
         "db_accesses": [
             {
@@ -161,6 +159,28 @@ def test_scorer_filter_columns_aligned_with_fact_matching() -> None:
     assert sc["filter_columns"]["tp"] == 1
     assert sc["filter_columns"]["precision"] == 1.0
     assert sc["filter_columns"]["recall"] == 1.0
+
+
+def test_scorer_filter_columns_empty_precision() -> None:
+    gold_with_filter: dict[str, list[dict[str, object]]] = {
+        "db_accesses": [
+            {
+                "file": "a.py",
+                "line": 10,
+                "function": "f",
+                "table": "public.orders",
+                "op": "read",
+                "filter_columns": ["id"],
+            }
+        ]
+    }
+    sc_miss = score_reports({"db_accesses": []}, gold_with_filter)
+    assert sc_miss["filter_columns"]["precision"] == 0.0
+    assert sc_miss["filter_columns"]["recall"] == 0.0
+
+    sc_both_empty = score_reports({"db_accesses": []}, {"db_accesses": []})
+    assert sc_both_empty["filter_columns"]["precision"] == 1.0
+    assert sc_both_empty["filter_columns"]["recall"] == 1.0
 
 
 def test_scorer_closest_line_tie_breaking() -> None:

@@ -1,5 +1,3 @@
-"""Tests for CodeFactsReport.from_dict and incremental cache helpers."""
-
 import json
 from pathlib import Path
 

@@ -1,5 +1,3 @@
-"""Optional LLM resolution helpers and hook loaders."""
-
 from pathlib import Path
 
 from codefacts.analyzer import hash_python_tree

@@ -1,6 +1,4 @@
-"""Shared call-site and scope-binding context for Python outbound_calls."""
-
-from collections.abc import Mapping
+from collections import ChainMap
 from dataclasses import dataclass, field
 from typing import Self
 
@@ -55,7 +53,7 @@ class OutboundFileCtx:
     index: RepoIndex
     specs: dict[str, SdkSpec]
     active_specs: dict[str, SdkSpec]
-    consts: Mapping[str, str]
+    consts: ChainMap[str, str]
     config_names: set[str]
     config_objects: dict[str, set[str]]
     local_http_symbols: set[str]

@@ -50,10 +50,7 @@ If `--llm` should cut function-level snippets for the new language, also call `r
 
 ## Shared core utilities for new languages
 
-- `codefacts.ts_utils`:
-  - Parse caching: `TreeCache` (shared Pass 1/Pass 2 tree-sitter parse cache).
-  - AST traversal & naming: `node_text`, `field_text`, `walk`, `walk_scope`, `contains_identifier`, `enclosing_name`, `camel_to_snake`, `ident_tokens`.
-  - URL & config helpers: `split_url_base_path`, `join_url_paths`, `HTTP_METHODS`, `MOUNTED_CONFIG_PREFIXES`.
+- `codefacts.ts_utils`: `TreeCache` (shared Pass 1/Pass 2 tree-sitter parse cache), AST traversal/naming helpers (`walk`, `walk_scope`, `enclosing_name`, `camel_to_snake`, `ident_tokens`), and URL/config helpers (`split_url_base_path`, `join_url_paths`, `HTTP_METHODS`, `MOUNTED_CONFIG_PREFIXES`).
 - `codefacts.sql_extract`: `SQL_KEYWORDS` and `extract_sql_facts(...)` for sqlglot-based SQL parsing and `--tables` whitelist resolution.
 - `AnalyzerContext` (`src/codefacts/analyzer.py`): `resolve_table(...)` and `register_table_schema(...)`.
 

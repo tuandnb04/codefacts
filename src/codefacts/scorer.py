@@ -148,7 +148,11 @@ def _score_filter_columns(
         "tp": filter_tp,
         "pred": filter_pred,
         "gold": filter_gold,
-        "precision": round(filter_tp / filter_pred, 4) if filter_pred else 1.0,
+        "precision": (
+            round(filter_tp / filter_pred, 4)
+            if filter_pred
+            else (1.0 if not filter_gold else 0.0)
+        ),
         "recall": round(filter_tp / filter_gold, 4) if filter_gold else 1.0,
     }
 

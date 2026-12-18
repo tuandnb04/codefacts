@@ -1,6 +1,4 @@
-"""Shared call-site context and literal formatting helpers for Python DB extractors."""
-
-from collections.abc import Mapping
+from collections import ChainMap
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -10,11 +8,13 @@ from codefacts.languages.python.ast_utils import (
     FunctionScope,
     ImportMap,
     is_fstring,
-    node_text,
     quoted_text,
 )
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.schema import DbAccess, UnresolvedItem
+from codefacts.ts_utils import (
+    node_text,
+)
 
 
 @dataclass(slots=True)
@@ -27,7 +27,7 @@ class DbCallContext:
     src: bytes
     scope: FunctionScope
     imap: ImportMap
-    consts: Mapping[str, str]
+    consts: ChainMap[str, str]
     index: RepoIndex
     ctx: AnalyzerContext
     accesses: list[DbAccess]

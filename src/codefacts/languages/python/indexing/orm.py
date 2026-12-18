@@ -1,5 +1,6 @@
 """ORM model, relation, manager, and queryset indexing for Django and SQLAlchemy."""
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tree_sitter import Node
@@ -9,25 +10,28 @@ from codefacts.languages.python.ast_utils import (
     ImportMap,
     call_args,
     callee_text,
-    camel_to_snake,
     extract_from_queryset_arg,
     extract_generic_type_arg,
-    field_text,
     is_fstring,
     iter_assignments,
     iter_named_assignments,
-    node_text,
     quoted_field_text,
     quoted_text,
     strip_quotes,
     unwrap_assignment,
     unwrap_decorated,
-    walk,
 )
 from codefacts.languages.python.indexing.models import (
     DjangoModelInfo,
+    RawClass,
     RepoIndex,
     SqlAlchemyModelInfo,
+)
+from codefacts.ts_utils import (
+    camel_to_snake,
+    field_text,
+    node_text,
+    walk,
 )
 
 DJANGO_BASE_HINTS = frozenset({"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"})
@@ -317,17 +321,23 @@ def _is_sa_base_ref(rel_path: str, base_name: str, imap: ImportMap, index: RepoI
 
 
 def _collect_orm_candidates(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    raw_classes: list[RawClass],
     pydantic_classes: dict[str, set[str]],
     index: RepoIndex,
 ) -> tuple[
-    dict[tuple[str, str], tuple[Node, bytes, list[str]]],
-    dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    dict[tuple[str, str], RawClass],
+    dict[tuple[str, str], RawClass],
 ]:
-    django_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
-    sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]] = {}
+    django_candidates: dict[tuple[str, str], RawClass] = {}
+    sa_candidates: dict[tuple[str, str], RawClass] = {}
 
-    for rel_path, cls_node, src, bases in raw_classes:
+    for raw_cls in raw_classes:
+        rel_path, cls_node, src, bases = (
+            raw_cls.rel_path,
+            raw_cls.node,
+            raw_cls.src,
+            raw_cls.bases,
+        )
         cname = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         imap = index.imports_by_file.get(rel_path) or ImportMap()
@@ -343,32 +353,33 @@ def _collect_orm_candidates(
             and not (is_sa and imap.has_package("flask_sqlalchemy"))
         ) or "models.Model" in field_text(cls_node, "superclasses", src)
         if is_sa and not is_dj:
-            sa_candidates[(rel_path, cname)] = (cls_node, src, bases)
+            sa_candidates[(rel_path, cname)] = raw_cls
         elif is_dj:
-            django_candidates[(rel_path, cname)] = (cls_node, src, bases)
+            django_candidates[(rel_path, cname)] = raw_cls
 
     # Propagate ORM classification down class inheritance chains
     changed = True
     while changed:
         changed = False
-        for rel_path, cls_node, src, bases in raw_classes:
+        for raw_cls in raw_classes:
+            rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
             cname = field_text(cls_node, "name", src)
             key = (rel_path, cname)
             if cname in pydantic_classes.get(rel_path, ()):
                 continue
             base_keys = index.class_bases_by_file.get(key, [])
             if key not in django_candidates and any(bk in django_candidates for bk in base_keys):
-                django_candidates[key] = (cls_node, src, bases)
+                django_candidates[key] = raw_cls
                 changed = True
             elif key not in sa_candidates and any(bk in sa_candidates for bk in base_keys):
-                sa_candidates[key] = (cls_node, src, bases)
+                sa_candidates[key] = raw_cls
                 changed = True
 
     return django_candidates, sa_candidates
 
 
 def _build_django_models(
-    django_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    django_candidates: dict[tuple[str, str], RawClass],
     app_dirs: set[str],
     index: RepoIndex,
     ctx: AnalyzerContext,
@@ -379,7 +390,8 @@ def _build_django_models(
     raw_rel_map: dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]] = {}
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]] = []
 
-    for (rel_path, cname), (cls_node, src, _bases) in django_candidates.items():
+    for (rel_path, cname), raw_cls in django_candidates.items():
+        cls_node, src = raw_cls.node, raw_cls.src
         body = cls_node.child_by_field_name("body")
         abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
         app_label = meta_app or _infer_django_app_label(rel_path, app_dirs)
@@ -496,83 +508,75 @@ def _parse_sa_column_call(right: Node, field_name: str, src: bytes) -> tuple[boo
     return is_pk, col_name, _extract_sa_foreign_keys(col_pos_args, src)
 
 
-def _parse_sa_model_body(
-    body: Node, src: bytes
-) -> tuple[str, str, str, dict[str, str], dict[str, str], bool]:
-    explicit_tbl = ""
-    explicit_schema = ""
-    pk_col = "id"
-    rels: dict[str, str] = {}
-    fk_cols: dict[str, str] = {}
-    is_abstract = False
+@dataclass(slots=True)
+class _SaModelBody:
+    explicit_tbl: str = ""
+    explicit_schema: str = ""
+    pk_col: str = "id"
+    rels: dict[str, str] = field(default_factory=dict)
+    fk_cols: dict[str, str] = field(default_factory=dict)
+    is_abstract: bool = False
+
+
+def _parse_sa_model_body(body: Node, src: bytes) -> _SaModelBody:
+    parsed = _SaModelBody()
     for field_name, right in iter_named_assignments(body, src):
         if field_name == "__tablename__":
-            explicit_tbl = quoted_text(right, src)
+            parsed.explicit_tbl = quoted_text(right, src)
         elif field_name == "__abstract__" and node_text(right, src) == "True":
-            is_abstract = True
+            parsed.is_abstract = True
         elif field_name == "__table_args__":
-            explicit_schema = _parse_sa_table_args_schema(right, src)
+            parsed.explicit_schema = _parse_sa_table_args_schema(right, src)
         elif right.type == "call":
             fn_short = callee_text(right, src).split(".")[-1]
             if fn_short in ("Column", "mapped_column"):
                 is_pk, col_name, fk_tables = _parse_sa_column_call(right, field_name, src)
                 if is_pk:
-                    pk_col = col_name
+                    parsed.pk_col = col_name
                 for fk_tbl in fk_tables:
-                    fk_cols[fk_tbl] = col_name
+                    parsed.fk_cols[fk_tbl] = col_name
             elif fn_short == "relationship":
                 rel_pos_args, _ = call_args(right)
                 if rel_pos_args:
                     target = quoted_text(rel_pos_args[0], src).split(".")[-1]
                     if target:
-                        rels[field_name] = target
-    return explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract
+                        parsed.rels[field_name] = target
+    return parsed
 
 
 def _build_sqlalchemy_models(
-    sa_candidates: dict[tuple[str, str], tuple[Node, bytes, list[str]]],
+    sa_candidates: dict[tuple[str, str], RawClass],
     sa_mixin_cols: dict[tuple[str, str], set[str]],
     index: RepoIndex,
     ctx: AnalyzerContext,
 ) -> None:
     raw_sa_rels: dict[tuple[str, str], dict[str, str]] = {}
-    for (rel_path, cname), (cls_node, src, bases) in sa_candidates.items():
+    for (rel_path, cname), raw_cls in sa_candidates.items():
+        cls_node, src, bases = raw_cls.node, raw_cls.src, raw_cls.bases
         body = cls_node.child_by_field_name("body")
         cols = set(sa_mixin_cols.get((rel_path, cname), ()))
         for base_rel, base_name in index.iter_class_mro(rel_path, cname)[1:]:
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
-        if body is not None:
-            explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract = (
-                _parse_sa_model_body(body, src)
-            )
-        else:
-            explicit_tbl, explicit_schema, pk_col, rels, fk_cols, is_abstract = (
-                "",
-                "",
-                "id",
-                {},
-                {},
-                False,
-            )
-        if is_abstract or (
-            not explicit_tbl
+        parsed = _parse_sa_model_body(body, src) if body is not None else _SaModelBody()
+        if parsed.is_abstract or (
+            not parsed.explicit_tbl
             and any(b in ("DeclarativeBase", "DeclarativeBaseNoMeta") for b in bases)
         ):
             continue
-        tbl_name = explicit_tbl or camel_to_snake(cname)
-        schema = explicit_schema or index.orm.sa_default_schema
+        tbl_name = parsed.explicit_tbl or camel_to_snake(cname)
+        schema = parsed.explicit_schema or index.orm.sa_default_schema
         raw_tbl = f"{schema}.{tbl_name}" if schema else tbl_name
         resolved_tbl = ctx.resolve_table(raw_tbl, strict_whitelist=False) or raw_tbl
         sa_info = SqlAlchemyModelInfo(
             name=cname,
             table=resolved_tbl,
             rel_path=rel_path,
-            pk_column=pk_col,
+            pk_column=parsed.pk_col,
             columns=cols,
-            relationships=rels,
-            fk_columns=fk_cols,
+            relationships=parsed.rels,
+            fk_columns=parsed.fk_cols,
         )
-        raw_sa_rels[(rel_path, cname)] = rels
+        raw_sa_rels[(rel_path, cname)] = parsed.rels
         index.orm.sa_models_by_file[(rel_path, cname)] = sa_info
         index.orm.sa_models_by_name.setdefault(cname, []).append(sa_info)
 
@@ -589,7 +593,7 @@ def _build_sqlalchemy_models(
 
 
 def _index_querysets_and_bindings(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    raw_classes: list[RawClass],
     index: RepoIndex,
 ) -> None:
     for (m_rel, mname), info in index.orm.django_models_by_file.items():
@@ -599,7 +603,13 @@ def _index_querysets_and_bindings(
             key_target = mgr_target if mgr_target is not None else (m_rel, mgr)
             index.orm.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
-    for rel_path, cls_node, src, bases in raw_classes:
+    for raw_cls in raw_classes:
+        rel_path, cls_node, src, bases = (
+            raw_cls.rel_path,
+            raw_cls.node,
+            raw_cls.src,
+            raw_cls.bases,
+        )
         cname = field_text(cls_node, "name", src)
         super_node = cls_node.child_by_field_name("superclasses")
         super_txt = node_text(super_node, src)
@@ -627,7 +637,8 @@ def _index_querysets_and_bindings(
                         fq_target, index.orm.queryset_models_by_file[(rel_path, cname)]
                     )
 
-    for rel_path, cls_node, src, _bases in raw_classes:
+    for raw_cls in raw_classes:
+        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
         cname = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
         if body is None:
@@ -663,7 +674,7 @@ def _index_querysets_and_bindings(
                     direct = index.orm.class_model_bindings_by_file.setdefault(key, [])
                     if m_key not in direct:
                         direct.append(m_key)
-                    # Propagate model = X onto base classes for self.model.objects.
+                    # Propagate `model = X` up the MRO so base-class `self.model.objects` resolves.
                     for base_key in index.iter_class_mro(rel_path, cname)[1:]:
                         inherited = index.orm.class_model_bindings_by_file.setdefault(base_key, [])
                         if m_key not in inherited:
@@ -671,7 +682,7 @@ def _index_querysets_and_bindings(
 
 
 def index_orm_models(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    raw_classes: list[RawClass],
     app_dirs: set[str],
     sa_mixin_cols: dict[tuple[str, str], set[str]],
     pydantic_classes: dict[str, set[str]],

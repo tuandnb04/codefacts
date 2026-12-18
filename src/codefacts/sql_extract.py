@@ -237,6 +237,7 @@ def _extract_where_clauses(
                     lit_sql = lit_exp.sql()
                     if "__param__" in lit_sql:
                         continue
+                # Negated equality (NOT (col = 'x')) still filters on col, not a positive cond.
                 if _is_negated_in_where(eq, where):
                     continue
                 target_t = (
@@ -388,4 +389,8 @@ def extract_sql_facts(
                 existing.filter_columns.extend(item.filter_columns)
                 existing.join_columns.extend(item.join_columns)
                 existing.conditions.extend(item.conditions)
+    for item in accesses:
+        item.filter_columns = sorted(set(item.filter_columns))
+        item.join_columns = sorted(set(item.join_columns))
+        item.conditions = sorted(set(item.conditions))
     return accesses, unresolved

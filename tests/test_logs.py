@@ -1,5 +1,3 @@
-"""Tests for log_writes and log_formats extraction."""
-
 import pytest
 
 from tests.conftest import ExtractFn
@@ -189,7 +187,7 @@ def run({var_name}) -> None:
     assert [f["name"] for f in lws[0]["fields"]] == ["ok"]
 
 
-def test_non_logger_formatters_and_objects_ignored(extract: ExtractFn) -> None:
+def test_non_logger_objects_ignored(extract: ExtractFn) -> None:
     data = extract(
         {
             "non_logs.py": """class PriceFormatter:
@@ -452,7 +450,7 @@ def test_xml_doctype_sanitized(extract: ExtractFn) -> None:
     assert "%d %msg%n" in {f["format"] for f in data["log_formats"]}
 
 
-def test_structlog_bind_and_call_dedup_prefers_lineage(extract: ExtractFn) -> None:
+def test_structlog_bind_prefers_lineage(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": _ORDER_MODEL,
@@ -473,7 +471,7 @@ def f(order: Order) -> None:
     ]
 
 
-def test_logger_log_json_and_logger_adapter_extra(extract: ExtractFn) -> None:
+def test_logger_log_json_and_adapter(extract: ExtractFn) -> None:
     data = extract(
         {
             "app/models.py": _ORDER_MODEL,
@@ -519,7 +517,7 @@ def handle(order: Order) -> None:
     assert data["unresolved"] == []
 
 
-def test_xml_entity_line_number_and_spring_yaml_pattern(extract: ExtractFn) -> None:
+def test_xml_entity_and_spring_yaml_pattern(extract: ExtractFn) -> None:
     data = extract(
         {
             "logback.xml": (

@@ -1,5 +1,3 @@
-"""Offline tests for LLM prompts, resolver, --llm CLI, and score_stability."""
-
 import json
 from pathlib import Path
 
@@ -208,7 +206,7 @@ def test_malformed_json_and_token_budget(tmp_path: Path) -> None:
     assert stats_budget.prompts_sent == 0
 
 
-def test_extract_repo_with_llm_and_prompt_version(tmp_path: Path) -> None:
+def test_extract_repo_llm_prompt_version(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "models.py").write_text(
@@ -585,7 +583,7 @@ def test_llm_bare_table_prefers_public_schema(tmp_path: Path) -> None:
     assert report.db_accesses[0].table == "public.orders"
 
 
-def test_resolve_with_llm_rejects_malformed_conditions_and_merges_log_lineage(
+def test_llm_rejects_malformed_conditions(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "svc.py").write_text("def run(x):\n    pass\n", encoding="utf-8")

@@ -118,7 +118,7 @@ def test_ts_utils_text_url_and_tree_cache(tmp_path: Path) -> None:
     assert src_b == b"y = 2\n"
 
 
-def test_pipeline_skips_unused_and_unchanged_analyzers(
+def test_pipeline_skips_unused_analyzers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")

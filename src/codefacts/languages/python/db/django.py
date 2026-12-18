@@ -10,8 +10,6 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
     eval_string_expr,
-    node_text,
-    walk,
 )
 from codefacts.languages.python.db.common import DbCallContext, literal_str
 from codefacts.languages.python.db.django_resolve import (
@@ -23,6 +21,10 @@ from codefacts.languages.python.db.django_resolve import (
 )
 from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.indexing import DjangoModelInfo
+from codefacts.ts_utils import (
+    node_text,
+    walk,
+)
 
 _DJANGO_BOTH_OPS = frozenset(
     {"get_or_create", "update_or_create", "aget_or_create", "aupdate_or_create"}
@@ -73,11 +75,19 @@ _DJANGO_LOOKUPS = frozenset(
 
 
 @dataclass(slots=True)
+class _PendingAccess:
+    table: str
+    filter_columns: list[str] = field(default_factory=list)
+    join_columns: list[str] = field(default_factory=list)
+    conditions: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _DjangoChainState:
     filter_cols: list[str] = field(default_factory=list)
     join_cols: list[str] = field(default_factory=list)
     conditions: list[str] = field(default_factory=list)
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]] = field(default_factory=list)
+    extra_accesses: list[_PendingAccess] = field(default_factory=list)
     annotated_aliases: set[str] = field(default_factory=set)
 
 
@@ -126,7 +136,7 @@ def _map_django_relation_field(
             next_seg = segments[idx + 1]
             if next_seg in next_model.fk_columns:
                 inter_joins.append(next_model.fk_columns[next_seg])
-            state.extra_accesses.append((next_model.table, [], inter_joins, []))
+            state.extra_accesses.append(_PendingAccess(next_model.table, join_columns=inter_joins))
         prev_model = cur_model
         prev_seg = rel_seg
         cur_model = next_model
@@ -142,7 +152,9 @@ def _map_django_relation_field(
             if (prev_model is not None and prev_seg in prev_model.fk_columns)
             else []
         )
-        state.extra_accesses.append((cur_model.table, [target_col], target_join_cols, target_conds))
+        state.extra_accesses.append(
+            _PendingAccess(cur_model.table, [target_col], target_join_cols, target_conds)
+        )
 
 
 def _map_django_field(
@@ -207,7 +219,7 @@ def _map_django_field(
         ):
             target_model = call.index.resolve_django_relation_target(model, field_name)
             if target_model is not None and not target_model.abstract:
-                state.extra_accesses.append((target_model.table, [], [], []))
+                state.extra_accesses.append(_PendingAccess(target_model.table))
         return
     if field_name == "pk":
         real_col = model.pk_column
@@ -236,7 +248,7 @@ def _collect_f_expr_relations(
     arg_nodes: list[Node],
     dj_model: DjangoModelInfo,
     call: DbCallContext,
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    extra_accesses: list[_PendingAccess],
 ) -> None:
     for arg_node in arg_nodes:
         for sub_call in walk(arg_node):
@@ -253,7 +265,7 @@ def _collect_f_expr_relations(
                 for rel_model in resolve_relation_path_models(
                     dj_model, "__".join(f_path.split("__")[:-1]), call.index
                 ):
-                    extra_accesses.append((rel_model.table, [], [], []))
+                    extra_accesses.append(_PendingAccess(rel_model.table))
 
 
 def _is_django_raw_sql_call(node: Node, src: bytes, imap: ImportMap) -> bool:
@@ -319,24 +331,24 @@ def _process_django_filter_step(
 
 
 def _emit_django_extra_accesses(
-    extra_accesses: list[tuple[str, list[str], list[str], list[str]]],
+    extra_accesses: list[_PendingAccess],
     call: DbCallContext,
 ) -> None:
-    merged_extra: dict[str, tuple[list[str], list[str], list[str]]] = {}
-    for extra_table, extra_fc, extra_jc, extra_conds in extra_accesses:
-        resolved_table = call.ctx.resolve_table(extra_table)
+    merged_extra: dict[str, _PendingAccess] = {}
+    for item in extra_accesses:
+        resolved_table = call.ctx.resolve_table(item.table)
         if resolved_table:
-            fc_acc, jc_acc, cond_acc = merged_extra.setdefault(resolved_table, ([], [], []))
-            fc_acc.extend(extra_fc)
-            jc_acc.extend(extra_jc)
-            cond_acc.extend(extra_conds)
-    for resolved_table, (fc_acc, jc_acc, cond_acc) in merged_extra.items():
+            acc = merged_extra.setdefault(resolved_table, _PendingAccess(resolved_table))
+            acc.filter_columns.extend(item.filter_columns)
+            acc.join_columns.extend(item.join_columns)
+            acc.conditions.extend(item.conditions)
+    for resolved_table, acc in merged_extra.items():
         call.add_access(
             "read",
             resolved_table,
-            filter_columns=fc_acc,
-            join_columns=jc_acc,
-            conditions=cond_acc,
+            filter_columns=acc.filter_columns,
+            join_columns=acc.join_columns,
+            conditions=acc.conditions,
         )
 
 
@@ -389,7 +401,7 @@ def extract_django_chain(
         elif method_name in ("select_related", "prefetch_related"):
             for lookup_path in extract_lookup_strings(pos_args, call.src, call.scope, call.consts):
                 for rel_model in resolve_relation_path_models(dj_model, lookup_path, call.index):
-                    state.extra_accesses.append((rel_model.table, [], [], []))
+                    state.extra_accesses.append(_PendingAccess(rel_model.table))
         elif method_name in ("values", "values_list", "annotate"):
             _collect_f_expr_relations(
                 list(pos_args) + list(kw_args.values()), dj_model, call, state.extra_accesses

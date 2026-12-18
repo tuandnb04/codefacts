@@ -12,29 +12,35 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
-    contains_identifier,
     enclosing_class_name,
     enclosing_function,
-    field_text,
     is_outermost_chain_call,
-    node_text,
     param_names,
     parse_imports,
     quoted_text,
     unwind_call_chain,
     unwrap_await,
     unwrap_decorated,
-    walk,
     walk_scope,
 )
 from codefacts.languages.python.constants import HTTP_WRAPPER_LIBS
-from codefacts.languages.python.indexing.models import HttpWrapperSpec, RepoIndex
+from codefacts.languages.python.indexing.models import (
+    HttpWrapperSpec,
+    RawClass,
+    RepoIndex,
+)
 from codefacts.languages.python.patterns import (
     direct_http_func_method,
     extract_http_method_and_url,
     is_http_lib_module,
 )
-from codefacts.ts_utils import HTTP_METHODS
+from codefacts.ts_utils import (
+    HTTP_METHODS,
+    contains_identifier,
+    field_text,
+    node_text,
+    walk,
+)
 
 
 def resolve_receiver_class(
@@ -113,14 +119,7 @@ def _build_forwarded_wrapper_spec(
     src: bytes,
 ) -> HttpWrapperSpec | None:
     call_pos_args, call_kwargs = call_args(call_node)
-    url_arg = (
-        call_pos_args[callee_spec.url_param_idx]
-        if callee_spec.url_param_idx < len(call_pos_args)
-        else (
-            (call_kwargs.get(callee_spec.url_param_name) if callee_spec.url_param_name else None)
-            or call_kwargs.get("url")
-        )
-    )
+    url_arg = callee_spec.url_arg(call_pos_args, call_kwargs)
     if url_arg is None:
         return None
     param_idx = _find_url_param_idx(url_arg, call_params, src)
@@ -130,18 +129,7 @@ def _build_forwarded_wrapper_spec(
     method_str = callee_spec.method
     method_param_idx: int | None = None
     if callee_spec.method_param_idx is not None:
-        method_arg = (
-            call_pos_args[callee_spec.method_param_idx]
-            if callee_spec.method_param_idx < len(call_pos_args)
-            else (
-                (
-                    call_kwargs.get(callee_spec.method_param_name)
-                    if callee_spec.method_param_name
-                    else None
-                )
-                or call_kwargs.get("method")
-            )
-        )
+        method_arg = callee_spec.method_arg(call_pos_args, call_kwargs)
         if method_arg is not None:
             if method_arg.type == "identifier" and node_text(method_arg, src) in call_params:
                 method_param_idx = call_params.index(node_text(method_arg, src))
@@ -175,7 +163,7 @@ def _index_http_wrappers[K](
     out: dict[K, HttpWrapperSpec],
     index: RepoIndex,
     *,
-    resolve_callee: Callable[[str, ImportMap, str, bytes, Node], HttpWrapperSpec | None],
+    resolve_callee: Callable[[_WrapperEntry[K], Node], HttpWrapperSpec | None],
 ) -> None:
     for entry in entries:
         if not entry.scan_direct:
@@ -258,9 +246,7 @@ def _index_http_wrappers[K](
             if entry.key in out:
                 continue
             for call_node in entry.calls:
-                callee_spec = resolve_callee(
-                    entry.rel_path, entry.imap, entry.class_name, entry.src, call_node
-                )
+                callee_spec = resolve_callee(entry, call_node)
                 if callee_spec is None:
                     continue
                 forwarded = _build_forwarded_wrapper_spec(
@@ -275,11 +261,12 @@ def _index_http_wrappers[K](
 
 
 def _collect_class_wrapper_entries(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    raw_classes: list[RawClass],
     index: RepoIndex,
 ) -> list[_WrapperEntry[tuple[str, str, str]]]:
     class_entries: list[_WrapperEntry[tuple[str, str, str]]] = []
-    for rel_path, cls_node, src, _bases in raw_classes:
+    for raw_cls in raw_classes:
+        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
         imap = index.imports_by_file.get(rel_path) or ImportMap()
         class_name = field_text(cls_node, "name", src)
         body = cls_node.child_by_field_name("body")
@@ -397,7 +384,7 @@ def _record_called_http_wrappers(
 
 
 def index_http_wrappers(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
+    raw_classes: list[RawClass],
     trees: dict[str, tuple[bytes, Tree]],
     index: RepoIndex,
 ) -> None:
@@ -405,18 +392,21 @@ def index_http_wrappers(
     class_entries = _collect_class_wrapper_entries(raw_classes, index)
 
     def _resolve_self_callee(
-        rel_path: str, _imap: ImportMap, class_name: str, src: bytes, call_node: Node
+        entry: _WrapperEntry[tuple[str, str, str]], call_node: Node
     ) -> HttpWrapperSpec | None:
         callee_node = call_node.child_by_field_name("function")
         if (
             callee_node is None
             or callee_node.type != "attribute"
-            or field_text(callee_node, "object", src) != "self"
+            or field_text(callee_node, "object", entry.src) != "self"
         ):
             return None
-        callee_name = field_text(callee_node, "attribute", src)
+        callee_name = field_text(callee_node, "attribute", entry.src)
         return index.resolve_class_member(
-            rel_path, class_name, callee_name, index.outbound.class_http_wrappers_by_file
+            entry.rel_path,
+            entry.class_name,
+            callee_name,
+            index.outbound.class_http_wrappers_by_file,
         )
 
     _index_http_wrappers(
@@ -429,11 +419,11 @@ def index_http_wrappers(
     mod_entries = _collect_module_wrapper_entries(trees, index)
 
     def _resolve_mod_callee(
-        rel_path: str, imap: ImportMap, _class_name: str, src: bytes, call_node: Node
+        entry: _WrapperEntry[tuple[str, str]], call_node: Node
     ) -> HttpWrapperSpec | None:
-        callee_ref = callee_text(call_node, src)
+        callee_ref = callee_text(call_node, entry.src)
         hit = index.resolve_from_map(
-            rel_path, callee_ref, index.outbound.http_wrappers_by_file, imap
+            entry.rel_path, callee_ref, index.outbound.http_wrappers_by_file, entry.imap
         )
         return hit[1] if hit is not None else None
 

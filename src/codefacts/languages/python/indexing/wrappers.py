@@ -1,4 +1,4 @@
-"""Indexing of Python wrapper functions, class attributes, and SDK parameter bindings."""
+"""Indexing of Python wrapper functions, factories, log helpers, and SQL builders."""
 
 from collections import ChainMap
 from dataclasses import dataclass
@@ -10,32 +10,23 @@ from codefacts.languages.python.ast_utils import (
     attr_parts,
     call_args,
     callee_text,
-    clean_type_annotation,
     collect_scope,
     enclosing_class_name,
     eval_string_expr,
     extract_generic_type_arg,
     extract_literal_default,
-    field_text,
     iter_assignments,
     iter_dict_literal_entries,
-    iter_params,
     named_assignment,
-    node_text,
     param_names,
     parse_imports,
     quoted_text,
     unwind_call_chain,
-    unwrap_assignment,
-    unwrap_decorated,
-    walk,
     walk_scope,
 )
 from codefacts.languages.python.client_specs import (
     active_sdk_specs,
-    match_sdk_client_type,
     match_sdk_ctor,
-    resolve_sdk_ctor_pair,
     sdk_dispatch_methods,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
@@ -47,16 +38,16 @@ from codefacts.languages.python.indexing.models import (
     SdkFactorySpec,
 )
 from codefacts.languages.python.patterns import (
-    extract_client_base_expr,
-    extract_grpc_stub_service,
-    extract_http_client_base_node,
-    is_grpc_channel_ctor,
-    is_http_client_ctor,
     is_os_env_call,
     is_os_environ,
 )
 from codefacts.registry import SdkSpec, get_sdk_specs
 from codefacts.sql_extract import SQL_KEYWORDS
+from codefacts.ts_utils import (
+    field_text,
+    node_text,
+    walk,
+)
 
 _DJANGO_TERMINAL_OPS = frozenset(
     {
@@ -121,13 +112,6 @@ def _index_env_wrapper(
     param_list: list[str],
     body: Node,
 ) -> None:
-    rel_path, imap, src, file_consts, index = (
-        ctx.rel_path,
-        ctx.imap,
-        ctx.src,
-        ctx.file_consts,
-        ctx.index,
-    )
     if not param_list:
         return
     valid_params = {p for p in param_list if p not in ("self", "cls")}
@@ -138,24 +122,24 @@ def _index_env_wrapper(
     for sub in walk_scope(body):
         if sub.type == "call":
             fn_node_call = sub.child_by_field_name("function")
-            fn_text = node_text(fn_node_call, src)
-            if is_os_env_call(fn_node_call, fn_text, imap, src, include_setdefault=False):
+            fn_text = node_text(fn_node_call, ctx.src)
+            if is_os_env_call(fn_node_call, fn_text, ctx.imap, ctx.src, include_setdefault=False):
                 pos_args, _ = call_args(sub)
                 if pos_args and pos_args[0].type == "identifier":
-                    candidate = node_text(pos_args[0], src)
+                    candidate = node_text(pos_args[0], ctx.src)
                     if candidate in valid_params:
                         matched_param = candidate
                         used_subscript = False
                         break
         elif sub.type == "subscript":
-            target_text = field_text(sub, "value", src)
+            target_text = field_text(sub, "value", ctx.src)
             key_node = sub.child_by_field_name("subscript")
             if (
-                is_os_environ(target_text, imap)
+                is_os_environ(target_text, ctx.imap)
                 and key_node is not None
                 and key_node.type == "identifier"
             ):
-                candidate = node_text(key_node, src)
+                candidate = node_text(key_node, ctx.src)
                 if candidate in valid_params:
                     matched_param = candidate
                     used_subscript = True
@@ -170,11 +154,11 @@ def _index_env_wrapper(
     )
     default_param_name = param_list[default_idx] if default_idx is not None else None
     has_default_value, default_value = (
-        _extract_param_default(fn_node, default_param_name, src, file_consts)
+        _extract_param_default(fn_node, default_param_name, ctx.src, ctx.file_consts)
         if default_param_name is not None
         else (False, "")
     )
-    index.config.env_wrappers_by_file[(rel_path, fn_name)] = EnvWrapperSpec(
+    ctx.index.config.env_wrappers_by_file[(ctx.rel_path, fn_name)] = EnvWrapperSpec(
         var_param_idx=param_idx,
         var_param_name=matched_param,
         default_param_idx=default_idx,
@@ -191,24 +175,18 @@ def _index_dispatch_wrapper(
     param_list: list[str],
     body: Node,
 ) -> None:
-    rel_path, active_specs, src, index = (
-        ctx.rel_path,
-        ctx.active_specs,
-        ctx.src,
-        ctx.index,
-    )
-    dispatch_methods = sdk_dispatch_methods(active_specs)
+    dispatch_methods = sdk_dispatch_methods(ctx.active_specs)
     for call_node in walk_scope(body):
         if call_node.type != "call":
             continue
         callee_node = call_node.child_by_field_name("function")
         if callee_node is not None and callee_node.type == "call":
-            inner_fn = callee_text(callee_node, src)
+            inner_fn = callee_text(callee_node, ctx.src)
             if inner_fn == "getattr":
                 getattr_pos, _ = call_args(callee_node)
                 if len(getattr_pos) >= 2:
-                    obj_text = node_text(getattr_pos[0], src)
-                    method_text = node_text(getattr_pos[1], src)
+                    obj_text = node_text(getattr_pos[0], ctx.src)
+                    method_text = node_text(getattr_pos[1], ctx.src)
                     if obj_text in param_list and method_text in param_list:
                         terminal_method = ""
                         parent = call_node.parent
@@ -220,8 +198,8 @@ def _index_dispatch_wrapper(
                             and parent.parent.type == "call"
                             and parent.parent.child_by_field_name("function") == parent
                         ):
-                            terminal_method = field_text(parent, "attribute", src)
-                        index.outbound.dispatch_wrappers_by_file[(rel_path, fn_name)] = (
+                            terminal_method = field_text(parent, "attribute", ctx.src)
+                        ctx.index.outbound.dispatch_wrappers_by_file[(ctx.rel_path, fn_name)] = (
                             DispatchWrapperSpec(
                                 obj_param_idx=param_list.index(obj_text),
                                 method_param_idx=param_list.index(method_text),
@@ -229,13 +207,13 @@ def _index_dispatch_wrapper(
                             )
                         )
         elif dispatch_methods and callee_node is not None and callee_node.type == "attribute":
-            obj_name, attr_name = attr_parts(callee_node, src)
+            obj_name, attr_name = attr_parts(callee_node, ctx.src)
             if attr_name in dispatch_methods and obj_name in param_list:
                 call_pos, _ = call_args(call_node)
                 if call_pos and call_pos[0].type == "identifier":
-                    endpoint_text = node_text(call_pos[0], src)
+                    endpoint_text = node_text(call_pos[0], ctx.src)
                     if endpoint_text in param_list:
-                        index.outbound.dispatch_wrappers_by_file[(rel_path, fn_name)] = (
+                        ctx.index.outbound.dispatch_wrappers_by_file[(ctx.rel_path, fn_name)] = (
                             DispatchWrapperSpec(
                                 obj_param_idx=param_list.index(obj_name),
                                 method_param_idx=param_list.index(endpoint_text),
@@ -248,19 +226,18 @@ def _index_logger_factory(
     fn_name: str,
     body: Node,
 ) -> None:
-    rel_path, imap, src, index = ctx.rel_path, ctx.imap, ctx.src, ctx.index
-    if not imap.has_any_package(LOGGER_IMPORT_MODULES):
+    if not ctx.imap.has_any_package(LOGGER_IMPORT_MODULES):
         return
     for sub in walk_scope(body):
         if sub.type != "call":
             continue
-        callee_short = callee_text(sub, src).split(".")[-1]
+        callee_short = callee_text(sub, ctx.src).split(".")[-1]
         if callee_short in LOGGER_FACTORY_NAMES:
-            index.logs.logger_factories_by_file.add((rel_path, fn_name))
+            ctx.index.logs.logger_factories_by_file.add((ctx.rel_path, fn_name))
             return
 
 
-def _extract_dict_log_templates(dict_node: Node, src: bytes) -> list[LogFieldTemplate]:
+def extract_dict_log_templates(dict_node: Node, src: bytes) -> list[LogFieldTemplate]:
     templates: list[LogFieldTemplate] = []
     for full_k, value_node in iter_dict_literal_entries(dict_node, src):
         if value_node.type == "attribute":
@@ -385,7 +362,7 @@ def _index_return_qs_and_sql(
 
 
 def _record_log_dict_helper(ctx: _WrapperCtx, dict_node: Node, fn_name: str) -> None:
-    templates = _extract_dict_log_templates(dict_node, ctx.src)
+    templates = extract_dict_log_templates(dict_node, ctx.src)
     if templates:
         ctx.index.logs.helpers_by_file[(ctx.rel_path, fn_name)] = templates
 
@@ -485,39 +462,36 @@ def _index_return_artifacts(
         _index_return_log_and_sdk(ctx, ret_val, fn_name, param_list, body)
 
 
-def _index_function(wrap_ctx: _WrapperCtx, node: Node) -> None:
-    fn_name = field_text(node, "name", wrap_ctx.src)
-    param_list = param_names(node, wrap_ctx.src)
+def _index_function(ctx: _WrapperCtx, node: Node) -> None:
+    fn_name = field_text(node, "name", ctx.src)
+    param_list = param_names(node, ctx.src)
     body = node.child_by_field_name("body")
     if body is None:
         return
 
-    _index_env_wrapper(wrap_ctx, node, fn_name, param_list, body)
-    _index_dispatch_wrapper(wrap_ctx, fn_name, param_list, body)
-    _index_logger_factory(wrap_ctx, fn_name, body)
+    is_method = bool(param_list and param_list[0] in ("self", "cls"))
+    if not is_method:
+        _index_env_wrapper(ctx, node, fn_name, param_list, body)
+        _index_dispatch_wrapper(ctx, fn_name, param_list, body)
+    _index_logger_factory(ctx, fn_name, body)
 
     ret_type_node = node.child_by_field_name("return_type")
-    is_method = bool(param_list and param_list[0] in ("self", "cls"))
-    cls_scope_name = enclosing_class_name(node, wrap_ctx.src) if is_method else ""
+    cls_scope_name = enclosing_class_name(node, ctx.src) if is_method else ""
     if ret_type_node is not None:
-        ret_type_str = node_text(ret_type_node, wrap_ctx.src)
+        ret_type_str = node_text(ret_type_node, ctx.src)
         if "QuerySet" in ret_type_str:
-            qs_model_name = extract_generic_type_arg(ret_type_node, ("QuerySet",), wrap_ctx.src)
+            qs_model_name = extract_generic_type_arg(ret_type_node, ("QuerySet",), ctx.src)
             if qs_model_name:
-                model_info = wrap_ctx.index.resolve_django_model(
-                    qs_model_name, wrap_ctx.rel_path, wrap_ctx.imap
-                )
+                model_info = ctx.index.resolve_django_model(qs_model_name, ctx.rel_path, ctx.imap)
                 if model_info is not None:
                     m_key = (model_info.rel_path, model_info.name)
                     if is_method and cls_scope_name:
-                        cls_key = (wrap_ctx.rel_path, cls_scope_name, fn_name)
-                        wrap_ctx.index.orm.class_qs_factories_by_file[cls_key] = m_key
+                        cls_key = (ctx.rel_path, cls_scope_name, fn_name)
+                        ctx.index.orm.class_qs_factories_by_file[cls_key] = m_key
                     else:
-                        wrap_ctx.index.orm.qs_factories_by_file[(wrap_ctx.rel_path, fn_name)] = (
-                            m_key
-                        )
+                        ctx.index.orm.qs_factories_by_file[(ctx.rel_path, fn_name)] = m_key
 
-    _index_return_artifacts(wrap_ctx, node, fn_name, param_list, body, is_method, cls_scope_name)
+    _index_return_artifacts(ctx, node, fn_name, param_list, body, is_method, cls_scope_name)
 
 
 def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> None:
@@ -531,379 +505,6 @@ def index_functions(trees: dict[str, tuple[bytes, Tree]], index: RepoIndex) -> N
         for node in walk(tree.root_node):
             if node.type == "function_definition":
                 _index_function(ctx, node)
-
-
-def _extract_init_grpc_base(
-    call_node: Node,
-    src: bytes,
-    consts: ChainMap[str, str],
-    cfg_names: set[str],
-    cfg_objects: dict[str, set[str]],
-) -> str:
-    pos_args, kw_args = call_args(call_node)
-    arg_node = pos_args[0] if pos_args else kw_args.get("target")
-    base_cfg, _ = extract_client_base_expr(arg_node, src, consts, cfg_names, cfg_objects)
-    return base_cfg
-
-
-def _build_init_cfg_objects(
-    rel_path: str,
-    param_types: dict[str, str],
-    cfg_objects: dict[str, set[str]],
-    imap: ImportMap,
-    index: RepoIndex,
-) -> dict[str, set[str]]:
-    init_cfg_objects = {k: set(v) for k, v in cfg_objects.items()}
-    for p_name, p_type in param_types.items():
-        if p_type:
-            cfg_hit = index.resolve_from_map(rel_path, p_type, index.config.classes_by_file, imap)
-            if cfg_hit is not None:
-                init_cfg_objects[p_name] = set(cfg_hit[1])
-    return init_cfg_objects
-
-
-def _index_init_self_call(
-    rel_path: str,
-    class_name: str,
-    attr_name: str,
-    assign_right: Node,
-    imap: ImportMap,
-    src: bytes,
-    index: RepoIndex,
-    init_consts: ChainMap[str, str],
-    cfg_names: set[str],
-    init_cfg_objects: dict[str, set[str]],
-    active_specs: dict[str, SdkSpec],
-    grpc_channels: dict[str, str],
-) -> None:
-    callee_name = callee_text(assign_right, src)
-    callee_short = callee_name.split(".")[-1]
-    if is_grpc_channel_ctor(callee_name, imap):
-        grpc_channels[f"self.{attr_name}"] = _extract_init_grpc_base(
-            assign_right, src, init_consts, cfg_names, init_cfg_objects
-        )
-        return
-    if is_http_client_ctor(callee_name, imap):
-        call_pos, call_kwargs = call_args(assign_right)
-        base_node = extract_http_client_base_node(callee_short, call_pos, call_kwargs)
-        base_cfg, base_pfx = extract_client_base_expr(
-            base_node, src, init_consts, cfg_names, init_cfg_objects
-        )
-        index.outbound.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
-            base_cfg,
-            base_pfx,
-        )
-        return
-    grpc_svc = extract_grpc_stub_service(callee_name, imap)
-    if grpc_svc is not None:
-        stub_pos, _ = call_args(assign_right)
-        base_addr = ""
-        if stub_pos:
-            ch_arg = stub_pos[0]
-            if ch_arg.type == "call" and is_grpc_channel_ctor(callee_text(ch_arg, src), imap):
-                base_addr = _extract_init_grpc_base(
-                    ch_arg, src, init_consts, cfg_names, init_cfg_objects
-                )
-            else:
-                ch_ref = node_text(ch_arg, src)
-                base_addr = grpc_channels.get(ch_ref, ch_ref if ch_ref in cfg_names else "")
-        index.outbound.class_grpc_stubs_by_file[(rel_path, class_name, attr_name)] = (
-            grpc_svc,
-            base_addr,
-        )
-        return
-    sdk_pair = resolve_direct_sdk_factory(
-        assign_right, rel_path, imap, src, index
-    ) or resolve_chained_sdk_factory(assign_right, rel_path, imap, src, index)
-    if sdk_pair is None and active_specs:
-        call_pos, _ = call_args(assign_right)
-        sdk_pair = resolve_sdk_ctor_pair(callee_name, call_pos, active_specs, src, imap)
-    if sdk_pair is not None:
-        index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = sdk_pair
-    elif callee_short and callee_short[0].isupper():
-        index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
-
-
-def _index_init_self_ident(
-    rel_path: str,
-    class_name: str,
-    attr_name: str,
-    assign_right: Node,
-    param_types: dict[str, str],
-    all_specs: dict[str, SdkSpec],
-    imap: ImportMap,
-    src: bytes,
-    file_consts: ChainMap[str, str],
-    cfg_names: set[str],
-    index: RepoIndex,
-) -> None:
-    ident = node_text(assign_right, src)
-    if ident in param_types:
-        sdk_name = match_sdk_client_type(param_types[ident], all_specs, imap)
-        if sdk_name is not None:
-            index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = (
-                sdk_name,
-                "",
-            )
-    str_val = eval_string_expr(assign_right, src, file_consts)
-    if str_val is not None:
-        index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
-    elif ident in cfg_names:
-        index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = ident
-
-
-def _build_init_cfg_objects(
-    rel_path: str,
-    param_types: dict[str, str],
-    cfg_objects: dict[str, set[str]],
-    imap: ImportMap,
-    index: RepoIndex,
-) -> dict[str, set[str]]:
-    init_cfg_objects = {k: set(v) for k, v in cfg_objects.items()}
-    for p_name, p_type in param_types.items():
-        if p_type:
-            cfg_hit = index.resolve_from_map(rel_path, p_type, index.config.classes_by_file, imap)
-            if cfg_hit is not None:
-                init_cfg_objects[p_name] = set(cfg_hit[1])
-    return init_cfg_objects
-
-
-def _index_init_self_call(
-    rel_path: str,
-    class_name: str,
-    attr_name: str,
-    assign_right: Node,
-    imap: ImportMap,
-    src: bytes,
-    index: RepoIndex,
-    init_consts: ChainMap[str, str],
-    cfg_names: set[str],
-    init_cfg_objects: dict[str, set[str]],
-    active_specs: dict[str, SdkSpec],
-    grpc_channels: dict[str, str],
-) -> None:
-    callee_name = callee_text(assign_right, src)
-    callee_short = callee_name.split(".")[-1]
-    if is_grpc_channel_ctor(callee_name, imap):
-        grpc_channels[f"self.{attr_name}"] = _extract_init_grpc_base(
-            assign_right, src, init_consts, cfg_names, init_cfg_objects
-        )
-        return
-    if is_http_client_ctor(callee_name, imap):
-        call_pos, call_kwargs = call_args(assign_right)
-        base_node = extract_http_client_base_node(callee_short, call_pos, call_kwargs)
-        base_cfg, base_pfx = extract_client_base_expr(
-            base_node, src, init_consts, cfg_names, init_cfg_objects
-        )
-        index.outbound.class_http_clients_by_file[(rel_path, class_name, attr_name)] = (
-            base_cfg,
-            base_pfx,
-        )
-        return
-    grpc_svc = extract_grpc_stub_service(callee_name, imap)
-    if grpc_svc is not None:
-        stub_pos, _ = call_args(assign_right)
-        base_addr = ""
-        if stub_pos:
-            ch_arg = stub_pos[0]
-            if ch_arg.type == "call" and is_grpc_channel_ctor(callee_text(ch_arg, src), imap):
-                base_addr = _extract_init_grpc_base(
-                    ch_arg, src, init_consts, cfg_names, init_cfg_objects
-                )
-            else:
-                ch_ref = node_text(ch_arg, src)
-                base_addr = grpc_channels.get(ch_ref, ch_ref if ch_ref in cfg_names else "")
-        index.outbound.class_grpc_stubs_by_file[(rel_path, class_name, attr_name)] = (
-            grpc_svc,
-            base_addr,
-        )
-        return
-    sdk_pair = resolve_direct_sdk_factory(
-        assign_right, rel_path, imap, src, index
-    ) or resolve_chained_sdk_factory(assign_right, rel_path, imap, src, index)
-    if sdk_pair is None and active_specs:
-        call_pos, _ = call_args(assign_right)
-        sdk_pair = resolve_sdk_ctor_pair(callee_name, call_pos, active_specs, src, imap)
-    if sdk_pair is not None:
-        index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = sdk_pair
-    elif callee_short and callee_short[0].isupper():
-        index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = callee_short
-
-
-def _index_init_self_ident(
-    rel_path: str,
-    class_name: str,
-    attr_name: str,
-    assign_right: Node,
-    param_types: dict[str, str],
-    all_specs: dict[str, SdkSpec],
-    imap: ImportMap,
-    src: bytes,
-    file_consts: ChainMap[str, str],
-    cfg_names: set[str],
-    index: RepoIndex,
-) -> None:
-    ident = node_text(assign_right, src)
-    if ident in param_types:
-        sdk_name = match_sdk_client_type(param_types[ident], all_specs, imap)
-        if sdk_name is not None:
-            index.outbound.class_sdk_clients_by_file[(rel_path, class_name, attr_name)] = (
-                sdk_name,
-                "",
-            )
-    str_val = eval_string_expr(assign_right, src, file_consts)
-    if str_val is not None:
-        index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
-    elif ident in cfg_names:
-        index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = ident
-
-
-def _index_init_assignments(
-    rel_path: str,
-    class_name: str,
-    init_fn_node: Node,
-    method_body: Node,
-    imap: ImportMap,
-    src: bytes,
-    index: RepoIndex,
-) -> None:
-    file_consts = index.resolve_consts_for_file(rel_path, imap)
-    cfg_names, cfg_objects = index.resolve_config_scope(rel_path, imap, set())
-    all_specs = get_sdk_specs("python")
-    active_specs = active_sdk_specs(all_specs, imap)
-    param_types = dict(iter_params(init_fn_node, src))
-    init_cfg_objects = _build_init_cfg_objects(rel_path, param_types, cfg_objects, imap, index)
-    local_init_consts: dict[str, str] = {}
-    init_consts = ChainMap(local_init_consts, file_consts)
-    # Track local channel vars in order so self.stub = FooStub(ch) resolves its target.
-    grpc_channels: dict[str, str] = {}
-    for sub in walk_scope(method_body):
-        if sub.type != "assignment":
-            continue
-        assign_left = sub.child_by_field_name("left")
-        assign_right = sub.child_by_field_name("right")
-        if assign_left is None or assign_right is None:
-            continue
-        if assign_left.type == "identifier":
-            l_name = node_text(assign_left, src)
-            if assign_right.type == "call" and is_grpc_channel_ctor(
-                callee_text(assign_right, src), imap
-            ):
-                grpc_channels[l_name] = _extract_init_grpc_base(
-                    assign_right, src, init_consts, cfg_names, init_cfg_objects
-                )
-            elif assign_right.type != "call":
-                str_val = eval_string_expr(assign_right, src, init_consts)
-                if str_val is not None:
-                    local_init_consts[l_name] = str_val
-            continue
-        if assign_left.type != "attribute" or field_text(assign_left, "object", src) != "self":
-            continue
-        attr_name = field_text(assign_left, "attribute", src)
-        if attr_name == "extra" and assign_right.type == "dictionary":
-            templates = _extract_dict_log_templates(assign_right, src)
-            if templates:
-                index.logs.class_extra_fields_by_file[(rel_path, class_name)] = templates
-        elif assign_right.type == "call":
-            _index_init_self_call(
-                rel_path,
-                class_name,
-                attr_name,
-                assign_right,
-                imap,
-                src,
-                index,
-                init_consts,
-                cfg_names,
-                init_cfg_objects,
-                active_specs,
-                grpc_channels,
-            )
-        elif assign_right.type == "identifier":
-            _index_init_self_ident(
-                rel_path,
-                class_name,
-                attr_name,
-                assign_right,
-                param_types,
-                all_specs,
-                imap,
-                src,
-                file_consts,
-                cfg_names,
-                index,
-            )
-        else:
-            str_val = eval_string_expr(assign_right, src, file_consts)
-            if str_val is not None:
-                index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
-
-
-def _index_class_field(
-    expr: Node,
-    rel_path: str,
-    class_name: str,
-    src: bytes,
-    file_consts: ChainMap[str, str],
-    index: RepoIndex,
-) -> None:
-    left = expr.child_by_field_name("left")
-    if left is None or left.type != "identifier":
-        return
-    attr_name = node_text(left, src)
-    type_node = expr.child_by_field_name("type")
-    if type_node is not None:
-        type_clean = clean_type_annotation(node_text(type_node, src))
-        if type_clean:
-            index.class_attr_types_by_file[(rel_path, class_name, attr_name)] = type_clean
-    right = expr.child_by_field_name("right")
-    if right is not None:
-        str_val = eval_string_expr(right, src, file_consts)
-        if str_val is not None:
-            index.class_string_attrs_by_file[(rel_path, class_name, attr_name)] = str_val
-
-
-def _index_class_extra(
-    method_body: Node, rel_path: str, class_name: str, src: bytes, index: RepoIndex
-) -> None:
-    for sub in walk_scope(method_body):
-        if sub.type == "return_statement" and sub.named_children:
-            ret_val = sub.named_children[0]
-            if ret_val.type == "dictionary":
-                templates = _extract_dict_log_templates(ret_val, src)
-                if templates:
-                    index.logs.class_extra_fields_by_file[(rel_path, class_name)] = templates
-                return
-
-
-def index_class_attributes(
-    raw_classes: list[tuple[str, Node, bytes, list[str]]],
-    index: RepoIndex,
-) -> None:
-    """Index class attribute types, string constants, log extras, and HTTP clients."""
-    for rel_path, cls_node, src, _bases in raw_classes:
-        imap = index.imports_by_file.get(rel_path) or ImportMap()
-        file_consts = index.resolve_consts_for_file(rel_path, imap)
-        class_name = field_text(cls_node, "name", src)
-        body = cls_node.child_by_field_name("body")
-        if body is None:
-            continue
-        for stmt in body.named_children:
-            expr = unwrap_assignment(stmt)
-            if expr is not None:
-                _index_class_field(expr, rel_path, class_name, src, file_consts, index)
-                continue
-            target = unwrap_decorated(stmt)
-            if target.type != "function_definition":
-                continue
-            method_name = field_text(target, "name", src)
-            method_body = target.child_by_field_name("body")
-            if method_body is None:
-                continue
-            if method_name == "__init__":
-                _index_init_assignments(rel_path, class_name, target, method_body, imap, src, index)
-            elif method_name == "extra":
-                _index_class_extra(method_body, rel_path, class_name, src, index)
 
 
 def _collect_local_sdks(

@@ -33,10 +33,14 @@ DEFAULT_PYTHON_DENY_METHODS: frozenset[str] = frozenset(
 class PythonSdkSpec(SdkSpec):
     """Python-specific SdkSpec with optional controller, subresource, and dispatch knobs."""
 
+    # Controller-style SDKs where each endpoint is a class (e.g. *Controller.execute).
     class_suffixes: tuple[str, ...] = ()
+    # Subresource handle attributes (e.g. client.issue(...) -> issue.update()).
     subresource_attrs: frozenset[str] = field(default_factory=frozenset)
     subresource_allow_methods: frozenset[str] = field(default_factory=frozenset)
+    # String-based RPC dispatch methods (e.g. client.api_call("users.info")).
     dispatch_methods: frozenset[str] = field(default_factory=frozenset)
+    # Discovery-style builders whose resource chains may be passed untyped to helpers.
     infer_untyped_dispatch: bool = False
 
 
@@ -251,7 +255,6 @@ _BUILTIN_SPECS: tuple[SdkSpec, ...] = (
 
 
 def register_builtin_sdks() -> None:
-    """Register built-in Python outbound client SDK specifications."""
     for spec in _BUILTIN_SPECS:
         register_sdk_spec(spec, replace=False)
     register_url_constants(
@@ -265,7 +268,6 @@ def register_builtin_sdks() -> None:
 
 
 def active_sdk_specs(specs: Mapping[str, SdkSpec], imap: ImportMap) -> dict[str, SdkSpec]:
-    """Return subset of SdkSpecs whose imports are present in imap."""
     return {
         sdk_name: sdk_spec
         for sdk_name, sdk_spec in specs.items()
@@ -366,7 +368,6 @@ def match_sdk_client_type(
     specs: Mapping[str, SdkSpec],
     imap: ImportMap | None = None,
 ) -> str | None:
-    """Return sdk_name if type_name matches a client_classes entry in specs."""
     resolved_short = resolve_sdk_symbol_name(type_name, imap).split(".")[-1]
     for sdk_name, spec in specs.items():
         if type_name in spec.client_classes or resolved_short in spec.client_classes:

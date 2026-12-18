@@ -11,18 +11,13 @@ from codefacts.languages.python.ast_utils import (
     ScopeCache,
     call_args,
     callee_text,
-    describe_dynamic_expr,
     enclosing_function,
     enclosing_scope_node,
     eval_string_expr,
-    field_text,
-    ident_tokens,
     iter_dict_literal_entries,
-    node_text,
     quoted_field_text,
     quoted_text,
     unwrap_parens,
-    walk,
     walk_scope,
 )
 from codefacts.languages.python.constants import LOGGER_FACTORY_NAMES, LOGGER_IMPORT_MODULES
@@ -34,6 +29,12 @@ from codefacts.languages.python.indexing.models import (
 )
 from codefacts.languages.python.patterns import resolve_imported_module
 from codefacts.schema import LogField, LogFormat, LogWrite, UnresolvedItem, dedupe_log_fields
+from codefacts.ts_utils import (
+    field_text,
+    ident_tokens,
+    node_text,
+    walk,
+)
 
 _MAX_BIND_CHAIN_DEPTH = 32
 _LOG_LEVELS = frozenset(
@@ -181,7 +182,7 @@ def _is_logger_receiver(
         return True
     if not ctx.has_log_ctx:
         return False
-    # Word-token matching prevents false positives such as "catalog" matching "log".
+    # Split into identifier words so unrelated names like "catalog" do not match "log".
     tokens = ident_tokens(obj_text)
     return any(tok in _LOGGER_NAME_TOKENS or tok.endswith("logger") for tok in tokens)
 
@@ -593,21 +594,20 @@ def _handle_formatter_call(
 
     if fmt_node is not None:
         scope = ctx.scopes.get(node)
-        fmt_str = eval_string_expr(fmt_node, ctx.src, ChainMap(scope.var_strings, ctx.consts))
+        fmt_str = eval_string_expr(fmt_node, ctx.src, ctx.consts.new_child(scope.var_strings))
         if fmt_str:
             log_formats.append(LogFormat(file=ctx.rel_path, line=line, format=fmt_str))
     return True
 
 
 def _describe_dynamic_extra(extra_node: Node, src: bytes) -> str:
-    return describe_dynamic_expr(
-        extra_node,
-        src,
-        subject="Log extra dict",
-        var_prefix="comes from dynamic variable",
-        attr_prefix="read from attribute",
-        fallback="Log extra dict is dynamic",
-    )
+    if extra_node.type == "identifier":
+        return f"Log extra dict comes from dynamic variable '{node_text(extra_node, src)}'"
+    if extra_node.type == "attribute":
+        return f"Log extra dict read from attribute '{node_text(extra_node, src)}'"
+    if extra_node.type == "call":
+        return f"Log extra dict returned by '{callee_text(extra_node, src)}(...)'"
+    return "Log extra dict is dynamic"
 
 
 def _handle_log_call(

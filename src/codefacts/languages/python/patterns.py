@@ -1,6 +1,6 @@
 """Python-specific config, mounted-file, and HTTP client detection patterns."""
 
-from collections.abc import Collection, Container, Mapping
+from collections.abc import Callable, Collection, Container, Mapping
 
 from tree_sitter import Node, Tree
 
@@ -10,16 +10,13 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
     eval_string_expr,
-    field_text,
     is_fstring,
     iter_assignments,
     iter_dict_literal_entries,
     named_assignment,
-    node_text,
     quoted_text,
     unwrap_assignment,
     unwrap_parens,
-    walk,
 )
 from codefacts.languages.python.constants import (
     CONFIG_LIB_MODULES,
@@ -28,7 +25,14 @@ from codefacts.languages.python.constants import (
     HTTP_POSITIONAL_BASE_CTORS,
     URL_SCHEME_PREFIXES,
 )
-from codefacts.ts_utils import HTTP_METHODS, MOUNTED_CONFIG_PREFIXES, split_url_base_path
+from codefacts.ts_utils import (
+    HTTP_METHODS,
+    MOUNTED_CONFIG_PREFIXES,
+    field_text,
+    node_text,
+    split_url_base_path,
+    walk,
+)
 
 HTTP_REQUEST_METHODS: tuple[str, ...] = ("request", "send_request")
 
@@ -45,7 +49,7 @@ _DIRECT_HTTP_CLIENT_CTORS = frozenset(
         "urllib3.HTTPSConnectionPool",
     }
 )
-_FRAMEWORK_HTTP_CLIENT_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (("locust", ("client",)),)
+_FRAMEWORK_HTTP_CLIENT_ATTRS: dict[str, tuple[str, ...]] = {"locust": ("client",)}
 GRPC_CHANNEL_CTORS = frozenset(
     {
         "grpc.insecure_channel",
@@ -145,7 +149,7 @@ def is_http_client_ctor(callee_name: str, imap: ImportMap) -> bool:
 
 
 def is_framework_http_client(root_text: str, imap: ImportMap) -> bool:
-    for pkg, attrs in _FRAMEWORK_HTTP_CLIENT_ATTRS:
+    for pkg, attrs in _FRAMEWORK_HTTP_CLIENT_ATTRS.items():
         if imap.has_package(pkg) and any(
             root_text == f"self.{a}" or root_text.endswith(f".{a}") for a in attrs
         ):
@@ -186,7 +190,7 @@ def is_environs_ctor(fn_text: str, imap: ImportMap) -> bool:
     resolved = resolve_imported_module(fn_text, imap)
     if "environs.Env" in (fn_text, resolved):
         return True
-    if (fn_text == "environ.Env" or resolved == "environ.Env") and "environ" in imap.all_modules:
+    if "environ.Env" in (fn_text, resolved) and "environ" in imap.all_modules:
         return True
     mod, orig = imap.symbols.get(fn_text, ("", ""))
     if orig == "Env":
@@ -382,31 +386,40 @@ def resolve_mounted_config_open(
     return None, None
 
 
-def is_mounted_config_open(
-    call_node: Node,
-    func_text: str,
-    imap: ImportMap,
-    src: bytes,
-    *,
-    consts: Mapping[str, str] | None = None,
-) -> str | None:
-    resolved_path, _ = resolve_mounted_config_open(call_node, func_text, imap, src, consts=consts)
-    return resolved_path
-
-
-def is_dynamic_mounted_config_open(
-    call_node: Node,
-    func_text: str,
-    imap: ImportMap,
-    src: bytes,
-    *,
-    consts: Mapping[str, str] | None = None,
-) -> Node | None:
-    """Return the path argument node when open/Path targets a dynamic mounted-config prefix."""
-    resolved_path, dyn_node = resolve_mounted_config_open(
-        call_node, func_text, imap, src, consts=consts
+def is_urllib_request_ctor(fn_text: str, imap: ImportMap) -> bool:
+    return (
+        (fn_text in ("Request", "urllib.request.Request") and imap.has_package("urllib"))
+        or imap.symbols.get(fn_text) == ("urllib.request", "Request")
+        or ("." in fn_text and resolve_imported_module(fn_text, imap) == "urllib.request.Request")
     )
-    return dyn_node if resolved_path is None else None
+
+
+def is_urllib_urlopen_call(fn_text: str, imap: ImportMap) -> bool:
+    return (
+        (fn_text in ("urlopen", "urllib.request.urlopen") and imap.has_package("urllib"))
+        or imap.symbols.get(fn_text) == ("urllib.request", "urlopen")
+        or ("." in fn_text and resolve_imported_module(fn_text, imap) == "urllib.request.urlopen")
+    )
+
+
+def extract_grpc_stub_base(
+    stub_call: Node,
+    src: bytes,
+    imap: ImportMap,
+    grpc_channels: Mapping[str, str],
+    config_names: Container[str],
+    resolve_channel_call: Callable[[Node], str],
+) -> str:
+    stub_pos, _ = call_args(stub_call)
+    if not stub_pos:
+        return ""
+    ch_arg = stub_pos[0]
+    if ch_arg.type == "call" and is_grpc_channel_ctor(callee_text(ch_arg, src), imap):
+        return resolve_channel_call(ch_arg)
+    if ch_arg.type in ("identifier", "attribute"):
+        ch_ref = node_text(ch_arg, src)
+        return grpc_channels.get(ch_ref, ch_ref if ch_ref in config_names else "")
+    return ""
 
 
 _MAX_BASE_EXPR_DEPTH = 16
@@ -415,7 +428,6 @@ _MAX_BASE_EXPR_DEPTH = 16
 def extract_http_client_base_node(
     callee_short: str, pos_args: list[Node], kw_args: dict[str, Node]
 ) -> Node | None:
-    """Return the base_url AST node from an HTTP client constructor call."""
     base_node = kw_args.get("base_url")
     if base_node is None and pos_args and callee_short in HTTP_POSITIONAL_BASE_CTORS:
         return pos_args[0]

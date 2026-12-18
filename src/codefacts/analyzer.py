@@ -2,7 +2,7 @@
 
 import hashlib
 import importlib.metadata
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -67,6 +67,13 @@ def compute_analyzer_version(
     return ver
 
 
+@dataclass(slots=True)
+class _WhitelistIndex:
+    exact: dict[str, str] = field(default_factory=dict)
+    by_bare: dict[str, list[str]] = field(default_factory=dict)
+    by_norm: dict[str, list[str]] = field(default_factory=dict)
+
+
 @dataclass
 class AnalyzerContext:
     root: Path
@@ -75,58 +82,41 @@ class AnalyzerContext:
 
     def __post_init__(self) -> None:
         self._wl_key: tuple[str, ...] | None = None
-        self._wl_exact: set[str] = set()
-        self._wl_exact_lower: dict[str, str] = {}
-        self._wl_by_bare: dict[str, list[str]] = {}
-        self._wl_by_bare_lower: dict[str, list[str]] = {}
-        self._wl_by_norm: dict[str, list[str]] = {}
-        self._wl_by_norm_lower: dict[str, list[str]] = {}
+        self._wl_exact_idx = _WhitelistIndex()
+        self._wl_lower_idx = _WhitelistIndex()
 
     def _ensure_table_cache(self) -> None:
         key = tuple(self.tables)
         if self._wl_key == key:
             return
-        exact: set[str] = set()
-        exact_lower: dict[str, str] = {}
-        by_bare: dict[str, list[str]] = {}
-        by_bare_lower: dict[str, list[str]] = {}
-        by_norm: dict[str, list[str]] = {}
-        by_norm_lower: dict[str, list[str]] = {}
+        exact_idx = _WhitelistIndex()
+        lower_idx = _WhitelistIndex()
         for tbl in dict.fromkeys(self.tables):
-            exact.add(tbl)
-            exact_lower.setdefault(tbl.lower(), tbl)
+            exact_idx.exact[tbl] = tbl
+            lower_idx.exact.setdefault(tbl.lower(), tbl)
             bare = tbl.split(".")[-1]
             bare_low = bare.lower()
-            by_bare.setdefault(bare, []).append(tbl)
-            by_bare_lower.setdefault(bare_low, []).append(tbl)
-            by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
-            by_norm_lower.setdefault(bare_low.replace("_", ""), []).append(tbl)
+            exact_idx.by_bare.setdefault(bare, []).append(tbl)
+            lower_idx.by_bare.setdefault(bare_low, []).append(tbl)
+            exact_idx.by_norm.setdefault(bare.replace("_", ""), []).append(tbl)
+            lower_idx.by_norm.setdefault(bare_low.replace("_", ""), []).append(tbl)
         self._wl_key = key
-        self._wl_exact = exact
-        self._wl_exact_lower = exact_lower
-        self._wl_by_bare = by_bare
-        self._wl_by_bare_lower = by_bare_lower
-        self._wl_by_norm = by_norm
-        self._wl_by_norm_lower = by_norm_lower
+        self._wl_exact_idx = exact_idx
+        self._wl_lower_idx = lower_idx
 
     def _match_whitelist_pass(
         self,
         raw_table: str,
         raw_bare: str,
-        exact: Collection[str],
-        by_bare: Mapping[str, list[str]],
-        by_norm: Mapping[str, list[str]],
+        idx: _WhitelistIndex,
         *,
         strict_whitelist: bool,
         case_insensitive: bool = False,
     ) -> tuple[bool, str | None]:
-        if isinstance(exact, dict):
-            if raw_table in exact:
-                return True, exact[raw_table]
-        elif raw_table in exact:
-            return True, raw_table
+        if raw_table in idx.exact:
+            return True, idx.exact[raw_table]
 
-        matches = by_bare.get(raw_bare, [])
+        matches = idx.by_bare.get(raw_bare, [])
         if len(matches) == 1:
             return True, matches[0]
         if len(matches) > 1:
@@ -136,15 +126,13 @@ class AnalyzerContext:
                     cand = m.lower() if case_insensitive else m
                     if cand.startswith(raw_schema + "."):
                         return True, m
+                return False, None
             public_key = f"public.{raw_bare}"
-            if isinstance(exact, dict):
-                if public_key in exact:
-                    return True, exact[public_key]
-            elif public_key in exact:
-                return True, public_key
+            if public_key in idx.exact:
+                return True, idx.exact[public_key]
             return True, None if strict_whitelist else raw_table
 
-        norm_matches = by_norm.get(raw_bare.replace("_", ""), [])
+        norm_matches = idx.by_norm.get(raw_bare.replace("_", ""), [])
         if len(norm_matches) == 1:
             return True, norm_matches[0]
         return False, None
@@ -162,9 +150,7 @@ class AnalyzerContext:
         done, resolved = self._match_whitelist_pass(
             raw_table,
             raw_bare,
-            self._wl_exact,
-            self._wl_by_bare,
-            self._wl_by_norm,
+            self._wl_exact_idx,
             strict_whitelist=strict_whitelist,
         )
         if done:
@@ -172,9 +158,7 @@ class AnalyzerContext:
         done, resolved = self._match_whitelist_pass(
             raw_table.lower(),
             raw_bare.lower(),
-            self._wl_exact_lower,
-            self._wl_by_bare_lower,
-            self._wl_by_norm_lower,
+            self._wl_lower_idx,
             strict_whitelist=strict_whitelist,
             case_insensitive=True,
         )

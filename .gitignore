@@ -1,5 +1,4 @@
 .venv/
-.venv_old/
 .idea/
 .ruff_cache/
 .mypy_cache/

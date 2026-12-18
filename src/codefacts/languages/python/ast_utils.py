@@ -2,72 +2,15 @@
 
 import re
 from collections import ChainMap
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import tree_sitter_python as tspython
 from tree_sitter import Language, Node, Tree
 
-from codefacts.ts_utils import (
-    camel_to_snake,
-    contains_identifier,
-    enclosing_name,
-    field_text,
-    ident_tokens,
-    node_text,
-    walk,
-)
-from codefacts.ts_utils import (
-    walk_scope as _walk_scope,
-)
-
-__all__ = [
-    "PY_LANGUAGE",
-    "CallStep",
-    "FunctionScope",
-    "ImportMap",
-    "ScopeCache",
-    "alias_target_name",
-    "attr_parts",
-    "call_args",
-    "callee_text",
-    "camel_to_snake",
-    "clean_type_annotation",
-    "collect_scope",
-    "contains_identifier",
-    "describe_dynamic_expr",
-    "enclosing_class_name",
-    "enclosing_function",
-    "enclosing_scope_node",
-    "eval_string_expr",
-    "extract_from_queryset_arg",
-    "extract_generic_type_arg",
-    "extract_literal_default",
-    "field_text",
-    "ident_tokens",
-    "is_fstring",
-    "is_outermost_chain_call",
-    "iter_assignments",
-    "iter_dict_literal_entries",
-    "iter_named_assignments",
-    "iter_params",
-    "named_assignment",
-    "node_text",
-    "param_names",
-    "parse_imports",
-    "quoted_field_text",
-    "quoted_text",
-    "rel_path_to_modules",
-    "strip_quotes",
-    "unwind_call_chain",
-    "unwrap_assignment",
-    "unwrap_await",
-    "unwrap_decorated",
-    "unwrap_parens",
-    "walk",
-    "walk_scope",
-]
+from codefacts.ts_utils import enclosing_name, field_text, node_text, walk
+from codefacts.ts_utils import walk_scope as _walk_scope
 
 PY_LANGUAGE = Language(tspython.language())
 
@@ -220,12 +163,10 @@ def iter_params(fn_node: Node, src: bytes) -> list[tuple[str, str]]:
 
 
 def param_names(fn_node: Node, src: bytes) -> list[str]:
-    """Return ordered parameter names of a function_definition node."""
     return [name for name, _ in iter_params(fn_node, src)]
 
 
 def alias_target_name(alias_node: Node | None, src: bytes) -> str:
-    """Return identifier name from an 'as' alias target node, or empty string."""
     if alias_node is None:
         return ""
     target = alias_node.named_children[0] if alias_node.named_children else alias_node
@@ -264,7 +205,6 @@ def iter_dict_literal_entries(
 
 
 def unwrap_parens(node: Node | None) -> Node | None:
-    """Unwrap any enclosing parenthesized_expression nodes."""
     cur = node
     while cur is not None and cur.type == "parenthesized_expression":
         if cur.named_children:
@@ -275,7 +215,6 @@ def unwrap_parens(node: Node | None) -> Node | None:
 
 
 def unwrap_await(node: Node | None) -> Node | None:
-    """Unwrap enclosing parenthesized_expression and await nodes."""
     cur = node
     while cur is not None and cur.type in ("parenthesized_expression", "await"):
         if cur.named_children:
@@ -301,27 +240,6 @@ def extract_literal_default(node: Node | None, src: bytes, consts: Mapping[str, 
     ):
         return node_text(node, src)
     return ""
-
-
-def describe_dynamic_expr(
-    node: Node | None,
-    src: bytes,
-    *,
-    subject: str,
-    var_prefix: str = "from variable",
-    attr_prefix: str = "from attribute",
-    call_prefix: str = "returned by",
-    fallback: str = "",
-) -> str:
-    """Format a concise unresolved reason for an identifier, attribute, or call expression."""
-    if node is not None:
-        if node.type == "identifier":
-            return f"{subject} {var_prefix} '{node_text(node, src)}'"
-        if node.type == "attribute":
-            return f"{subject} {attr_prefix} '{node_text(node, src)}'"
-        if node.type == "call":
-            return f"{subject} {call_prefix} '{callee_text(node, src)}(...)'"
-    return fallback or f"{subject} expression"
 
 
 def is_outermost_chain_call(node: Node) -> bool:
@@ -614,6 +532,68 @@ def extract_from_queryset_arg(superclasses: Node | None, src: bytes) -> str:
     return ""
 
 
+def sub_format_fields(
+    template: str,
+    resolve_pos: Callable[[int, int], str | None],
+    resolve_kw: Callable[[str, int], str | None],
+) -> str:
+    """Substitute {}, {0}, and {key} placeholders in template."""
+    auto_idx = 0
+
+    def _rep(match: re.Match[str]) -> str:
+        nonlocal auto_idx
+        field_key = match.group(1).split("!", 1)[0].split(":", 1)[0].strip()
+        start = match.start()
+        val: str | None = None
+        if field_key == "":
+            val = resolve_pos(auto_idx, start)
+            auto_idx += 1
+        elif field_key.isdigit():
+            val = resolve_pos(int(field_key), start)
+        else:
+            val = resolve_kw(field_key, start)
+        return val if val is not None else match.group(0)
+
+    return re.sub(r"\{([^}]*)\}", _rep, template)
+
+
+def sub_percent_fields(
+    template: str,
+    right_node: Node,
+    src: bytes,
+    resolve_arg: Callable[[Node | None, int, str], str | None],
+    *,
+    resolve_missing: bool = False,
+) -> str:
+    """Substitute %s/%(key)s placeholders in template using a dict, tuple, or single RHS."""
+    if right_node.type == "dictionary":
+        kw_map = dict(iter_dict_literal_entries(right_node, src))
+
+        def _rep_kw(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key not in kw_map and not resolve_missing:
+                return match.group(0)
+            val = resolve_arg(kw_map.get(key), match.start(), key)
+            return val if val is not None else match.group(0)
+
+        return re.sub(r"%\(([^)]+)\)[sdfr]", _rep_kw, template)
+
+    items = list(right_node.named_children) if right_node.type == "tuple" else [right_node]
+    idx = 0
+
+    def _rep_pos(match: re.Match[str]) -> str:
+        nonlocal idx
+        if idx >= len(items) and not resolve_missing:
+            idx += 1
+            return match.group(0)
+        arg = items[idx] if idx < len(items) else None
+        idx += 1
+        val = resolve_arg(arg, match.start(), "")
+        return val if val is not None else match.group(0)
+
+    return re.sub(r"%[sdfr]", _rep_pos, template)
+
+
 @dataclass(slots=True)
 class FunctionScope:
     """Per-function (or module) local variable, parameter type, and constant tracking."""
@@ -770,7 +750,10 @@ def _record_list_mutation(
 def collect_scope(scope_node: Node, src: bytes, module_consts: Mapping[str, str]) -> FunctionScope:
     """Collect parameter type annotations and local variable assignments for a function/module."""
     scope = FunctionScope()
-    lookup: ChainMap[str, str] = ChainMap(scope.var_strings, dict(module_consts))
+    base_consts = (
+        module_consts if isinstance(module_consts, MutableMapping) else dict(module_consts)
+    )
+    lookup: ChainMap[str, str] = ChainMap(scope.var_strings, base_consts)
     _collect_param_types(scope_node, src, scope)
 
     # Walk direct body (do not descend into nested function/class definitions)

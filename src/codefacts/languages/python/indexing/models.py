@@ -4,6 +4,8 @@ from collections import ChainMap, deque
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from tree_sitter import Node
+
 from codefacts.languages.python.ast_utils import ImportMap
 
 _MAX_IMPORT_DEPTH = 3
@@ -28,10 +30,6 @@ class DjangoModelInfo:
     manager_classes: set[str] = field(default_factory=set)
 
 
-_MAX_IMPORT_DEPTH = 3
-_MAX_MRO_NODES = 24
-
-
 @dataclass(slots=True)
 class SqlAlchemyModelInfo:
     name: str
@@ -45,6 +43,14 @@ class SqlAlchemyModelInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class RawClass:
+    rel_path: str
+    node: Node
+    src: bytes
+    bases: list[str]
+
+
+@dataclass(frozen=True, slots=True)
 class HttpWrapperSpec:
     method: str = ""
     method_param_idx: int | None = None
@@ -53,6 +59,20 @@ class HttpWrapperSpec:
     method_param_name: str = ""
     url_param_name: str = ""
     base_prefix: str = ""
+
+    def url_arg(self, pos_args: list[Node], kw_args: dict[str, Node]) -> Node | None:
+        if self.url_param_idx < len(pos_args):
+            return pos_args[self.url_param_idx]
+        if self.url_param_name and self.url_param_name in kw_args:
+            return kw_args[self.url_param_name]
+        return kw_args.get("url")
+
+    def method_arg(self, pos_args: list[Node], kw_args: dict[str, Node]) -> Node | None:
+        if self.method_param_idx is not None and self.method_param_idx < len(pos_args):
+            return pos_args[self.method_param_idx]
+        if self.method_param_name and self.method_param_name in kw_args:
+            return kw_args[self.method_param_name]
+        return kw_args.get("method")
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +154,6 @@ def _longest_common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
     return count
 
 
-_MAX_IMPORT_DEPTH = 3
-_MAX_MRO_NODES = 24
-
-
 @dataclass(slots=True)
 class OrmIndex:
     django_models_by_file: dict[tuple[str, str], DjangoModelInfo] = field(default_factory=dict)
@@ -159,10 +175,6 @@ class OrmIndex:
     sa_default_schema: str = ""
 
 
-_MAX_IMPORT_DEPTH = 3
-_MAX_MRO_NODES = 24
-
-
 @dataclass(slots=True)
 class ConfigIndex:
     vars_by_file: dict[str, set[str]] = field(default_factory=dict)
@@ -174,10 +186,6 @@ class ConfigIndex:
     env_wrappers_by_file: dict[tuple[str, str], EnvWrapperSpec] = field(default_factory=dict)
     starlette_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
     environs_vars_by_file: dict[str, set[str]] = field(default_factory=dict)
-
-
-_MAX_IMPORT_DEPTH = 3
-_MAX_MRO_NODES = 24
 
 
 @dataclass(slots=True)
@@ -203,10 +211,6 @@ class OutboundIndex:
     fn_param_sdks: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     called_http_wrappers: set[tuple[str, str]] = field(default_factory=set)
     called_class_http_wrappers: set[tuple[str, str, str]] = field(default_factory=set)
-
-
-_MAX_IMPORT_DEPTH = 3
-_MAX_MRO_NODES = 24
 
 
 @dataclass(slots=True)
@@ -459,7 +463,7 @@ class RepoIndex:
         result: list[tuple[str, str]] = []
         queue: deque[tuple[str, str]] = deque([(rel_path, class_name)])
         seen: set[tuple[str, str]] = set()
-        # Cap BFS depth to guard against pathological or cyclic class hierarchies.
+        # Bound BFS traversal for cyclic or deep class hierarchies.
         while queue and len(seen) < _MAX_MRO_NODES:
             cur = queue.popleft()
             if cur in seen:

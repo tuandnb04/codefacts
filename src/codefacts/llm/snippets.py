@@ -32,7 +32,6 @@ def register_snippet_language(suffixes: tuple[str, ...], spec: SnippetLanguageSp
 
 
 def unregister_snippet_language(suffixes: tuple[str, ...]) -> None:
-    """Remove snippet language registrations for the given suffixes."""
     for suffix in suffixes:
         _SNIPPET_SPECS.pop(suffix, None)
 

@@ -1,19 +1,12 @@
-"""Tests for config_reads extraction."""
-
 import pytest
 
 from tests.conftest import ExtractFn
 
 
-def test_env_vars_and_config_libraries(extract: ExtractFn) -> None:
+def test_os_env_reads_writes_and_wrapper(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg/settings.py": """import os
-from pathlib import Path
-from starlette.config import Config
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from environs import Env
-import dj_database_url
 
 os.environ["WRITE_ONLY"] = "1"
 dyn = "FOO"
@@ -26,6 +19,23 @@ DEBUG = get_bool_from_env("DEBUG", True)
 PORT = int(os.getenv("PORT", "8080"))
 if "FEATURE_X" in os.environ:
     pass
+"""
+        }
+    )
+    vars_found = {c["variable"]: c for c in data["config_reads"]}
+    assert "WRITE_ONLY" not in vars_found
+    assert "dyn" not in vars_found
+    assert "DEBUG" in vars_found
+    assert vars_found["PORT"]["name"] == "PORT"
+    assert "FEATURE_X" in vars_found
+
+
+def test_config_library_readers(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg/settings.py": """from starlette.config import Config
+from environs import Env
+import dj_database_url
 
 cfg = Config(".env")
 SECRET = cfg("SECRET_KEY")
@@ -36,6 +46,19 @@ TIMEOUT = env.int("TIMEOUT", default=30)
 DATABASES = {
     "default": dj_database_url.config(env="DATABASE_URL", default="postgres://localhost/db")
 }
+"""
+        }
+    )
+    vars_found = {c["variable"]: c for c in data["config_reads"]}
+    assert vars_found["SECRET_KEY"]["required"] is True
+    assert vars_found["TIMEOUT"]["default"] == "30"
+    assert vars_found["DATABASE_URL"]["name"] == "DATABASES.default"
+
+
+def test_mounted_secret_open_and_pydantic_prefix(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg/settings.py": """from pydantic_settings import BaseSettings, SettingsConfigDict
 
 with open("/run/secrets/db_password") as f:
     DB_PASS = f.read()
@@ -47,15 +70,6 @@ class AppSettings(BaseSettings):
         }
     )
     vars_found = {c["variable"]: c for c in data["config_reads"]}
-
-    assert "WRITE_ONLY" not in vars_found
-    assert "dyn" not in vars_found
-    assert "DEBUG" in vars_found
-    assert vars_found["PORT"]["name"] == "PORT"
-    assert "FEATURE_X" in vars_found
-    assert vars_found["SECRET_KEY"]["required"] is True
-    assert vars_found["TIMEOUT"]["default"] == "30"
-    assert vars_found["DATABASE_URL"]["name"] == "DATABASES.default"
     assert "/run/secrets/db_password" in vars_found
     assert "APP_HOST" in vars_found
 
@@ -173,13 +187,13 @@ def test_inherited_base_settings(extract: ExtractFn) -> None:
             "base_cfg.py": """from pydantic_settings import BaseSettings
 
 class CommonSettings(BaseSettings):
-    service_name: str = 'billing'
+    service_name: str = "billing"
 """,
             "app_cfg.py": """from pydantic_settings import SettingsConfigDict
 from base_cfg import CommonSettings
 
 class AppSettings(CommonSettings):
-    model_config = SettingsConfigDict(env_prefix='APP_')
+    model_config = SettingsConfigDict(env_prefix="APP_")
     timeout: int = 30
 """,
         }
@@ -197,13 +211,13 @@ def test_non_literal_defaults_empty(extract: ExtractFn) -> None:
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 def make_default() -> str:
-    return 'fallback'
+    return "fallback"
 
 class AppSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix='APP_')
+    model_config = SettingsConfigDict(env_prefix="APP_")
     dynamic_key: str = make_default()
 
-TOKEN = os.getenv('API_TOKEN', make_default())
+TOKEN = os.getenv("API_TOKEN", make_default())
 """
         }
     )
@@ -334,7 +348,7 @@ C = config(option="DECOUPLE_OPT", default="c")
     assert by_var["DECOUPLE_OPT"]["default"] == "c"
 
 
-def test_env_wrapper_defaults_and_optional_getenv(extract: ExtractFn) -> None:
+def test_env_wrapper_defaults(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os
@@ -425,7 +439,7 @@ def load_dyn(name: str) -> str:
     assert any(u["kind"] == "config_read" and u["line"] == 9 for u in data["unresolved"])
 
 
-def test_pydantic_classvar_skipped_and_env_prefix_inherited(extract: ExtractFn) -> None:
+def test_pydantic_classvar_and_inherited_prefix(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """from typing import ClassVar
@@ -482,7 +496,7 @@ class Cfg(BS):
     assert "SEC_2" in by_var
 
 
-def test_multiarg_call_does_not_steal_assigned_name(extract: ExtractFn) -> None:
+def test_multiarg_call_preserves_var_name(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """import os
@@ -548,7 +562,7 @@ def load(flag: bool, dyn: str) -> str | None:
     assert len(cfg_unres) == 2
 
 
-def test_mounted_path_slash_joinpath_and_bare_dir_ignored(extract: ExtractFn) -> None:
+def test_mounted_path_joins_and_bare_dirs(extract: ExtractFn) -> None:
     data = extract(
         {
             "cfg.py": """from pathlib import Path
@@ -556,6 +570,7 @@ def test_mounted_path_slash_joinpath_and_bare_dir_ignored(extract: ExtractFn) ->
 A = (Path("/run/secrets") / "db_password").read_text()
 B = Path("/run/secrets").joinpath("api_key").read_text()
 EXISTS = Path("/etc").exists()
+DIR_ONLY = Path("/run/secrets/").is_dir()
 
 def load(name: str) -> str:
     return Path("/run/secrets").joinpath(name).read_text()
@@ -566,7 +581,25 @@ def load(name: str) -> str:
     assert set(by_var) == {"/run/secrets/db_password", "/run/secrets/api_key"}
     assert by_var["/run/secrets/db_password"]["name"] == "A"
     assert by_var["/run/secrets/api_key"]["name"] == "B"
+    assert "/run/secrets/" not in by_var
     assert len([u for u in data["unresolved"] if u["kind"] == "config_read"]) == 1
+
+
+def test_method_env_wrapper_name_collision(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "cfg.py": """import os
+
+def get_env(key: str, default: str = "") -> str:
+    return os.getenv(key, default)
+
+class Reader:
+    def get_env(self, dyn_key: str) -> str:
+        return os.getenv(dyn_key, "")
+"""
+        }
+    )
+    assert any(u["kind"] == "config_read" and u["line"] == 8 for u in data["unresolved"])
 
 
 def test_pydantic_annotated_field_aliases(extract: ExtractFn) -> None:
@@ -599,16 +632,3 @@ FALLBACK = os.getenv("FALLBACK_VAR") or "default_fb"
     )
     by_var = {c["variable"]: c for c in data["config_reads"]}
     assert by_var["FALLBACK_VAR"]["default"] == "default_fb"
-
-
-def test_mounted_bare_directory_with_trailing_slash_ignored(extract: ExtractFn) -> None:
-    data = extract(
-        {
-            "cfg.py": """from pathlib import Path
-
-DIR_ONLY = Path("/run/secrets/").is_dir()
-""",
-        }
-    )
-    by_var = {c["variable"]: c for c in data["config_reads"]}
-    assert "/run/secrets/" not in by_var

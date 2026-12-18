@@ -1,5 +1,3 @@
-"""Tests for raw SQL, VectorStore, and table-whitelist db_accesses extraction."""
-
 from pathlib import Path
 
 import pytest
@@ -57,7 +55,7 @@ def test_raw_sql_joins_and_using(extract: ExtractFn) -> None:
     assert any(d["table"] == "audit_logs" and d["join_columns"] == ["id"] for d in dbs)
 
 
-def test_raw_sql_cte_postgres_params_and_reversed_eq(extract: ExtractFn) -> None:
+def test_raw_sql_cte_and_reversed_eq(extract: ExtractFn) -> None:
     data = extract(
         {
             "ops.py": """import asyncpg
@@ -83,6 +81,9 @@ async def run(cursor, conn) -> None:
     ("tables", "raw_table", "strict_whitelist", "expected"),
     [
         (["audit.users", "public.users"], "audit.users", True, "audit.users"),
+        (["audit.users", "public.users"], "AUDIT.users", True, "audit.users"),
+        (["audit.users", "public.users"], "other.users", True, None),
+        (["audit.users", "public.users"], "other.users", False, "other.users"),
         (["audit.users", "public.users"], "users", True, "public.users"),
         (["tenant_a.users", "tenant_b.users"], "tenant_b.users", True, "tenant_b.users"),
         (["tenant_a.users", "tenant_b.users"], "users", True, None),
@@ -160,7 +161,7 @@ def search(engine, query: str) -> None:
     )
 
 
-def test_nested_class_attr_does_not_shadow_session_param(extract: ExtractFn) -> None:
+def test_nested_class_attr_session_param(extract: ExtractFn) -> None:
     data = extract(
         {
             "sa_shadow.py": """from sqlalchemy import Column, Integer, String
@@ -305,7 +306,7 @@ def test_sql_format_percent_and_concat_queries(extract: ExtractFn) -> None:
     )
 
 
-def test_raw_sql_chained_cursor_fetchall_and_executescript(extract: ExtractFn) -> None:
+def test_raw_sql_chained_cursor_and_script(extract: ExtractFn) -> None:
     data = extract(
         {
             "svc.py": """import sqlite3
@@ -380,3 +381,19 @@ def run(conn: sqlite3.Connection) -> None:
     assert {(d["table"], d["op"]) for d in ctas} == {("report", "write"), ("orders", "read")}
     cte = [d for d in data["db_accesses"] if d["line"] == 6]
     assert cte[0]["filter_columns"] == []
+
+
+def test_multistatement_sql_deduplicates_columns(extract: ExtractFn) -> None:
+    data = extract(
+        {
+            "db.py": """import sqlite3
+
+def run(conn: sqlite3.Connection) -> None:
+    conn.execute("SELECT * FROM orders WHERE id = 1; SELECT * FROM orders WHERE id = 2;")
+""",
+        }
+    )
+    accesses = data["db_accesses"]
+    assert len(accesses) == 1
+    assert accesses[0]["filter_columns"] == ["id"]
+    assert accesses[0]["conditions"] == ["id = 1", "id = 2"]

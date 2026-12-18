@@ -1,5 +1,3 @@
-"""Tests for Django ORM db_accesses extraction."""
-
 from tests.conftest import ExtractFn
 
 _ABSTRACT_HIERARCHY = """from django.db import models
@@ -176,7 +174,7 @@ def run(alpha: Alpha) -> None:
     )
 
 
-def test_django_annotated_alias_excluded_from_filters(extract: ExtractFn) -> None:
+def test_django_annotated_alias_excluded(extract: ExtractFn) -> None:
     data = extract(
         {
             "inventory/models.py": _ABSTRACT_HIERARCHY,
@@ -305,7 +303,7 @@ def fetch_unknown():
     assert any(u["file"] == "empty_dj.py" and u["kind"] == "db_access" for u in data["unresolved"])
 
 
-def test_django_negated_exclude_and_q_omit_conditions(extract: ExtractFn) -> None:
+def test_django_negated_filters_omit_conditions(extract: ExtractFn) -> None:
     data = extract(
         {
             "shop/models.py": """from django.db import models
@@ -456,7 +454,7 @@ class BetaType:
     assert data["db_accesses"] == []
 
 
-def test_django_fk_instance_methods_and_multihop_joins(extract: ExtractFn) -> None:
+def test_django_fk_methods_and_multihop_joins(extract: ExtractFn) -> None:
     data = extract(
         {
             "shop/models.py": """from django.db import models

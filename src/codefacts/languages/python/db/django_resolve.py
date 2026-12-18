@@ -13,8 +13,6 @@ from codefacts.languages.python.ast_utils import (
     callee_text,
     enclosing_class_name,
     eval_string_expr,
-    field_text,
-    node_text,
     quoted_text,
     unwind_call_chain,
     unwrap_parens,
@@ -22,6 +20,10 @@ from codefacts.languages.python.ast_utils import (
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.indexing import DjangoModelInfo, RepoIndex
 from codefacts.languages.python.indexing.models import is_django_manager_attr
+from codefacts.ts_utils import (
+    field_text,
+    node_text,
+)
 
 DJANGO_READ_OPS = frozenset(
     {
@@ -111,7 +113,7 @@ _NON_QS_RETURNING_METHODS = frozenset(
 )
 _DICT_LIKE_CALLS = frozenset({"dict", "defaultdict", "OrderedDict", "model_to_dict"})
 _MAX_RESOLVE_DEPTH = 5
-# Cap inherited bindings to avoid exploding on broad base-view mixins.
+# Bound inherited model bindings for wide base-view mixins.
 _MAX_INHERITED_MODEL_BINDINGS = 20
 _NON_ORM_GUESS_VARS = frozenset(
     {
@@ -259,35 +261,36 @@ def _resolve_qs_factory(
     *,
     resolve_receiver: bool = True,
 ) -> DjangoModelInfo | None:
-    src, index, rel_path, imap = call.src, call.index, call.rel_path, call.imap
     if fn_node is not None and fn_node.type == "attribute":
         fn_obj = fn_node.child_by_field_name("object")
-        fn_obj_text = node_text(fn_obj, src)
+        fn_obj_text = node_text(fn_obj, call.src)
         if fn_obj_text in ("self", "cls"):
-            cls_name = enclosing_class_name(expr_node, src)
-            return _lookup_class_qs_factory(rel_path, cls_name, fn_short, index)
+            cls_name = enclosing_class_name(expr_node, call.src)
+            return _lookup_class_qs_factory(call.rel_path, cls_name, fn_short, call.index)
         if resolve_receiver:
             obj_model = resolve_expr_model(fn_obj, call, allow_guess=False, _depth=depth + 1)
             if obj_model is not None:
                 found = _lookup_class_qs_factory(
-                    obj_model.rel_path, obj_model.name, fn_short, index
+                    obj_model.rel_path, obj_model.name, fn_short, call.index
                 )
                 if found is not None:
                     return found
             cls_type = call.scope.param_types.get(fn_obj_text, "")
             if cls_type:
-                type_target = index.resolve_class_target(rel_path, cls_type, imap)
+                type_target = call.index.resolve_class_target(call.rel_path, cls_type, call.imap)
                 if type_target is not None:
                     found = _lookup_class_qs_factory(
-                        type_target[0], type_target[1], fn_short, index
+                        type_target[0], type_target[1], fn_short, call.index
                     )
                     if found is not None:
                         return found
     if fn_node is not None:
-        fn_ref = node_text(fn_node, src)
-        hit = index.resolve_from_map(rel_path, fn_ref, index.orm.qs_factories_by_file, imap)
+        fn_ref = node_text(fn_node, call.src)
+        hit = call.index.resolve_from_map(
+            call.rel_path, fn_ref, call.index.orm.qs_factories_by_file, call.imap
+        )
         if hit is not None:
-            return index.orm.django_models_by_file.get(hit[1])
+            return call.index.orm.django_models_by_file.get(hit[1])
     return None
 
 
@@ -297,8 +300,7 @@ def _resolve_attr_call_chain(
     depth: int,
     visited: frozenset[str],
 ) -> DjangoModelInfo | None:
-    src, index, rel_path, imap = call.src, call.index, call.rel_path, call.imap
-    root, _steps = unwind_call_chain(expr_node, src)
+    root, _steps = unwind_call_chain(expr_node, call.src)
     if root.type != "attribute":
         return (
             resolve_expr_model(root, call, _depth=depth + 1, _visited=visited)
@@ -306,22 +308,22 @@ def _resolve_attr_call_chain(
             else None
         )
     root_obj = root.child_by_field_name("object")
-    root_attr = field_text(root, "attribute", src)
-    root_obj_ref = node_text(root_obj, src)
+    root_attr = field_text(root, "attribute", call.src)
+    root_obj_ref = node_text(root_obj, call.src)
     if root_attr == "objects" and root_obj is not None:
         through_model = _resolve_through_model(
-            root_obj, src, index, call.ctx, rel_path=rel_path, imap=imap
+            root_obj, call.src, call.index, call.ctx, rel_path=call.rel_path, imap=call.imap
         )
         if through_model is not None:
             return through_model
-    mgr_model = index.resolve_django_model(root_obj_ref, rel_path, imap)
+    mgr_model = call.index.resolve_django_model(root_obj_ref, call.rel_path, call.imap)
     if mgr_model is not None and is_django_manager_attr(mgr_model, root_attr):
         return mgr_model
     base_model = resolve_expr_model(
         root_obj, call, allow_guess=False, _depth=depth + 1, _visited=visited
     )
     if base_model is not None:
-        return index.resolve_django_relation_target(base_model, root_attr)
+        return call.index.resolve_django_relation_target(base_model, root_attr)
     return None
 
 
@@ -343,9 +345,8 @@ def _resolve_call_expr(
     depth: int,
     visited: frozenset[str],
 ) -> DjangoModelInfo | None:
-    src, index, rel_path, imap = call.src, call.index, call.rel_path, call.imap
     fn_node = expr_node.child_by_field_name("function")
-    fn_ref = node_text(fn_node, src)
+    fn_ref = node_text(fn_node, call.src)
     fn_short = fn_ref.split(".")[-1]
     pos_args, _ = call_args(expr_node)
     if fn_short == "super":
@@ -358,11 +359,11 @@ def _resolve_call_expr(
             fn_node.type == "identifier"
             or (
                 fn_node.type == "attribute"
-                and field_text(fn_node, "object", src) not in ("self", "cls")
+                and field_text(fn_node, "object", call.src) not in ("self", "cls")
             )
         )
     ):
-        direct_model = index.resolve_django_model(fn_ref, rel_path, imap)
+        direct_model = call.index.resolve_django_model(fn_ref, call.rel_path, call.imap)
         if direct_model is not None:
             return direct_model
 
@@ -373,7 +374,7 @@ def _resolve_call_expr(
     if fn_short in ("list", "tuple", "set") and pos_args:
         return resolve_expr_model(pos_args[0], call, _depth=depth + 1, _visited=visited)
     if fn_short == "get_model":
-        return _resolve_get_model_call(pos_args, src, index, rel_path, imap)
+        return _resolve_get_model_call(pos_args, call.src, call.index, call.rel_path, call.imap)
 
     if fn_node is not None and fn_node.type == "attribute":
         return _resolve_attr_call_chain(expr_node, call, depth, visited)
@@ -389,40 +390,33 @@ def _resolve_identifier_expr(
     depth: int,
     visited: frozenset[str],
 ) -> DjangoModelInfo | None:
-    src, scope, index, rel_path, imap = (
-        call.src,
-        call.scope,
-        call.index,
-        call.rel_path,
-        call.imap,
-    )
-    var_name = node_text(expr_node, src)
+    var_name = node_text(expr_node, call.src)
     if var_name == "self":
         found = _resolve_enclosing_model(expr_node, call)
         if found is not None:
             return found
-    if var_name in scope.param_types:
-        target_name = scope.param_types[var_name]
+    if var_name in call.scope.param_types:
+        target_name = call.scope.param_types[var_name]
         # Handle typed params such as qs: QuerySet[Order] or order: Order
-        resolved = index.resolve_django_model(target_name, rel_path, imap)
+        resolved = call.index.resolve_django_model(target_name, call.rel_path, call.imap)
         if resolved is not None:
             return resolved
-    if var_name in scope.for_iterables and not for_queryset and var_name not in visited:
+    if var_name in call.scope.for_iterables and not for_queryset and var_name not in visited:
         iter_model = resolve_expr_model(
-            scope.for_iterables[var_name],
+            call.scope.for_iterables[var_name],
             call,
             _depth=depth + 1,
             _visited=visited | {var_name},
         )
         if iter_model is not None:
             return iter_model
-    if var_name in scope.var_exprs and var_name not in visited:
-        rhs_list = scope.var_exprs[var_name]
-        if for_queryset and all(_is_non_queryset_rhs(rhs, src) for rhs in rhs_list):
+    if var_name in call.scope.var_exprs and var_name not in visited:
+        rhs_list = call.scope.var_exprs[var_name]
+        if for_queryset and all(_is_non_queryset_rhs(rhs, call.src) for rhs in rhs_list):
             return None
         next_visited = visited | {var_name}
         for rhs in rhs_list:
-            if for_queryset and _is_non_queryset_rhs(rhs, src):
+            if for_queryset and _is_non_queryset_rhs(rhs, call.src):
                 continue
             rhs_model = resolve_expr_model(
                 rhs,
@@ -437,18 +431,24 @@ def _resolve_identifier_expr(
             if not for_queryset:
                 model_ref = ""
                 if rhs.type == "call":
-                    model_ref = callee_text(rhs, src)
+                    model_ref = callee_text(rhs, call.src)
                 elif rhs.type in ("identifier", "attribute"):
-                    model_ref = node_text(rhs, src)
-                if model_ref and ".through" not in model_ref and not _is_non_queryset_rhs(rhs, src):
-                    resolved = index.resolve_django_model(model_ref, rel_path, imap)
+                    model_ref = node_text(rhs, call.src)
+                if (
+                    model_ref
+                    and ".through" not in model_ref
+                    and not _is_non_queryset_rhs(rhs, call.src)
+                ):
+                    resolved = call.index.resolve_django_model(
+                        model_ref, call.rel_path, call.imap
+                    )
                     if resolved is not None:
                         return resolved
     if allow_guess:
-        return index.guess_django_model(
+        return call.index.guess_django_model(
             var_name,
-            rel_path,
-            imap,
+            call.rel_path,
+            call.imap,
             allow_global_fallback=(
                 var_name not in _NON_ORM_GUESS_VARS and _can_global_guess_django(call)
             ),
@@ -465,50 +465,43 @@ def _resolve_attribute_expr(
     depth: int,
     visited: frozenset[str],
 ) -> DjangoModelInfo | None:
-    src, scope, index, rel_path, imap = (
-        call.src,
-        call.scope,
-        call.index,
-        call.rel_path,
-        call.imap,
-    )
-    attr = field_text(expr_node, "attribute", src)
+    attr = field_text(expr_node, "attribute", call.src)
     obj = expr_node.child_by_field_name("object")
-    obj_name = node_text(obj, src) if obj is not None else ""
+    obj_name = node_text(obj, call.src) if obj is not None else ""
     if obj is not None and (
         attr in ("objects", "_default_manager")
-        or obj_name.split(".")[-1] in index.orm.django_models_by_name
+        or obj_name.split(".")[-1] in call.index.orm.django_models_by_name
     ):
-        mgr_owner = index.resolve_django_model(
-            obj_name, rel_path, imap, allow_unique_fallback=False
+        mgr_owner = call.index.resolve_django_model(
+            obj_name, call.rel_path, call.imap, allow_unique_fallback=False
         )
         if mgr_owner is not None and is_django_manager_attr(mgr_owner, attr):
             return mgr_owner
     base_model = resolve_expr_model(obj, call, _depth=depth + 1, _visited=visited)
     if base_model is not None:
-        rel_target = index.resolve_django_relation_target(base_model, attr)
+        rel_target = call.index.resolve_django_relation_target(base_model, attr)
         if rel_target is not None:
             return rel_target
     if obj is not None and obj.type == "identifier" and not for_queryset:
-        cls_type = scope.param_types.get(obj_name, "")
+        cls_type = call.scope.param_types.get(obj_name, "")
         if cls_type:
-            type_target = index.resolve_class_target(rel_path, cls_type, imap)
+            type_target = call.index.resolve_class_target(call.rel_path, cls_type, call.imap)
             if type_target is not None:
-                attr_type = index.resolve_class_member(
+                attr_type = call.index.resolve_class_member(
                     type_target[0],
                     type_target[1],
                     attr,
-                    index.class_attr_types_by_file,
+                    call.index.class_attr_types_by_file,
                 )
                 if attr_type:
-                    resolved = index.resolve_django_model(attr_type, type_target[0])
+                    resolved = call.index.resolve_django_model(attr_type, type_target[0])
                     if resolved is not None:
                         return resolved
     if allow_guess and not for_queryset:
-        return index.guess_django_model(
+        return call.index.guess_django_model(
             attr,
-            rel_path,
-            imap,
+            call.rel_path,
+            call.imap,
             allow_global_fallback=(
                 attr not in _NON_ORM_GUESS_VARS and _can_global_guess_django(call)
             ),

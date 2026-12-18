@@ -1,7 +1,5 @@
 """Python db_accesses extractor (Django ORM, SQLAlchemy, Raw SQL, VectorStore)."""
 
-from collections import ChainMap
-
 from tree_sitter import Node, Tree
 
 from codefacts.analyzer import AnalyzerContext
@@ -13,13 +11,9 @@ from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
     enclosing_function,
-    eval_string_expr,
-    ident_tokens,
     is_outermost_chain_call,
-    node_text,
     unwind_call_chain,
     unwrap_await,
-    walk,
 )
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.languages.python.db.django import extract_django_chain
@@ -31,12 +25,16 @@ from codefacts.languages.python.db.django_resolve import (
 )
 from codefacts.languages.python.db.sql import describe_unresolved_sql, extract_sql, resolve_sql_expr
 from codefacts.languages.python.db.sqlalchemy import try_sqlalchemy_chain
+from codefacts.languages.python.db.vectorstore import try_vectorstore_call
 from codefacts.languages.python.indexing import RepoIndex
 from codefacts.languages.python.patterns import is_http_client_ctor
 from codefacts.schema import DbAccess, UnresolvedItem
 from codefacts.sql_extract import SQL_KEYWORDS
-
-__all__ = ["extract_db_accesses"]
+from codefacts.ts_utils import (
+    ident_tokens,
+    node_text,
+    walk,
+)
 
 _SQL_RECEIVER_TOKENS = frozenset({"cursor", "cur", "conn", "connection", "db", "pool"})
 _RAW_SQL_METHODS = frozenset(
@@ -57,30 +55,6 @@ _RAW_SQL_FETCH_SUFFIXES = frozenset(
     }
 )
 _RAW_SQL_CTOR_STEPS = frozenset({"cursor", "connect", "acquire"})
-_VECTORSTORE_READ_METHODS = frozenset(
-    {
-        "similarity_search",
-        "asimilarity_search",
-        "similarity_search_with_score",
-        "max_marginal_relevance_search",
-    }
-)
-_VECTORSTORE_WRITE_METHODS = frozenset(
-    {"add_texts", "add_documents", "aadd_texts", "aadd_documents"}
-)
-_VECTORSTORE_METHODS = _VECTORSTORE_READ_METHODS | _VECTORSTORE_WRITE_METHODS
-_VECTORSTORE_PACKAGES = frozenset(
-    {
-        "chromadb",
-        "langchain_chroma",
-        "langchain_google_alloydb_pg",
-        "langchain_pinecone",
-        "langchain_postgres",
-        "langchain_qdrant",
-        "pgvector",
-        "qdrant_client",
-    }
-)
 
 
 def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src: bytes) -> bool:
@@ -96,7 +70,7 @@ def _is_sql_receiver(root_text: str, scope: FunctionScope, imap: ImportMap, src:
                 "acquire",
             ):
                 return True
-    # Match whole identifier tokens to avoid false positives like "currency" matching "cur".
+    # Tokenize before matching so names like "currency" do not match "cur".
     return bool(ident_tokens(root_text) & _SQL_RECEIVER_TOKENS)
 
 
@@ -156,50 +130,6 @@ def _handle_raw_sql_call(
     return True
 
 
-def _resolve_vectorstore_table(root_text: str, call: DbCallContext) -> tuple[str | None, bool]:
-    """Return (resolved_static_table, comes_from_config) for a VectorStore receiver."""
-    cfg_vars, _ = call.index.resolve_config_scope(call.rel_path, call.imap, set())
-    lookup = ChainMap(call.scope.var_strings, dict(call.consts))
-    for rhs in reversed(call.scope.var_exprs.get(root_text, [])):
-        if rhs.type != "call":
-            continue
-        _, kw_args = call_args(rhs)
-        tbl_node = kw_args.get("table_name") or kw_args.get("collection_name")
-        if tbl_node is None:
-            continue
-        if tbl_node.type == "identifier" and node_text(tbl_node, call.src) in cfg_vars:
-            return None, True
-        static_tbl = eval_string_expr(tbl_node, call.src, lookup)
-        if static_tbl:
-            return static_tbl, False
-        return None, False
-    return None, False
-
-
-def _handle_vectorstore_call(
-    root_text: str,
-    steps: list[CallStep],
-    step_names: list[str],
-    call: DbCallContext,
-) -> bool:
-    if len(steps) != 1 or step_names[0] not in _VECTORSTORE_METHODS:
-        return False
-    if not call.imap.has_any_package(_VECTORSTORE_PACKAGES):
-        return False
-    static_tbl, from_cfg = _resolve_vectorstore_table(root_text, call)
-    if static_tbl is not None:
-        op = "write" if step_names[0] in _VECTORSTORE_WRITE_METHODS else "read"
-        if call.emit_table(static_tbl, op, emit_unresolved=False):
-            return True
-    reason = (
-        "VectorStore table_name comes from configuration variable"
-        if from_cfg
-        else "Dynamic VectorStore table_name could not be statically resolved"
-    )
-    call.add_unresolved(reason)
-    return True
-
-
 def extract_db_accesses(
     rel_path: str,
     tree: Tree,
@@ -255,6 +185,6 @@ def extract_db_accesses(
             continue
         if _handle_raw_sql_call(root_text, steps, step_names, call):
             continue
-        _handle_vectorstore_call(root_text, steps, step_names, call)
+        try_vectorstore_call(root_text, steps, step_names, call)
 
     return accesses, unresolved

@@ -8,26 +8,29 @@ from tree_sitter import Node
 from codefacts.languages.python.ast_utils import (
     call_args,
     callee_text,
-    describe_dynamic_expr,
     eval_string_expr,
     is_fstring,
-    iter_dict_literal_entries,
-    node_text,
+    sub_format_fields,
+    sub_percent_fields,
     unwrap_parens,
 )
 from codefacts.languages.python.db.common import DbCallContext
 from codefacts.sql_extract import extract_sql_facts
+from codefacts.ts_utils import (
+    node_text,
+)
 
 _MAX_SQL_RESOLVE_DEPTH = 4
 
 
 def describe_unresolved_sql(expr_node: Node, call: DbCallContext, *, label: str = "SQL") -> str:
-    return describe_dynamic_expr(
-        expr_node,
-        call.src,
-        subject=f"Dynamic {label}",
-        var_prefix="from variable/parameter",
-    )
+    if expr_node.type == "identifier":
+        return f"Dynamic {label} from variable/parameter '{node_text(expr_node, call.src)}'"
+    if expr_node.type == "attribute":
+        return f"Dynamic {label} from attribute '{node_text(expr_node, call.src)}'"
+    if expr_node.type == "call":
+        return f"Dynamic {label} returned by '{callee_text(expr_node, call.src)}(...)'"
+    return f"Dynamic {label} expression"
 
 
 def _sql_param_token(
@@ -47,24 +50,13 @@ def _substitute_sql_percent(
 ) -> str | None:
     if right_node is None:
         return None
-    if right_node.type == "dictionary":
-        kw_map = dict(iter_dict_literal_entries(right_node, call.src))
-
-        def _rep_kw(m: re.Match[str]) -> str:
-            return _sql_param_token(kw_map.get(m.group(1)), template[: m.start()], call, lookup)
-
-        return re.sub(r"%\(([^)]+)\)[sdfr]", _rep_kw, template)
-
-    items = list(right_node.named_children) if right_node.type == "tuple" else [right_node]
-    idx = 0
-
-    def _rep_pos(m: re.Match[str]) -> str:
-        nonlocal idx
-        arg = items[idx] if idx < len(items) else None
-        idx += 1
-        return _sql_param_token(arg, template[: m.start()], call, lookup)
-
-    return re.sub(r"%[sdfr]", _rep_pos, template)
+    return sub_percent_fields(
+        template,
+        right_node,
+        call.src,
+        lambda arg, start, _key: _sql_param_token(arg, template[:start], call, lookup),
+        resolve_missing=True,
+    )
 
 
 def _substitute_sql_format(
@@ -74,35 +66,29 @@ def _substitute_sql_format(
     call: DbCallContext,
     lookup: ChainMap[str, str],
 ) -> str:
-    auto_idx = 0
-
-    def _rep(m: re.Match[str]) -> str:
-        nonlocal auto_idx
-        field_key = m.group(1).split("!", 1)[0].split(":", 1)[0].strip()
-        arg: Node | None = None
-        if field_key == "":
-            if auto_idx < len(pos_args):
-                arg = pos_args[auto_idx]
-                auto_idx += 1
-        elif field_key.isdigit():
-            pos_i = int(field_key)
-            if pos_i < len(pos_args):
-                arg = pos_args[pos_i]
-        elif field_key in kw_args:
-            arg = kw_args[field_key]
-        return _sql_param_token(arg, template[: m.start()], call, lookup)
-
-    return re.sub(r"\{([^}]*)\}", _rep, template)
+    return sub_format_fields(
+        template,
+        lambda idx, start: _sql_param_token(
+            pos_args[idx] if idx < len(pos_args) else None, template[:start], call, lookup
+        ),
+        lambda key, start: _sql_param_token(kw_args.get(key), template[:start], call, lookup),
+    )
 
 
-def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str | None:
+def resolve_sql_expr(node: Node, call: DbCallContext) -> str | None:
     """Resolve a SQL string expression across constants, locals, f-strings, and sql_builders."""
+    lookup = call.consts.new_child(call.scope.var_strings)
+    return _resolve_sql_node(node, call, lookup, depth=0)
+
+
+def _resolve_sql_node(
+    node: Node, call: DbCallContext, lookup: ChainMap[str, str], *, depth: int = 0
+) -> str | None:
     if depth > _MAX_SQL_RESOLVE_DEPTH:
         return None
     cur = unwrap_parens(node)
     if cur is None:
         return None
-    lookup = ChainMap(call.scope.var_strings, dict(call.consts))
     static_val = eval_string_expr(cur, call.src, lookup)
     if static_val is not None:
         return static_val
@@ -110,14 +96,14 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         var_name = node_text(cur, call.src)
         augments = call.scope.var_augments.get(var_name, [])
         for rhs in reversed(call.scope.var_exprs.get(var_name, [])):
-            base_res = resolve_sql_expr(rhs, call, depth=depth + 1)
+            base_res = _resolve_sql_node(rhs, call, lookup, depth=depth + 1)
             if base_res is None:
                 continue
             if not augments:
                 return base_res
             sql_parts = [base_res]
             for aug_node in augments:
-                aug_res = resolve_sql_expr(aug_node, call, depth=depth + 1)
+                aug_res = _resolve_sql_node(aug_node, call, lookup, depth=depth + 1)
                 if aug_res is not None:
                     sql_parts.append(aug_res)
             return "".join(sql_parts)
@@ -125,7 +111,7 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
     if cur.type == "concatenated_string":
         c_parts: list[str] = []
         for ch in cur.named_children:
-            sub = resolve_sql_expr(ch, call, depth=depth + 1)
+            sub = _resolve_sql_node(ch, call, lookup, depth=depth + 1)
             if sub is None:
                 return None
             c_parts.append(sub)
@@ -136,11 +122,11 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         left_n = cur.child_by_field_name("left")
         right_n = cur.child_by_field_name("right")
         if op_text == "+" and left_n is not None and right_n is not None:
-            left_s = resolve_sql_expr(left_n, call, depth=depth + 1)
-            right_s = resolve_sql_expr(right_n, call, depth=depth + 1)
+            left_s = _resolve_sql_node(left_n, call, lookup, depth=depth + 1)
+            right_s = _resolve_sql_node(right_n, call, lookup, depth=depth + 1)
             return (left_s + right_s) if (left_s is not None and right_s is not None) else None
         if op_text == "%" and left_n is not None:
-            tmpl = resolve_sql_expr(left_n, call, depth=depth + 1)
+            tmpl = _resolve_sql_node(left_n, call, lookup, depth=depth + 1)
             if tmpl is not None:
                 return _substitute_sql_percent(tmpl, right_n, call, lookup)
         return None
@@ -161,7 +147,7 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         if fn_node is not None and fn_node.type == "attribute" and fn_short == "format":
             obj_n = fn_node.child_by_field_name("object")
             if obj_n is not None:
-                tmpl = resolve_sql_expr(obj_n, call, depth=depth + 1)
+                tmpl = _resolve_sql_node(obj_n, call, lookup, depth=depth + 1)
                 if tmpl is not None:
                     pos_a, kw_a = call_args(cur)
                     return _substitute_sql_format(tmpl, pos_a, kw_a, call, lookup)
@@ -179,7 +165,7 @@ def resolve_sql_expr(node: Node, call: DbCallContext, *, depth: int = 0) -> str 
         ):
             pos, _ = call_args(cur)
             if pos:
-                return resolve_sql_expr(pos[0], call, depth=depth + 1)
+                return _resolve_sql_node(pos[0], call, lookup, depth=depth + 1)
     return None
 
 

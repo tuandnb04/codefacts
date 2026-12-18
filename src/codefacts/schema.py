@@ -33,6 +33,13 @@ def _req_bool(data: dict[str, Any], key: str) -> bool:
     return val
 
 
+def _opt_bool(data: dict[str, Any], key: str, default: bool = False) -> bool:
+    val = data.get(key, default)
+    if not isinstance(val, bool):
+        raise TypeError(f"{key} must be a boolean")
+    return val
+
+
 def _opt_str(data: dict[str, Any], key: str, default: str = "") -> str:
     val = data.get(key, default)
     if not isinstance(val, str):
@@ -266,18 +273,9 @@ class CodeFactsReport:
     @classmethod
     def from_dict(cls, data: object) -> Self:
         """Rebuild a CodeFactsReport from a saved facts.json dict."""
-        if not isinstance(data, dict):
-            raise TypeError("Report data must be a mapping")
-        raw = cast(dict[str, Any], data)
-
-        analyzer_version = raw["analyzer_version"]
-        if not isinstance(analyzer_version, str):
-            raise TypeError("analyzer_version must be a string")
-
-        complete = raw.get("complete", True)
-        if not isinstance(complete, bool):
-            raise TypeError("complete must be a boolean")
-
+        raw = _as_dict(data, "Report data")
+        analyzer_version = _req_str(raw, "analyzer_version")
+        complete = _opt_bool(raw, "complete", True)
         files = _validate_files(raw.get("files", {}))
 
         return cls(
