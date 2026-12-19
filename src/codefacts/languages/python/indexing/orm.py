@@ -332,40 +332,36 @@ def _collect_orm_candidates(
     sa_candidates: dict[tuple[str, str], RawClass] = {}
 
     for raw_cls in raw_classes:
-        rel_path, cls_node, src, bases = (
-            raw_cls.rel_path,
-            raw_cls.node,
-            raw_cls.src,
-            raw_cls.bases,
-        )
-        cname = field_text(cls_node, "name", src)
-        body = cls_node.child_by_field_name("body")
-        imap = index.imports_by_file.get(rel_path) or ImportMap()
-        if cname in pydantic_classes.get(rel_path, ()):
+        cname = field_text(raw_cls.node, "name", raw_cls.src)
+        body = raw_cls.node.child_by_field_name("body")
+        imap = index.imports_by_file.get(raw_cls.rel_path) or ImportMap()
+        if cname in pydantic_classes.get(raw_cls.rel_path, ()):
             continue
-        if any(b in pydantic_classes.get(rel_path, ()) or b in PYDANTIC_BASES for b in bases):
+        if any(
+            b in pydantic_classes.get(raw_cls.rel_path, ()) or b in PYDANTIC_BASES
+            for b in raw_cls.bases
+        ):
             continue
-        is_sa = _body_has_sa_markers(body, src) or any(
-            _is_sa_base_ref(rel_path, b, imap, index) for b in bases
+        is_sa = _body_has_sa_markers(body, raw_cls.src) or any(
+            _is_sa_base_ref(raw_cls.rel_path, b, imap, index) for b in raw_cls.bases
         )
         is_dj = (
-            any(b in DJANGO_BASE_HINTS for b in bases)
+            any(b in DJANGO_BASE_HINTS for b in raw_cls.bases)
             and not (is_sa and imap.has_package("flask_sqlalchemy"))
-        ) or "models.Model" in field_text(cls_node, "superclasses", src)
+        ) or "models.Model" in field_text(raw_cls.node, "superclasses", raw_cls.src)
         if is_sa and not is_dj:
-            sa_candidates[(rel_path, cname)] = raw_cls
+            sa_candidates[(raw_cls.rel_path, cname)] = raw_cls
         elif is_dj:
-            django_candidates[(rel_path, cname)] = raw_cls
+            django_candidates[(raw_cls.rel_path, cname)] = raw_cls
 
     # Propagate ORM classification down class inheritance chains
     changed = True
     while changed:
         changed = False
         for raw_cls in raw_classes:
-            rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
-            cname = field_text(cls_node, "name", src)
-            key = (rel_path, cname)
-            if cname in pydantic_classes.get(rel_path, ()):
+            cname = field_text(raw_cls.node, "name", raw_cls.src)
+            key = (raw_cls.rel_path, cname)
+            if cname in pydantic_classes.get(raw_cls.rel_path, ()):
                 continue
             base_keys = index.class_bases_by_file.get(key, [])
             if key not in django_candidates and any(bk in django_candidates for bk in base_keys):
@@ -391,9 +387,10 @@ def _build_django_models(
     raw_reverse_specs: list[tuple[DjangoModelInfo, str, str]] = []
 
     for (rel_path, cname), raw_cls in django_candidates.items():
-        cls_node, src = raw_cls.node, raw_cls.src
-        body = cls_node.child_by_field_name("body")
-        abstract, db_table, meta_app = _parse_class_meta(body, src) if body else (False, "", "")
+        body = raw_cls.node.child_by_field_name("body")
+        abstract, db_table, meta_app = (
+            _parse_class_meta(body, raw_cls.src) if body else (False, "", "")
+        )
         app_label = meta_app or _infer_django_app_label(rel_path, app_dirs)
         default_tbl = (
             f"public.{app_label}_{cname.lower()}" if app_label else f"public.{cname.lower()}"
@@ -412,7 +409,7 @@ def _build_django_models(
         raw_fk: dict[str, str] = {}
         raw_m2m: dict[str, str] = {}
         if body is not None:
-            _parse_django_fields(body, src, info, raw_fk, raw_m2m, raw_reverse_specs)
+            _parse_django_fields(body, raw_cls.src, info, raw_fk, raw_m2m, raw_reverse_specs)
         raw_rel_map[(rel_path, cname)] = (raw_fk, raw_m2m)
         index.orm.django_models_by_file[(rel_path, cname)] = info
         index.orm.django_models_by_name.setdefault(cname, []).append(info)
@@ -552,15 +549,14 @@ def _build_sqlalchemy_models(
 ) -> None:
     raw_sa_rels: dict[tuple[str, str], dict[str, str]] = {}
     for (rel_path, cname), raw_cls in sa_candidates.items():
-        cls_node, src, bases = raw_cls.node, raw_cls.src, raw_cls.bases
-        body = cls_node.child_by_field_name("body")
+        body = raw_cls.node.child_by_field_name("body")
         cols = set(sa_mixin_cols.get((rel_path, cname), ()))
         for base_rel, base_name in index.iter_class_mro(rel_path, cname)[1:]:
             cols |= sa_mixin_cols.get((base_rel, base_name), set())
-        parsed = _parse_sa_model_body(body, src) if body is not None else _SaModelBody()
+        parsed = _parse_sa_model_body(body, raw_cls.src) if body is not None else _SaModelBody()
         if parsed.is_abstract or (
             not parsed.explicit_tbl
-            and any(b in ("DeclarativeBase", "DeclarativeBaseNoMeta") for b in bases)
+            and any(b in ("DeclarativeBase", "DeclarativeBaseNoMeta") for b in raw_cls.bases)
         ):
             continue
         tbl_name = parsed.explicit_tbl or camel_to_snake(cname)
@@ -604,57 +600,54 @@ def _index_querysets_and_bindings(
             index.orm.queryset_models_by_file.setdefault(key_target, (m_rel, mname))
 
     for raw_cls in raw_classes:
-        rel_path, cls_node, src, bases = (
-            raw_cls.rel_path,
-            raw_cls.node,
-            raw_cls.src,
-            raw_cls.bases,
-        )
-        cname = field_text(cls_node, "name", src)
-        super_node = cls_node.child_by_field_name("superclasses")
-        super_txt = node_text(super_node, src)
-        qs_imap = index.imports_by_file.get(rel_path)
+        cname = field_text(raw_cls.node, "name", raw_cls.src)
+        super_node = raw_cls.node.child_by_field_name("superclasses")
+        super_txt = node_text(super_node, raw_cls.src)
+        qs_imap = index.imports_by_file.get(raw_cls.rel_path)
         if (
-            any(b in ("QuerySet", "Manager") for b in bases)
+            any(b in ("QuerySet", "Manager") for b in raw_cls.bases)
             or "QuerySet[" in super_txt
             or "Manager[" in super_txt
         ):
-            target_model_name = extract_generic_type_arg(super_node, ("QuerySet", "Manager"), src)
+            target_model_name = extract_generic_type_arg(
+                super_node, ("QuerySet", "Manager"), raw_cls.src
+            )
             if target_model_name:
-                model_info = index.resolve_django_model(target_model_name, rel_path, qs_imap)
+                model_info = index.resolve_django_model(
+                    target_model_name, raw_cls.rel_path, qs_imap
+                )
                 if model_info is not None:
                     index.orm.queryset_models_by_file.setdefault(
-                        (rel_path, cname), (model_info.rel_path, model_info.name)
+                        (raw_cls.rel_path, cname), (model_info.rel_path, model_info.name)
                     )
-            if (rel_path, cname) in index.orm.queryset_models_by_file:
-                fq_name = extract_from_queryset_arg(super_node, src)
+            if (raw_cls.rel_path, cname) in index.orm.queryset_models_by_file:
+                fq_name = extract_from_queryset_arg(super_node, raw_cls.src)
                 if fq_name:
-                    fq_target = index.resolve_symbol_target(rel_path, fq_name, qs_imap) or (
-                        rel_path,
+                    fq_target = index.resolve_symbol_target(raw_cls.rel_path, fq_name, qs_imap) or (
+                        raw_cls.rel_path,
                         fq_name,
                     )
                     index.orm.queryset_models_by_file.setdefault(
-                        fq_target, index.orm.queryset_models_by_file[(rel_path, cname)]
+                        fq_target, index.orm.queryset_models_by_file[(raw_cls.rel_path, cname)]
                     )
 
     for raw_cls in raw_classes:
-        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
-        cname = field_text(cls_node, "name", src)
-        body = cls_node.child_by_field_name("body")
+        cname = field_text(raw_cls.node, "name", raw_cls.src)
+        body = raw_cls.node.child_by_field_name("body")
         if body is None:
             continue
-        key = (rel_path, cname)
-        cls_imap = index.imports_by_file.get(rel_path)
+        key = (raw_cls.rel_path, cname)
+        cls_imap = index.imports_by_file.get(raw_cls.rel_path)
         for stmt in body.named_children:
             target = unwrap_decorated(stmt)
             if target.type == "function_definition" and (
                 key in index.orm.django_models_by_file or key in index.orm.queryset_models_by_file
             ):
-                method_name = field_text(target, "name", src)
+                method_name = field_text(target, "name", raw_cls.src)
                 method_body = target.child_by_field_name("body")
                 is_qs_cls = key in index.orm.queryset_models_by_file
                 if method_body is not None and _method_body_has_django_write(
-                    method_body, src, is_queryset=is_qs_cls
+                    method_body, raw_cls.src, is_queryset=is_qs_cls
                 ):
                     index.orm.django_write_methods_by_file.setdefault(key, set()).add(method_name)
                     owner_key = index.orm.queryset_models_by_file.get(key)
@@ -665,17 +658,17 @@ def _index_querysets_and_bindings(
             elif (
                 cname != "Meta"
                 and (expr := unwrap_assignment(stmt)) is not None
-                and field_text(expr, "left", src) == "model"
+                and field_text(expr, "left", raw_cls.src) == "model"
             ):
-                m_ref = field_text(expr, "right", src).strip()
-                model_info = index.resolve_django_model(m_ref, rel_path, cls_imap)
+                m_ref = field_text(expr, "right", raw_cls.src).strip()
+                model_info = index.resolve_django_model(m_ref, raw_cls.rel_path, cls_imap)
                 if model_info is not None and not model_info.abstract:
                     m_key = (model_info.rel_path, model_info.name)
                     direct = index.orm.class_model_bindings_by_file.setdefault(key, [])
                     if m_key not in direct:
                         direct.append(m_key)
                     # Propagate `model = X` up the MRO so base-class `self.model.objects` resolves.
-                    for base_key in index.iter_class_mro(rel_path, cname)[1:]:
+                    for base_key in index.iter_class_mro(raw_cls.rel_path, cname)[1:]:
                         inherited = index.orm.class_model_bindings_by_file.setdefault(base_key, [])
                         if m_key not in inherited:
                             inherited.append(m_key)

@@ -266,18 +266,17 @@ def _collect_class_wrapper_entries(
 ) -> list[_WrapperEntry[tuple[str, str, str]]]:
     class_entries: list[_WrapperEntry[tuple[str, str, str]]] = []
     for raw_cls in raw_classes:
-        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
-        imap = index.imports_by_file.get(rel_path) or ImportMap()
-        class_name = field_text(cls_node, "name", src)
-        body = cls_node.child_by_field_name("body")
+        imap = index.imports_by_file.get(raw_cls.rel_path) or ImportMap()
+        class_name = field_text(raw_cls.node, "name", raw_cls.src)
+        body = raw_cls.node.child_by_field_name("body")
         if body is None:
             continue
         for stmt in body.named_children:
             target = unwrap_decorated(stmt)
             if target.type != "function_definition":
                 continue
-            method_name = field_text(target, "name", src)
-            raw_params = param_names(target, src)
+            method_name = field_text(target, "name", raw_cls.src)
+            raw_params = param_names(target, raw_cls.src)
             method_body = target.child_by_field_name("body")
             if method_body is None or not raw_params or raw_params[0] not in ("self", "cls"):
                 continue
@@ -287,11 +286,11 @@ def _collect_class_wrapper_entries(
             calls = [n for n in walk_scope(method_body) if n.type == "call"]
             class_entries.append(
                 _WrapperEntry(
-                    key=(rel_path, class_name, method_name),
+                    key=(raw_cls.rel_path, class_name, method_name),
                     params=call_params,
                     calls=calls,
-                    rel_path=rel_path,
-                    src=src,
+                    rel_path=raw_cls.rel_path,
+                    src=raw_cls.src,
                     imap=imap,
                     class_name=class_name,
                 )

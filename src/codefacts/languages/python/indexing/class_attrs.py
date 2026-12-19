@@ -264,26 +264,29 @@ def _index_class_extra(
 def index_class_attributes(raw_classes: list[RawClass], index: RepoIndex) -> None:
     """Index class attribute types, string constants, log extras, and HTTP clients."""
     for raw_cls in raw_classes:
-        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
-        imap = index.imports_by_file.get(rel_path) or ImportMap()
-        file_consts = index.resolve_consts_for_file(rel_path, imap)
-        class_name = field_text(cls_node, "name", src)
-        body = cls_node.child_by_field_name("body")
+        imap = index.imports_by_file.get(raw_cls.rel_path) or ImportMap()
+        file_consts = index.resolve_consts_for_file(raw_cls.rel_path, imap)
+        class_name = field_text(raw_cls.node, "name", raw_cls.src)
+        body = raw_cls.node.child_by_field_name("body")
         if body is None:
             continue
         for stmt in body.named_children:
             expr = unwrap_assignment(stmt)
             if expr is not None:
-                _index_class_field(expr, rel_path, class_name, src, file_consts, index)
+                _index_class_field(
+                    expr, raw_cls.rel_path, class_name, raw_cls.src, file_consts, index
+                )
                 continue
             target = unwrap_decorated(stmt)
             if target.type != "function_definition":
                 continue
-            method_name = field_text(target, "name", src)
+            method_name = field_text(target, "name", raw_cls.src)
             method_body = target.child_by_field_name("body")
             if method_body is None:
                 continue
             if method_name == "__init__":
-                _index_init_assignments(rel_path, class_name, target, method_body, imap, src, index)
+                _index_init_assignments(
+                    raw_cls.rel_path, class_name, target, method_body, imap, raw_cls.src, index
+                )
             elif method_name == "extra":
-                _index_class_extra(method_body, rel_path, class_name, src, index)
+                _index_class_extra(method_body, raw_cls.rel_path, class_name, raw_cls.src, index)

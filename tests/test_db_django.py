@@ -257,28 +257,28 @@ def test_django_same_name_models_isolated(extract: ExtractFn) -> None:
 class Order(models.Model):
     a_only = models.CharField(max_length=32)
     class Meta:
-        db_table = 'a_orders'
+        db_table = "a_orders"
 """,
             "app_b/models.py": """from django.db import models
 
 class Order(models.Model):
     b_only = models.CharField(max_length=32)
     class Meta:
-        db_table = 'b_orders'
+        db_table = "b_orders"
 """,
             "app_a/views.py": """from app_a.models import Order
 
 def list_a():
-    return list(Order.objects.filter(a_only='x'))
+    return list(Order.objects.filter(a_only="x"))
 
 def dict_false_positive():
     order_map = {}
-    order_map.update({'k': 'v'})
+    order_map.update({"k": "v"})
 """,
             "app_b/views.py": """from app_b.models import Order
 
 def list_b():
-    return list(Order.objects.filter(b_only='y'))
+    return list(Order.objects.filter(b_only="y"))
 """,
         }
     )

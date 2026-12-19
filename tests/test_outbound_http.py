@@ -289,8 +289,8 @@ def test_cross_file_config_scoping(extract: ExtractFn) -> None:
             "svc_b/__init__.py": "",
             "svc_a/config.py": """import os
 
-BILLING_URL = os.environ['BILLING_URL']
-url = os.getenv('LEAKED_URL', 'http://ignored.local')
+BILLING_URL = os.environ["BILLING_URL"]
+url = os.getenv("LEAKED_URL", "http://ignored.local")
 """,
             "svc_a/settings.py": "import os\n\nWEBHOOK_URL = os.environ['WEBHOOK_URL']\n",
             "svc_a/client.py": """import requests
@@ -324,13 +324,13 @@ def test_cross_file_http_wrapper_isolation(extract: ExtractFn) -> None:
             "svc_a/wrappers.py": """import requests
 
 def dispatch_req(path: str):
-    return requests.get(f'https://a.example.com/{path}')
+    return requests.get(f"https://a.example.com/{path}")
 """,
             "svc_b/wrappers.py": "def dispatch_req(path: str):\n    return {'local': path}\n",
             "svc_b/caller.py": """from svc_b.wrappers import dispatch_req
 
 def run():
-    return dispatch_req('ok')
+    return dispatch_req("ok")
 """,
         }
     )

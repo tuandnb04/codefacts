@@ -599,25 +599,22 @@ def _resolve_unresolved_objects_attr(
     step_names: list[str],
     call: DbCallContext,
 ) -> tuple[list[DjangoModelInfo], bool]:
-    rel_path, src, imap, index, ctx = (
-        call.rel_path,
-        call.src,
-        call.imap,
-        call.index,
-        call.ctx,
-    )
     if root_obj is None:
         return [], False
-    through_direct = _resolve_through_model(root_obj, src, index, ctx, rel_path=rel_path, imap=imap)
+    through_direct = _resolve_through_model(
+        root_obj, call.src, call.index, call.ctx, rel_path=call.rel_path, imap=call.imap
+    )
     if through_direct is not None:
         return [through_direct], False
     for rhs in call.scope.var_exprs.get(root_obj_short, []):
-        through_model = _resolve_through_model(rhs, src, index, ctx, rel_path=rel_path, imap=imap)
+        through_model = _resolve_through_model(
+            rhs, call.src, call.index, call.ctx, rel_path=call.rel_path, imap=call.imap
+        )
         if through_model is not None:
             return [through_model], False
-    has_django_ctx = bool(index.orm.django_models_by_file) or imap.has_package("django")
+    has_django_ctx = bool(call.index.orm.django_models_by_file) or call.imap.has_package("django")
     is_upper = bool(root_obj_short and root_obj_short[0].isupper())
-    if is_upper and imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
+    if is_upper and call.imap.symbols.get(root_obj_short, ("", ""))[0].startswith("django."):
         return [], True
     has_django_ops = any(s in DJANGO_READ_OPS or s in DJANGO_WRITE_OPS for s in step_names)
     if (is_upper and (has_django_ctx or has_django_ops)) or (
@@ -643,26 +640,27 @@ def _resolve_manager_target(
 
     Returns (models, handled).
     """
-    rel_path, src, imap, index = call.rel_path, call.src, call.imap, call.index
     root_obj = root.child_by_field_name("object")
-    root_attr = field_text(root, "attribute", src)
-    root_obj_text = node_text(root_obj, src)
+    root_attr = field_text(root, "attribute", call.src)
+    root_obj_text = node_text(root_obj, call.src)
     if root_obj_text == "cls":
-        cls_name = enclosing_class_name(node, src)
+        cls_name = enclosing_class_name(node, call.src)
         if cls_name:
             root_obj_text = cls_name
     root_obj_short = root_obj_text.split(".")[-1]
 
     if root_obj_text == "self.model" and root_attr == "objects":
-        cls_name = enclosing_class_name(node, src)
+        cls_name = enclosing_class_name(node, call.src)
         self_models: list[DjangoModelInfo] = []
-        direct_keys = index.orm.class_model_bindings_by_file.get((rel_path, cls_name), [])
+        direct_keys = call.index.orm.class_model_bindings_by_file.get((call.rel_path, cls_name), [])
         cls_keys = (
-            [(rel_path, cls_name)] if direct_keys else index.iter_class_mro(rel_path, cls_name)
+            [(call.rel_path, cls_name)]
+            if direct_keys
+            else call.index.iter_class_mro(call.rel_path, cls_name)
         )
         for cls_key in cls_keys:
-            for model_key in index.orm.class_model_bindings_by_file.get(cls_key, []):
-                m_info = index.orm.django_models_by_file.get(model_key)
+            for model_key in call.index.orm.class_model_bindings_by_file.get(cls_key, []):
+                m_info = call.index.orm.django_models_by_file.get(model_key)
                 if m_info is not None and m_info not in self_models:
                     self_models.append(m_info)
         if len(self_models) > _MAX_INHERITED_MODEL_BINDINGS:
@@ -671,7 +669,7 @@ def _resolve_manager_target(
         if self_models:
             return self_models, False
 
-    resolved_mgr_model = index.resolve_django_model(root_obj_text, rel_path, imap)
+    resolved_mgr_model = call.index.resolve_django_model(root_obj_text, call.rel_path, call.imap)
     if is_django_manager_attr(resolved_mgr_model, root_attr):
         if resolved_mgr_model is not None:
             return [resolved_mgr_model], False
@@ -693,7 +691,7 @@ def _resolve_manager_target(
         ):
             return [_make_m2m_model(base_model, root_attr, call.ctx)], False
         if root_attr not in base_model.fk_targets:
-            rel_target = index.resolve_django_relation_target(base_model, root_attr)
+            rel_target = call.index.resolve_django_relation_target(base_model, root_attr)
             if rel_target is not None:
                 return [rel_target], False
     return [], False
@@ -731,8 +729,6 @@ def resolve_django_target(
     call: DbCallContext,
 ) -> tuple[list[DjangoModelInfo], bool]:
     """Resolve a chained call's root to Django model(s) or emit an unresolved/instance write."""
-    rel_path, src, index = call.rel_path, call.src, call.index
-
     if root.type == "attribute":
         dj_models, handled = _resolve_manager_target(root, step_names, node, call)
         if handled:
@@ -745,7 +741,7 @@ def resolve_django_target(
 
     if root.type == "call":
         root_fn_node = root.child_by_field_name("function")
-        root_fn = node_text(root_fn_node, src).split(".")[-1]
+        root_fn = node_text(root_fn_node, call.src).split(".")[-1]
         if root_fn == "super":
             super_model = resolve_expr_model(root, call, allow_guess=False)
             if super_model is not None:
@@ -755,18 +751,18 @@ def resolve_django_target(
             return [found], False
 
     if root.type == "identifier":
-        root_ident = node_text(root, src)
+        root_ident = node_text(root, call.src)
         if root_ident == "self":
-            cls_name = enclosing_class_name(node, src)
-            model_key = index.orm.queryset_models_by_file.get((rel_path, cls_name))
-            if model_key is not None and model_key in index.orm.django_models_by_file:
-                return [index.orm.django_models_by_file[model_key]], False
+            cls_name = enclosing_class_name(node, call.src)
+            model_key = call.index.orm.queryset_models_by_file.get((call.rel_path, cls_name))
+            if model_key is not None and model_key in call.index.orm.django_models_by_file:
+                return [call.index.orm.django_models_by_file[model_key]], False
         if any(m in DJANGO_READ_OPS or m in DJANGO_WRITE_OPS for m in step_names):
             # A bare .get(key) without kwargs or Q(...) is usually dict.get(), not QuerySet.get()
             if len(steps) == 1:
                 step0_name, _, step0_pos, step0_kw = steps[0]
                 if step0_name in ("get", "aget") and not step0_kw:
-                    if not step0_pos or not any(iter_q_calls(a, src) for a in step0_pos):
+                    if not step0_pos or not any(iter_q_calls(a, call.src) for a in step0_pos):
                         return [], False
             expr_model = resolve_expr_model(root, call, allow_guess=False, for_queryset=True)
             if expr_model is not None:

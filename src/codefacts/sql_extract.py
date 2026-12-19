@@ -4,6 +4,7 @@ import re
 
 import sqlglot
 from sqlglot import exp as sql_exp
+from sqlglot.errors import SqlglotError
 
 from codefacts.analyzer import AnalyzerContext
 from codefacts.schema import DbAccess, UnresolvedItem
@@ -17,10 +18,10 @@ def _parse_sql_statements(
     # Try Postgres dialect first (supports $1 parameters), then fall back to generic SQL
     try:
         stmts = sqlglot.parse(sql_text, read="postgres")
-    except Exception:
+    except SqlglotError:
         try:
             stmts = sqlglot.parse(sql_text)
-        except Exception:
+        except SqlglotError:
             unresolved.append(
                 UnresolvedItem(
                     file=file, line=line, kind="db_access", reason="Unparseable SQL expression"

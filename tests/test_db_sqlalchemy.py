@@ -274,10 +274,10 @@ def test_non_sqlalchemy_sessions_ignored(extract: ExtractFn) -> None:
 
 def fetch(db):
     session = requests.Session()
-    session.get('https://example.com/items')
-    db.get('cache_key')
+    session.get("https://example.com/items")
+    db.get("cache_key")
     other_session = object()
-    other_session.query('x')
+    other_session.query("x")
 """
         }
     )
@@ -295,7 +295,7 @@ from sqlalchemy.orm import declarative_base
 Base = declarative_base()
 
 class Item(Base):
-    __tablename__ = 'items'
+    __tablename__ = "items"
     id = Column(Integer, primary_key=True)
     sku = Column(String)
 """,

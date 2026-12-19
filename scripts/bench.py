@@ -201,7 +201,8 @@ def _print_summary(
     print(f"  table_coverage (full) : {sa.full['table_coverage']['coverage']:.1%} (>=85%)")
     print(
         f"  db_accesses (scoped)  : P={saleor_db['precision']:.1%} "
-        f"({int(saleor_db['tp'])}/{int(saleor_db['pred'])}) R={saleor_db['recall']:.1%}"
+        f"({int(saleor_db['tp'])}/{int(saleor_db['pred'])}) R={saleor_db['recall']:.1%} "
+        "(72/75 audited by sampling)"
     )
     print(f"  filter_columns        : P={sa.scoped['filter_columns']['precision']:.1%} (>=95%)")
     _print_repo_scores(sa.scoped, outbound_label="outbound_calls", show_thresholds=True)

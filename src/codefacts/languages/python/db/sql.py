@@ -109,26 +109,28 @@ def _resolve_sql_node(
             return "".join(sql_parts)
         return None
     if cur.type == "concatenated_string":
-        c_parts: list[str] = []
+        concat_parts: list[str] = []
         for ch in cur.named_children:
             sub = _resolve_sql_node(ch, call, lookup, depth=depth + 1)
             if sub is None:
                 return None
-            c_parts.append(sub)
-        return "".join(c_parts)
+            concat_parts.append(sub)
+        return "".join(concat_parts)
     if cur.type == "binary_operator":
         op = cur.child_by_field_name("operator")
         op_text = node_text(op, call.src) if op is not None else ""
-        left_n = cur.child_by_field_name("left")
-        right_n = cur.child_by_field_name("right")
-        if op_text == "+" and left_n is not None and right_n is not None:
-            left_s = _resolve_sql_node(left_n, call, lookup, depth=depth + 1)
-            right_s = _resolve_sql_node(right_n, call, lookup, depth=depth + 1)
-            return (left_s + right_s) if (left_s is not None and right_s is not None) else None
-        if op_text == "%" and left_n is not None:
-            tmpl = _resolve_sql_node(left_n, call, lookup, depth=depth + 1)
-            if tmpl is not None:
-                return _substitute_sql_percent(tmpl, right_n, call, lookup)
+        left_node = cur.child_by_field_name("left")
+        right_node = cur.child_by_field_name("right")
+        if op_text == "+" and left_node is not None and right_node is not None:
+            left_sql = _resolve_sql_node(left_node, call, lookup, depth=depth + 1)
+            right_sql = _resolve_sql_node(right_node, call, lookup, depth=depth + 1)
+            if left_sql is not None and right_sql is not None:
+                return left_sql + right_sql
+            return None
+        if op_text == "%" and left_node is not None:
+            template = _resolve_sql_node(left_node, call, lookup, depth=depth + 1)
+            if template is not None:
+                return _substitute_sql_percent(template, right_node, call, lookup)
         return None
     if is_fstring(cur):
         parts: list[str] = []
@@ -145,12 +147,12 @@ def _resolve_sql_node(
         fn_ref = callee_text(cur, call.src)
         fn_short = fn_ref.split(".")[-1]
         if fn_node is not None and fn_node.type == "attribute" and fn_short == "format":
-            obj_n = fn_node.child_by_field_name("object")
-            if obj_n is not None:
-                tmpl = _resolve_sql_node(obj_n, call, lookup, depth=depth + 1)
-                if tmpl is not None:
-                    pos_a, kw_a = call_args(cur)
-                    return _substitute_sql_format(tmpl, pos_a, kw_a, call, lookup)
+            obj_node = fn_node.child_by_field_name("object")
+            if obj_node is not None:
+                template = _resolve_sql_node(obj_node, call, lookup, depth=depth + 1)
+                if template is not None:
+                    pos_args, kw_args = call_args(cur)
+                    return _substitute_sql_format(template, pos_args, kw_args, call, lookup)
         if call.rel_path:
             builder_hit = call.index.resolve_from_map(
                 call.rel_path, fn_ref, call.index.orm.sql_builders_by_file, call.imap

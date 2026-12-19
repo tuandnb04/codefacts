@@ -27,7 +27,7 @@ codefacts score facts.json --truth truth.json
 
 ## Benchmarks and Demo
 
-Benchmarks expect the reference repositories (`saleor`, `dispatch`, `microservices-demo`, and `spring-petclinic-microservices` at their pinned commits) under `../demorepos`:
+`make bench` currently runs the three Python reference repositories (`saleor`, `dispatch`, and `microservices-demo` at their pinned commits) under `../demorepos`; `spring-petclinic-microservices` is reserved for the Java milestone:
 
 ```bash
 make bench

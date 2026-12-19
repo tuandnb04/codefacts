@@ -657,17 +657,20 @@ def build_repo_index(
     _resolve_class_bases(state.raw_class_bases, index)
     _propagate_class_hierarchies(state.pydantic_classes, state.enum_classes, index)
     for raw_cls in state.raw_classes:
-        rel_path, cls_node, src = raw_cls.rel_path, raw_cls.node, raw_cls.src
-        class_name = field_text(cls_node, "name", src)
-        if class_name not in index.config.pydantic_settings_classes_by_file.get(rel_path, ()):
+        class_name = field_text(raw_cls.node, "name", raw_cls.src)
+        if class_name not in index.config.pydantic_settings_classes_by_file.get(
+            raw_cls.rel_path, ()
+        ):
             continue
-        body = cls_node.child_by_field_name("body")
+        body = raw_cls.node.child_by_field_name("body")
         if body is None:
             continue
-        consts = index.resolve_consts_for_file(rel_path, index.imports_by_file[rel_path])
-        env_prefix = extract_pydantic_env_prefix(body, src, consts)
+        consts = index.resolve_consts_for_file(
+            raw_cls.rel_path, index.imports_by_file[raw_cls.rel_path]
+        )
+        env_prefix = extract_pydantic_env_prefix(body, raw_cls.src, consts)
         if env_prefix:
-            index.config.pydantic_env_prefixes_by_file[(rel_path, class_name)] = env_prefix
+            index.config.pydantic_env_prefixes_by_file[(raw_cls.rel_path, class_name)] = env_prefix
     for (rel_path, class_name, attr_name), val in state.raw_class_strings.items():
         if class_name in state.enum_classes.get(rel_path, ()) or (
             attr_name.isupper() and not attr_name.startswith("_")
